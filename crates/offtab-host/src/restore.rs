@@ -1,4 +1,7 @@
+use offtab_core::app::AppKind;
+use offtab_core::state::PersistedState;
 use offtab_core::style::{default_restored, needs_restore};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
 };
@@ -6,7 +9,7 @@ use windows::Win32::UI::Shell::{ITaskbarList, TaskbarList};
 use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOW};
 
 use crate::win::discover::office_windows;
-use crate::win::window::{get_styles, set_styles};
+use crate::win::window::{get_styles, is_window, set_rect, set_styles, window_class};
 
 /// Result of a `--restore-all` run. Skipping a healthy window is neither.
 pub struct Outcome {
@@ -57,6 +60,58 @@ pub fn restore_all() -> Outcome {
         println!("đã khôi phục: {title}");
         out.restored += 1;
     }
+    out
+}
+
+/// Restores windows recorded as orphans by a previous host run that exited abnormally.
+///
+/// Only touches a window when all three hold (Ruling R22): `IsWindow`, its class is an
+/// Office frame class, and `needs_restore` is true (protecting healthy windows if Windows
+/// recycled the HWND). Every orphan entry is cleared from `state.orphans` regardless.
+pub fn restore_orphans(state: &mut PersistedState) -> Outcome {
+    if state.orphans.is_empty() {
+        return Outcome {
+            restored: 0,
+            failed: 0,
+        };
+    }
+
+    let mut taskbar: Option<Option<ITaskbarList>> = None;
+    let mut out = Outcome {
+        restored: 0,
+        failed: 0,
+    };
+
+    for orphan in state.orphans.drain(..) {
+        let hwnd = HWND(orphan.hwnd as *mut core::ffi::c_void);
+        if !is_window(hwnd) {
+            continue;
+        }
+        let is_office = window_class(hwnd)
+            .as_deref()
+            .and_then(AppKind::from_window_class)
+            .is_some();
+        if !is_office || !needs_restore(get_styles(hwnd)) {
+            continue;
+        }
+
+        set_styles(hwnd, orphan.original);
+        if needs_restore(get_styles(hwnd)) {
+            eprintln!("không khôi phục được orphan HWND 0x{:X}", orphan.hwnd);
+            out.failed += 1;
+            continue;
+        }
+
+        set_rect(hwnd, orphan.original_rect);
+        if let Some(tb) = taskbar.get_or_insert_with(taskbar_list).as_ref() {
+            // SAFETY: COM object created and initialized on this thread.
+            let _ = unsafe { tb.AddTab(hwnd) };
+        }
+        // SAFETY: no pointers; return value is previous visibility, not an error.
+        let _ = unsafe { ShowWindow(hwnd, SW_SHOW) };
+        out.restored += 1;
+    }
+
     out
 }
 

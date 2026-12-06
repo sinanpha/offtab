@@ -12,7 +12,7 @@ pub const WS_EX_CLIENTEDGE: u32 = 0x0000_0200;
 pub const WS_EX_APPWINDOW: u32 = 0x0004_0000;
 
 /// The GWL_STYLE and GWL_EXSTYLE values of a window.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug, serde::Serialize, serde::Deserialize)]
 pub struct WindowStyles {
     pub style: u32,
     pub ex_style: u32,

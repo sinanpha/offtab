@@ -1,5 +1,7 @@
 /// Office application kinds that OffTab hosts in its tab strip.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(
+    Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, serde::Serialize, serde::Deserialize,
+)]
 pub enum AppKind {
     Word,
     Excel,

@@ -9,7 +9,7 @@ pub const RESIZE_EDGE_DIP: i32 = 8;
 /// Width of the close (x) button inside a tab, at the tab's right end.
 const TAB_CLOSE_W_DIP: i32 = 28;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Rect {
     pub left: i32,
     pub top: i32,
