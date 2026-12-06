@@ -11,8 +11,9 @@ use windows::Win32::UI::WindowsAndMessaging::WS_MAXIMIZE;
 use crate::paths;
 use crate::restore::taskbar_list;
 use crate::win::window::{
-    get_restore_rect, get_styles, is_iconic, is_window, is_zoomed, set_rect, set_styles,
-    show_maximize, show_normal, show_window, window_text,
+    get_restore_rect, get_styles, hide_window, is_iconic, is_window, is_zoomed, post_close,
+    set_foreground, set_rect, set_rect_top, set_styles, show_maximize, show_normal, show_window,
+    window_text,
 };
 
 /// Adopts a top-level Office document window under the tab strip.
@@ -101,5 +102,32 @@ pub fn release(tab: &Tab, state: &mut PersistedState) {
     state.orphans.retain(|o| o.hwnd != tab.hwnd);
     if let Err(e) = state::save(&paths::state_file(), state) {
         eprintln!("không lưu được trạng thái sau khi nhả cửa sổ ({e})");
+    }
+}
+
+/// Shows, positions, and brings an adopted tab's Office window to the foreground.
+/// Never calls `SetFocus` across processes and never calls `AttachThreadInput`.
+pub fn activate_tab(hwnd: HWND, group_rect: Rect, dpi: u32) {
+    if !is_window(hwnd) {
+        return;
+    }
+    show_window(hwnd);
+    let doc_rect = layout::document_rect(group_rect, dpi);
+    set_rect_top(hwnd, doc_rect);
+    set_foreground(hwnd);
+}
+
+/// Hides an inactive attached Office window without altering its styles or taskbar state.
+pub fn hide_tab(hwnd: HWND) {
+    if is_window(hwnd) {
+        hide_window(hwnd);
+    }
+}
+
+/// Politely asks an Office document window to close via `WM_CLOSE`.
+/// Never removes the tab immediately: Office may prompt "Save changes?" and the user may Cancel.
+pub fn request_close(hwnd: HWND) {
+    if is_window(hwnd) {
+        post_close(hwnd);
     }
 }

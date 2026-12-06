@@ -149,6 +149,22 @@ impl Frame {
         self.hwnd
     }
 
+    pub fn dpi(&self) -> u32 {
+        window_dpi(self.hwnd)
+    }
+
+    pub fn rect(&self) -> Option<Rect> {
+        let mut rc = RECT::default();
+        // SAFETY: valid out-pointer for this live frame window.
+        unsafe { GetWindowRect(self.hwnd, &mut rc) }.ok()?;
+        Some(Rect {
+            left: rc.left,
+            top: rc.top,
+            right: rc.right,
+            bottom: rc.bottom,
+        })
+    }
+
     pub fn set_geometry(&self, r: Rect) {
         let w = r.width().max(1);
         let h = r.height().max(1);

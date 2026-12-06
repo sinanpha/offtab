@@ -1,11 +1,12 @@
 use offtab_core::layout::Rect;
 use offtab_core::style::WindowStyles;
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextW,
-    IsIconic, IsWindow, IsWindowVisible, IsZoomed, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    GWL_EXSTYLE, GWL_STYLE, GW_OWNER, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_SHOW, SW_SHOWNORMAL, WINDOWPLACEMENT,
+    IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HWND_TOP,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE,
+    SW_SHOW, SW_SHOWNORMAL, WINDOWPLACEMENT, WM_CLOSE,
 };
 
 pub fn is_window(hwnd: HWND) -> bool {
@@ -105,6 +106,27 @@ pub fn show_window(hwnd: HWND) {
 pub fn hide_window(hwnd: HWND) {
     // SAFETY: standard window state change on a live handle.
     let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+}
+
+pub fn set_rect_top(hwnd: HWND, r: Rect) {
+    let w = r.width();
+    let h = r.height();
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    // SAFETY: positions a live top-level Office window above the frame body without
+    // changing parent/owner or stealing activation.
+    let _ = unsafe { SetWindowPos(hwnd, Some(HWND_TOP), r.left, r.top, w, h, SWP_NOACTIVATE) };
+}
+
+pub fn set_foreground(hwnd: HWND) {
+    // SAFETY: standard cross-process foreground switch (never SetFocus / AttachThreadInput).
+    let _ = unsafe { SetForegroundWindow(hwnd) };
+}
+
+pub fn post_close(hwnd: HWND) {
+    // SAFETY: asynchronous polite close request so Office can show "Save changes?" if needed.
+    let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
 }
 
 pub fn get_styles(hwnd: HWND) -> WindowStyles {
