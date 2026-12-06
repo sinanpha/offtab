@@ -18,22 +18,21 @@ fix loop, rồi review toàn nhánh ở cuối.
 | 4 | `layout.rs` — hình học, hit test | xong, review sạch (2 fix round) | `..cbd070d` |
 | 5 | `model.rs` — mô hình tab | xong, review **Approved** | `73d7fd3` |
 | 6 | `state.rs` + `paths.rs` + `restore_orphans` | xong + **kiểm tay ĐẠT** | `f72364a` |
+| 7 | `frame.rs` + `render.rs` + `--demo` | code xong + smoke test ĐẠT (chờ kiểm tay hiển thị/DPI) | `54aa45b` |
 
-64 test xanh, `cargo fmt --check` sạch, `cargo check` xanh cả `x86_64` và `i686`, `cargo tree -p offtab-core` không kéo `windows`.
+67 test xanh (64 core + 3 host), `cargo fmt --check` sạch, `cargo check` xanh cả `x86_64` và `i686`, `cargo tree -p offtab-core` không kéo `windows`.
 
 Kết quả kiểm tay Task 3: [`docs/kiem-thu/task-3.md`](kiem-thu/task-3.md).
 
 ## Điểm tiếp tục
 
-**Task 7 (cửa sổ thanh tab + vẽ bằng Direct2D + `--demo`).** Chưa đụng tới Office.
-Khi làm Task 7 **nhớ áp dụng các phán quyết R2, R12, R13** ở bên dưới (đặc biệt
-R2: tạo frame bằng `WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN` + `WM_NCCALCSIZE`,
-không dùng `WS_POPUP`).
+**Kiểm tay hiển thị/DPI cho Task 7 (`cargo run -p offtab-host -- --demo`)**, sau
+đó sang **Task 8 (lọc + nhận/nhả cửa sổ Office với `--sandbox-only`)**.
+Task 8 là task đầu tiên chạm cửa sổ Office thật — nhớ đọc kỹ phần đo thật trên
+Word bên dưới và giữ lưới an toàn §10 (hỏi người dùng trước khi cần đóng Word).
 
-Còn lại: Task 7–13 (frame + Direct2D, lọc/nhận cửa sổ, chuyển tab, non-client +
-Snap, WinEventHook, tách/nhập lại, Excel + PowerPoint + hai bitness).
-Nhánh tạm `wip/task6-state` (`8e38748`) đã được hoàn thiện vào `f72364a` và có
-thể xoá.
+Còn lại: Task 8–13 (lọc/nhận cửa sổ, chuyển tab, non-client + Snap, WinEventHook,
+tách/nhập lại, Excel + PowerPoint + hai bitness).
 
 ## Phán quyết đã ra (không có trong kế hoạch)
 
