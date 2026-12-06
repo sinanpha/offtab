@@ -1,12 +1,15 @@
 mod adopt;
 mod app;
 mod frame;
+mod ipc;
 mod nonclient;
 mod paths;
 mod render;
 mod restore;
 mod watch;
 mod win;
+
+use std::time::{Duration, Instant};
 
 use offtab_core::app::AppKind;
 use offtab_core::layout::{self, Rect};
@@ -15,14 +18,15 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, IsZoomed, ShowWindow, TranslateMessage, MSG, SW_MAXIMIZE,
-    SW_MINIMIZE, SW_RESTORE,
+    DispatchMessageW, GetMessageW, IsZoomed, KillTimer, SetTimer, ShowWindow, TranslateMessage,
+    MSG, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WM_TIMER,
 };
 
 use crate::app::App;
 use crate::frame::{Frame, FrameMsg};
 
-const USAGE: &str = "usage: offtab [--sandbox-only | --restore-all | --demo[=word|excel|ppt]]";
+const USAGE: &str =
+    "usage: offtab [--sandbox-only | --all | --from-addin | --restore-all | --demo[=word|excel|ppt]]";
 
 fn main() {
     // SAFETY: plain process-wide setting, no pointers; must run before any window exists.
@@ -84,13 +88,25 @@ fn main() {
             }
         }
         [] => {
-            if let Err(e) = run_host(true, persisted) {
+            if let Err(e) = run_host(true, false, persisted) {
                 eprintln!("lỗi chạy host ({e})");
                 std::process::exit(1);
             }
         }
         [flag] if flag == "--sandbox-only" => {
-            if let Err(e) = run_host(true, persisted) {
+            if let Err(e) = run_host(true, false, persisted) {
+                eprintln!("lỗi chạy host ({e})");
+                std::process::exit(1);
+            }
+        }
+        [flag] if flag == "--all" => {
+            if let Err(e) = run_host(false, false, persisted) {
+                eprintln!("lỗi chạy host ({e})");
+                std::process::exit(1);
+            }
+        }
+        [flag] if flag == "--from-addin" => {
+            if let Err(e) = run_host(false, true, persisted) {
                 eprintln!("lỗi chạy host ({e})");
                 std::process::exit(1);
             }
@@ -102,21 +118,58 @@ fn main() {
     }
 }
 
-fn run_host(sandbox_only: bool, persisted: PersistedState) -> windows::core::Result<()> {
+fn run_host(
+    sandbox_only: bool,
+    from_addin: bool,
+    persisted: PersistedState,
+) -> windows::core::Result<()> {
+    let _host_mutex = if from_addin {
+        match ipc::HostMutex::acquire()? {
+            Some(m) => Some(m),
+            None => return Ok(()), // Another host instance is already running.
+        }
+    } else {
+        None
+    };
+
+    let (ipc_tx, ipc_rx) = std::sync::mpsc::channel();
+    let ipc_server = if from_addin {
+        Some(ipc::IpcServer::start(ipc_tx)?)
+    } else {
+        None
+    };
+
     let (tx, rx) = std::sync::mpsc::channel();
     let watch_handle = watch::install(tx)?;
 
     let mut app = App::new(sandbox_only, persisted);
     let adopted = app.adopt_existing()?;
-    if adopted == 0 && !app.has_active_work() {
-        println!("không tìm thấy cửa sổ Office hợp lệ nào trong sandbox");
+    if !from_addin && adopted == 0 && !app.has_active_work() {
+        if sandbox_only {
+            println!("không tìm thấy cửa sổ Office hợp lệ nào trong sandbox");
+        } else {
+            println!("không tìm thấy cửa sổ Office hợp lệ nào đang mở");
+        }
         return Ok(());
     }
+
+    // In `--from-addin` mode, allow up to 15s for the launching add-in to connect on the pipe
+    // so a stray invocation can never linger in the background (spec §4: 0 byte RAM).
+    let startup_deadline = Instant::now() + Duration::from_secs(15);
+    let idle_timer_id = if from_addin {
+        // SAFETY: thread-owned timer (hwnd = None) delivering WM_TIMER every 1s.
+        unsafe { SetTimer(None, 0, 1000, None) }
+    } else {
+        0
+    };
 
     let mut msg = MSG::default();
     // SAFETY: standard Win32 message loop for the host UI thread.
     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
-        if msg.message != watch::WM_APP_WATCH_WAKE {
+        if msg.message != watch::WM_APP_WATCH_WAKE
+            && msg.message != ipc::WM_APP_IPC_WAKE
+            && msg.message != WM_TIMER
+        {
             unsafe {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
@@ -126,15 +179,30 @@ fn run_host(sandbox_only: bool, persisted: PersistedState) -> windows::core::Res
         for ev in rx.try_iter() {
             app.handle_watch_event(ev);
         }
-        if !app.poll_frames() {
+        for ev in ipc_rx.try_iter() {
+            app.handle_ipc_event(ev);
+        }
+        let still_active = app.poll_frames();
+        if from_addin {
+            let waiting_first_client =
+                !app.ever_had_ipc_client() && Instant::now() < startup_deadline;
+            if !still_active && !app.has_ipc_clients() && !waiting_first_client {
+                break;
+            }
+        } else if !still_active {
             break;
         }
     }
 
+    if idle_timer_id != 0 {
+        let _ = unsafe { KillTimer(None, idle_timer_id) };
+    }
     // Unhook before releasing windows on exit so release changes do not feed back into hooks.
     drop(watch_handle);
-    // Release every adopted Office window cleanly before exiting so none are left headless.
+    // Release every adopted Office window cleanly before closing the pipe so add-in watchdogs
+    // see healthy windows and do not trigger crash-recovery.
     app.release_all();
+    drop(ipc_server);
     Ok(())
 }
 

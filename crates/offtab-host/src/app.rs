@@ -3,6 +3,7 @@ use std::ffi::c_void;
 
 use offtab_core::app::AppKind;
 use offtab_core::filter;
+use offtab_core::ipc::ClientMsg;
 use offtab_core::layout::{self, STRIP_HEIGHT_DIP};
 use offtab_core::model::{Group, Model, Tab, TabState};
 use offtab_core::state::{self, PersistedState};
@@ -15,6 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::adopt;
 use crate::frame::{Frame, FrameMsg};
+use crate::ipc::IpcEvent;
 use crate::paths;
 use crate::watch::WatchEvent;
 use crate::win;
@@ -36,6 +38,8 @@ pub struct App {
     ppt_slideshow_suspended: bool,
     ppt_suspended_hwnds: Vec<isize>,
     ppt_suspended_active: Option<isize>,
+    connected_clients: BTreeSet<(u32, AppKind)>,
+    ever_had_ipc_client: bool,
 }
 
 impl App {
@@ -49,6 +53,8 @@ impl App {
             ppt_slideshow_suspended: false,
             ppt_suspended_hwnds: Vec::new(),
             ppt_suspended_active: None,
+            connected_clients: BTreeSet::new(),
+            ever_had_ipc_client: false,
         }
     }
 
@@ -609,6 +615,153 @@ impl App {
             frame.show();
         }
         self.sync_group(AppKind::PowerPoint);
+    }
+
+    /// Handles a message or lifecycle notification from `ipc::IpcServer` (add-in DLL).
+    pub fn handle_ipc_event(&mut self, ev: IpcEvent) {
+        match ev {
+            IpcEvent::Client(ClientMsg::Hello { pid, app }) => {
+                self.connected_clients.insert((pid, app));
+                self.ever_had_ipc_client = true;
+            }
+            IpcEvent::Client(ClientMsg::WindowOpened {
+                app,
+                hwnd: raw,
+                title,
+                path,
+                ..
+            }) => {
+                if app == AppKind::PowerPoint && self.ppt_slideshow_suspended {
+                    return;
+                }
+                let hwnd = HWND(raw as *mut c_void);
+                if !win::window::is_window(hwnd) || win::process::is_low_integrity(hwnd) {
+                    return;
+                }
+                if self.sandbox_only {
+                    let sandbox_dir = paths::sandbox_dir().to_string_lossy().into_owned();
+                    let ok = path
+                        .as_deref()
+                        .is_some_and(|p| filter::is_path_in_sandbox(p, &sandbox_dir));
+                    if !ok {
+                        return;
+                    }
+                }
+
+                // Already tracked: enrich with exact title & path from Office object model.
+                if let Some(existing_app) = self.model.app_of(raw) {
+                    if let Some(group) = self.model.group_mut(existing_app) {
+                        if let Some(tab) = group.tabs.iter_mut().find(|t| t.hwnd == raw) {
+                            if !title.trim().is_empty() {
+                                tab.title = title;
+                            }
+                            if path.is_some() {
+                                tab.path = path;
+                            }
+                        }
+                    }
+                    self.sync_group(existing_app);
+                    return;
+                }
+
+                if path
+                    .as_deref()
+                    .is_some_and(|p| contains_detached_path(&self.persisted.detached_paths, p))
+                {
+                    self.add_detached_window(app, hwnd, path);
+                    if self.frames.contains_key(&app) {
+                        self.sync_group(app);
+                    }
+                    return;
+                }
+
+                let monitors = win::discover::display_monitors();
+                let created_new = !self.frames.contains_key(&app);
+                if self.ensure_frame(app, hwnd, &monitors).is_err() {
+                    return;
+                }
+                let (group_rect, dpi) = match self.frames.get(&app) {
+                    Some(f) => (f.rect().unwrap_or_default(), f.dpi()),
+                    None => return,
+                };
+
+                match adopt::adopt(hwnd, app, group_rect, dpi, &mut self.persisted) {
+                    Ok(mut tab) => {
+                        if !title.trim().is_empty() {
+                            tab.title = title;
+                        }
+                        tab.path = path;
+                        self.model.add(app, tab);
+                        self.model.activate(raw);
+                        if created_new {
+                            if let Some(frame) = self.frames.get(&app) {
+                                frame.show();
+                            }
+                        }
+                        self.sync_group(app);
+                    }
+                    Err(e) => {
+                        eprintln!("không nhận được cửa sổ từ add-in HWND 0x{:X} ({e})", raw);
+                        if created_new && self.model.group(app).is_none() {
+                            self.frames.remove(&app);
+                        }
+                    }
+                }
+            }
+            IpcEvent::Client(ClientMsg::WindowTitleChanged {
+                hwnd: raw,
+                title,
+                path,
+            }) => {
+                if let Some(app) = self.model.app_of(raw) {
+                    let mut changed = false;
+                    if let Some(group) = self.model.group_mut(app) {
+                        if let Some(tab) = group.tabs.iter_mut().find(|t| t.hwnd == raw) {
+                            if !title.trim().is_empty() && tab.title != title {
+                                tab.title = title;
+                                changed = true;
+                            }
+                            if path.is_some() && tab.path != path {
+                                tab.path = path;
+                                changed = true;
+                            }
+                        }
+                    }
+                    if changed {
+                        self.sync_group(app);
+                    }
+                }
+            }
+            IpcEvent::Client(ClientMsg::WindowActivated { hwnd: raw }) => {
+                if let Some(app) = self.model.app_of(raw) {
+                    if app == AppKind::PowerPoint && self.ppt_slideshow_suspended {
+                        return;
+                    }
+                    if self.model.activate(raw) {
+                        self.sync_group(app);
+                    }
+                }
+            }
+            IpcEvent::Client(ClientMsg::WindowClosed { hwnd: raw }) => {
+                if !win::window::is_window(HWND(raw as *mut c_void)) {
+                    self.remove_dead_hwnd(raw);
+                }
+            }
+            IpcEvent::Client(ClientMsg::Bye { pid })
+            | IpcEvent::ClientDisconnected { pid, .. }
+            | IpcEvent::ProcessExited { pid, .. } => {
+                self.connected_clients.retain(|&(p, _)| p != pid);
+                self.prune_closed_tabs();
+            }
+        }
+    }
+
+    pub fn has_ipc_clients(&self) -> bool {
+        !self.connected_clients.is_empty()
+    }
+
+    pub fn ever_had_ipc_client(&self) -> bool {
+        self.ever_had_ipc_client
     }
 
     pub fn has_active_work(&self) -> bool {
@@ -1272,5 +1425,56 @@ mod tests {
         assert!(app.ppt_suspended_hwnds.is_empty());
         assert_eq!(app.model.group(AppKind::Word).unwrap().active, Some(0));
         assert_eq!(app.model.group(AppKind::Excel).unwrap().active, Some(0));
+    }
+
+    #[test]
+    fn ipc_client_lifecycle_tracks_hello_bye_and_crash_exit() {
+        let mut app = App::new(false, PersistedState::default());
+        assert!(!app.ever_had_ipc_client());
+        assert!(!app.has_ipc_clients());
+
+        app.handle_ipc_event(IpcEvent::Client(ClientMsg::Hello {
+            pid: 1001,
+            app: AppKind::Word,
+        }));
+        app.handle_ipc_event(IpcEvent::Client(ClientMsg::Hello {
+            pid: 2002,
+            app: AppKind::Excel,
+        }));
+        assert!(app.ever_had_ipc_client());
+        assert!(app.has_ipc_clients());
+
+        app.handle_ipc_event(IpcEvent::Client(ClientMsg::Bye { pid: 1001 }));
+        assert!(app.has_ipc_clients());
+
+        app.handle_ipc_event(IpcEvent::ProcessExited {
+            pid: 2002,
+            app: AppKind::Excel,
+        });
+        assert!(!app.has_ipc_clients());
+    }
+
+    #[test]
+    fn ipc_title_changed_updates_tab_title_and_path() {
+        let mut app = App::new(false, PersistedState::default());
+        app.model.add(
+            AppKind::Word,
+            Tab {
+                hwnd: 123_456_789,
+                title: "Document1 - Word".into(),
+                path: None,
+                original: WindowStyles::default(),
+                original_rect: Rect::default(),
+                state: TabState::Attached,
+            },
+        );
+        app.handle_ipc_event(IpcEvent::Client(ClientMsg::WindowTitleChanged {
+            hwnd: 123_456_789,
+            title: "Final.docx - Word".into(),
+            path: Some(r"C:\Work\Final.docx".into()),
+        }));
+        let tab = app.model.tab(123_456_789).unwrap();
+        assert_eq!(tab.title, "Final.docx - Word");
+        assert_eq!(tab.path.as_deref(), Some(r"C:\Work\Final.docx"));
     }
 }
