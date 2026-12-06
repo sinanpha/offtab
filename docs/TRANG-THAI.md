@@ -17,26 +17,23 @@ fix loop, rồi review toàn nhánh ở cuối.
 | 3 | `offtab.exe --restore-all` | xong, review sạch (1 fix round) + **kiểm tay ĐẠT** | `..7022c61` |
 | 4 | `layout.rs` — hình học, hit test | xong, review sạch (2 fix round) | `..cbd070d` |
 | 5 | `model.rs` — mô hình tab | xong, review **Approved** | `73d7fd3` |
+| 6 | `state.rs` + `paths.rs` + `restore_orphans` | xong + **kiểm tay ĐẠT** | `f72364a` |
 
-58 test xanh, `cargo fmt --check` sạch, `cargo check` xanh cả `x86_64` và `i686`.
+64 test xanh, `cargo fmt --check` sạch, `cargo check` xanh cả `x86_64` và `i686`, `cargo tree -p offtab-core` không kéo `windows`.
 
 Kết quả kiểm tay Task 3: [`docs/kiem-thu/task-3.md`](kiem-thu/task-3.md).
 
-## Đang dở — điểm tiếp tục
+## Điểm tiếp tục
 
-**Task 6 (file trạng thái + khôi phục orphan) làm dở, CHƯA biên dịch được.**
-Phần dở nằm ở nhánh `wip/task6-state`, commit `8e38748`. Nó có
-`crates/offtab-core/src/state.rs` và các derive serde, nhưng:
+**Task 7 (cửa sổ thanh tab + vẽ bằng Direct2D + `--demo`).** Chưa đụng tới Office.
+Khi làm Task 7 **nhớ áp dụng các phán quyết R2, R12, R13** ở bên dưới (đặc biệt
+R2: tạo frame bằng `WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN` + `WM_NCCALCSIZE`,
+không dùng `WS_POPUP`).
 
-- thiếu `derive(Default)` cho `layout::Rect` (và kiểm lại `style::WindowStyles`);
-- phần host chưa làm: `crates/offtab-host/src/paths.rs` (`state_file()`) và
-  `restore::restore_orphans`.
-
-Tiếp tục bằng cách lấy lại nhánh đó hoặc làm lại Task 6 từ brief — nhưng **phải
-đọc các phán quyết dưới đây trước**, vì chúng không nằm trong kế hoạch.
-
-Còn lại sau đó: Task 7–13 (frame + Direct2D, lọc/nhận cửa sổ, chuyển tab,
-non-client + Snap, WinEventHook, tách/nhập lại, Excel + PowerPoint + hai bitness).
+Còn lại: Task 7–13 (frame + Direct2D, lọc/nhận cửa sổ, chuyển tab, non-client +
+Snap, WinEventHook, tách/nhập lại, Excel + PowerPoint + hai bitness).
+Nhánh tạm `wip/task6-state` (`8e38748`) đã được hoàn thiện vào `f72364a` và có
+thể xoá.
 
 ## Phán quyết đã ra (không có trong kế hoạch)
 
