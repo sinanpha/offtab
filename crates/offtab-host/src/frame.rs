@@ -9,8 +9,9 @@ use offtab_core::layout::{self, Hit, Rect};
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, ClientToScreen, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromWindow,
-    ScreenToClient, HBRUSH, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
+    BeginPaint, ClientToScreen, CombineRgn, CreateRectRgn, DeleteObject, EndPaint, GetMonitorInfoW,
+    InvalidateRect, MonitorFromWindow, ScreenToClient, SetWindowRgn, HBRUSH, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, RGN_DIFF,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
@@ -21,17 +22,18 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::ExtractIconExW;
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-    DestroyWindow, GetClientRect, GetWindowLongPtrW, IsIconic, IsWindow, IsZoomed, LoadCursorW,
-    LoadIconW, RegisterClassExW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
+    DestroyWindow, GetClientRect, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindow, IsZoomed,
+    LoadCursorW, LoadIconW, RegisterClassExW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
     SetWindowPos, ShowWindow, TrackPopupMenu, CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW,
-    GWLP_USERDATA, HICON, HTCLOSE, HTMAXBUTTON, HTMINBUTTON, HWND_TOP, ICON_BIG, ICON_SMALL,
-    IDC_ARROW, IDI_APPLICATION, MF_STRING, NCCALCSIZE_PARAMS, SIZE_MAXIMIZED, SIZE_MINIMIZED,
-    SIZE_RESTORED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
-    SW_SHOW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_CLOSE, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_NCCALCSIZE,
-    WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE,
-    WM_PAINT, WM_RBUTTONUP, WM_SETICON, WM_SIZE, WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_CLIPCHILDREN,
-    WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
+    GWLP_USERDATA, HICON, HTCLOSE, HTMAXBUTTON, HTMINBUTTON, ICON_BIG, ICON_SMALL, IDC_ARROW,
+    IDI_APPLICATION, MF_STRING, NCCALCSIZE_PARAMS, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED,
+    SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SW_HIDE, SW_SHOW, SW_SHOWMAXIMIZED, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOWPOS,
+    WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE,
+    WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY,
+    WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_PAINT, WM_RBUTTONUP,
+    WM_SETICON, WM_SIZE, WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW,
+    WS_OVERLAPPEDWINDOW,
 };
 
 use crate::render::TabStripRenderer;
@@ -63,9 +65,13 @@ struct ViewState {
     tracking_leave: bool,
     tracking_nc_leave: bool,
     was_minimized: bool,
+    in_size_move: bool,
+    last_doc_rect: Option<(isize, Rect)>,
+    last_rgn_key: Option<(i32, i32, i32, i32, i32, i32)>,
 }
 
 struct FrameInner {
+    hollow_body: bool,
     view: RefCell<ViewState>,
     renderer: RefCell<Option<TabStripRenderer>>,
     queue: RefCell<VecDeque<FrameMsg>>,
@@ -80,9 +86,14 @@ pub struct Frame {
 
 impl Frame {
     pub fn create(app: AppKind) -> windows::core::Result<Frame> {
+        Self::create_with_mode(app, true)
+    }
+
+    pub fn create_with_mode(app: AppKind, hollow_body: bool) -> windows::core::Result<Frame> {
         register_class(app)?;
 
         let inner = Rc::new(FrameInner {
+            hollow_body,
             view: RefCell::new(ViewState {
                 titles: Vec::new(),
                 detached: Vec::new(),
@@ -92,6 +103,9 @@ impl Frame {
                 tracking_leave: false,
                 tracking_nc_leave: false,
                 was_minimized: false,
+                in_size_move: false,
+                last_doc_rect: None,
+                last_rgn_key: None,
             }),
             renderer: RefCell::new(None),
             queue: RefCell::new(VecDeque::new()),
@@ -134,7 +148,7 @@ impl Frame {
             }
         };
 
-        let renderer = TabStripRenderer::new(hwnd, app)?;
+        let renderer = TabStripRenderer::new(app)?;
         *inner.renderer.borrow_mut() = Some(renderer);
 
         let owned_icons = apply_app_icons(hwnd, app);
@@ -152,6 +166,7 @@ impl Frame {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
             )
         };
+        update_window_region(hwnd, &inner);
 
         Ok(Frame {
             hwnd,
@@ -168,8 +183,24 @@ impl Frame {
         window_dpi(self.hwnd)
     }
 
+    pub fn is_maximized(&self) -> bool {
+        // SAFETY: read-only maximized state query on live handle.
+        unsafe { IsZoomed(self.hwnd).as_bool() }
+    }
+
+    pub fn is_in_size_move(&self) -> bool {
+        self.inner.view.borrow().in_size_move
+    }
+
     pub fn rect(&self) -> Option<Rect> {
         client_rect_screen(self.hwnd)
+    }
+
+    pub fn document_rect(&self) -> Option<Rect> {
+        let client = self.rect()?;
+        let dpi = self.dpi();
+        let border = frame_border_px(self.hwnd, self.inner.hollow_body, dpi);
+        Some(layout::document_rect_with_border(client, dpi, border))
     }
 
     pub fn set_geometry(&self, r: Rect) {
@@ -187,6 +218,7 @@ impl Frame {
                 SWP_NOZORDER | SWP_NOACTIVATE,
             )
         };
+        update_window_region(self.hwnd, &self.inner);
     }
 
     pub fn set_tabs_with_states(
@@ -201,20 +233,32 @@ impl Frame {
         view.active = active;
     }
 
-    /// Associates the currently active Office document window so `WM_WINDOWPOSCHANGED`
-    /// keeps it positioned under the strip and above the frame's body area.
-    pub fn set_active_doc(&self, doc: Option<HWND>) {
-        self.inner.view.borrow_mut().active_doc = doc;
-        self.sync_active_doc();
+    /// Associates the currently active Office document window without moving it immediately
+    /// (caller is about to position/activate it explicitly).
+    pub fn set_active_doc_only(&self, doc: Option<HWND>) {
+        let mut view = self.inner.view.borrow_mut();
+        view.active_doc = doc;
+        view.last_doc_rect = None;
     }
 
-    pub fn sync_active_doc(&self) {
-        sync_active_doc_for(self.hwnd, &self.inner, None);
+    /// Associates the currently active Office document window so `WM_WINDOWPOSCHANGED`
+    /// keeps it positioned snugly inside the frame's hollow cutout.
+    pub fn set_active_doc(&self, doc: Option<HWND>) {
+        self.set_active_doc_only(doc);
+        sync_active_doc_for(self.hwnd, &self.inner, None, true);
     }
 
     pub fn show(&self) {
         // SAFETY: live window handle.
         let _ = unsafe { ShowWindow(self.hwnd, SW_SHOW) };
+        update_window_region(self.hwnd, &self.inner);
+        self.redraw();
+    }
+
+    pub fn show_maximized(&self) {
+        // SAFETY: live window handle; starts directly maximized on monitor work area.
+        let _ = unsafe { ShowWindow(self.hwnd, SW_SHOWMAXIMIZED) };
+        update_window_region(self.hwnd, &self.inner);
         self.redraw();
     }
 
@@ -224,8 +268,7 @@ impl Frame {
     }
 
     pub fn redraw(&self) {
-        // SAFETY: live window handle; triggers WM_PAINT without GDI erase flash.
-        let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
+        invalidate_strip(self.hwnd, self.inner.hollow_body);
     }
 
     pub fn drain_msgs(&self) -> Vec<FrameMsg> {
@@ -484,7 +527,97 @@ pub(crate) fn client_rect_screen(hwnd: HWND) -> Option<Rect> {
     })
 }
 
-fn sync_active_doc_for(frame_hwnd: HWND, inner: &FrameInner, dpi_override: Option<u32>) {
+fn frame_border_px(hwnd: HWND, hollow_body: bool, dpi: u32) -> i32 {
+    if !hollow_body || unsafe { IsZoomed(hwnd).as_bool() } {
+        0
+    } else {
+        layout::scale(layout::FRAME_BORDER_DIP, dpi)
+    }
+}
+
+fn invalidate_strip(hwnd: HWND, hollow_body: bool) {
+    if !hollow_body {
+        let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+        return;
+    }
+    let (w, h) = client_size(hwnd);
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let strip_h = layout::scale(layout::STRIP_HEIGHT_DIP, window_dpi(hwnd)).min(h);
+    let rc = RECT {
+        left: 0,
+        top: 0,
+        right: w,
+        bottom: strip_h,
+    };
+    // SAFETY: live window handle; invalidating only the strip avoids touching borders unnecessarily.
+    let _ = unsafe { InvalidateRect(Some(hwnd), Some(&rc), false) };
+}
+
+/// Carves a hollow cutout below the tab strip via `SetWindowRgn` so `Frame` can NEVER
+/// cover the Office document window underneath — even when `Frame` is foreground or maximized.
+fn update_window_region(hwnd: HWND, inner: &FrameInner) {
+    if !inner.hollow_body {
+        return;
+    }
+    if unsafe { IsIconic(hwnd).as_bool() } {
+        return;
+    }
+    let mut win_rc = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut win_rc) }.is_err() {
+        return;
+    }
+    let Some(client) = client_rect_screen(hwnd) else {
+        return;
+    };
+    let w = client.width();
+    let h = client.height();
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let dx = client.left - win_rc.left;
+    let dy = client.top - win_rc.top;
+    let dpi = window_dpi(hwnd);
+    let strip_h = layout::scale(layout::STRIP_HEIGHT_DIP, dpi).min(h);
+    let border_px = frame_border_px(hwnd, true, dpi);
+    let key = (dx, dy, w, h, strip_h, border_px);
+
+    {
+        let mut view = inner.view.borrow_mut();
+        if view.last_rgn_key == Some(key) {
+            return;
+        }
+        view.last_rgn_key = Some(key);
+    }
+
+    // SAFETY: creating GDI regions for this live frame; Windows takes ownership on SetWindowRgn != 0.
+    unsafe {
+        let rgn = if border_px == 0 || h <= strip_h + border_px {
+            CreateRectRgn(dx, dy, dx + w, dy + strip_h)
+        } else {
+            let outer = CreateRectRgn(dx, dy, dx + w, dy + h);
+            let hole_left = dx + border_px;
+            let hole_top = dy + strip_h;
+            let hole_right = (dx + w - border_px).max(hole_left);
+            let hole_bottom = (dy + h - border_px).max(hole_top);
+            let hole = CreateRectRgn(hole_left, hole_top, hole_right, hole_bottom);
+            let _ = CombineRgn(Some(outer), Some(outer), Some(hole), RGN_DIFF);
+            let _ = DeleteObject(hole.into());
+            outer
+        };
+        if SetWindowRgn(hwnd, Some(rgn), true) == 0 {
+            let _ = DeleteObject(rgn.into());
+        }
+    }
+}
+
+fn sync_active_doc_for(
+    frame_hwnd: HWND,
+    inner: &FrameInner,
+    dpi_override: Option<u32>,
+    force: bool,
+) {
     // SAFETY: skip positioning when the frame is minimized (rect is off-screen).
     if unsafe { IsIconic(frame_hwnd).as_bool() } {
         return;
@@ -501,19 +634,28 @@ fn sync_active_doc_for(frame_hwnd: HWND, inner: &FrameInner, dpi_override: Optio
         return;
     };
     let dpi = dpi_override.unwrap_or_else(|| window_dpi(frame_hwnd));
-    let doc_rect = layout::document_rect(frame_rect, dpi);
-    // Placing `doc` at HWND_TOP with SWP_NOACTIVATE (and without SWP_NOOWNERZORDER) keeps
-    // the Office window visible above the frame body while leaving owned modal dialogs on top.
+    let border_px = frame_border_px(frame_hwnd, inner.hollow_body, dpi);
+    let doc_rect = layout::document_rect_with_border(frame_rect, dpi, border_px);
+    let doc_raw = doc.0 as isize;
+    {
+        let mut view = inner.view.borrow_mut();
+        if !force && view.last_doc_rect == Some((doc_raw, doc_rect)) {
+            return;
+        }
+        view.last_doc_rect = Some((doc_raw, doc_rect));
+    }
+    // Asynchronous cross-process move/resize (SWP_ASYNCWINDOWPOS | SWP_NOZORDER) keeps
+    // the tab strip silky smooth during drag/resize without stalling on Office's UI thread.
     // SAFETY: live Office window handle; no SetParent/owner/AttachThreadInput.
     let _ = unsafe {
         SetWindowPos(
             doc,
-            Some(HWND_TOP),
+            None,
             doc_rect.left,
             doc_rect.top,
             doc_rect.width().max(1),
             doc_rect.height().max(1),
-            SWP_NOACTIVATE,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
         )
     };
 }
@@ -654,7 +796,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             // SAFETY: balanced BeginPaint/EndPaint pair.
-            let _ = unsafe { BeginPaint(hwnd, &mut ps) };
+            let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
             if let Some(inner) = get_inner(hwnd) {
                 let (titles, detached, active, hover) = {
                     let v = inner.view.borrow();
@@ -662,13 +804,42 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 };
                 let size = client_size(hwnd);
                 let dpi = window_dpi(hwnd);
+                let border_px = frame_border_px(hwnd, inner.hollow_body, dpi);
                 if let Some(renderer) = inner.renderer.borrow_mut().as_mut() {
                     renderer.set_hover(hover);
                     renderer.set_detached(&detached);
-                    renderer.draw(&titles, active, dpi, size);
+                    renderer.draw(
+                        hdc,
+                        &titles,
+                        active,
+                        dpi,
+                        size,
+                        border_px,
+                        inner.hollow_body,
+                    );
                 }
             }
             let _ = unsafe { EndPaint(hwnd, &ps) };
+            LRESULT(0)
+        }
+
+        WM_ENTERSIZEMOVE => {
+            if let Some(inner) = get_inner(hwnd) {
+                inner.view.borrow_mut().in_size_move = true;
+            }
+            LRESULT(0)
+        }
+
+        WM_EXITSIZEMOVE => {
+            if let Some(inner) = get_inner(hwnd) {
+                {
+                    let mut view = inner.view.borrow_mut();
+                    view.in_size_move = false;
+                    view.last_doc_rect = None;
+                }
+                update_window_region(hwnd, inner);
+                sync_active_doc_for(hwnd, inner, None, true);
+            }
             LRESULT(0)
         }
 
@@ -687,6 +858,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         }
                     }
                 } else if kind == SIZE_RESTORED || kind == SIZE_MAXIMIZED {
+                    update_window_region(hwnd, inner);
                     let doc_to_show = {
                         let mut v = inner.view.borrow_mut();
                         if v.was_minimized {
@@ -699,18 +871,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     if let Some(doc) = doc_to_show {
                         if unsafe { IsWindow(Some(doc)).as_bool() } {
                             let _ = unsafe { ShowWindow(doc, SW_SHOW) };
-                            sync_active_doc_for(hwnd, inner, None);
+                            sync_active_doc_for(hwnd, inner, None, true);
                         }
+                    } else {
+                        sync_active_doc_for(hwnd, inner, None, false);
                     }
+                    invalidate_strip(hwnd, inner.hollow_body);
                 }
             }
-            let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
             LRESULT(0)
         }
 
         WM_WINDOWPOSCHANGED => {
-            if let Some(inner) = get_inner(hwnd) {
-                sync_active_doc_for(hwnd, inner, None);
+            // SAFETY: lparam points to WINDOWPOS during WM_WINDOWPOSCHANGED.
+            let wp = unsafe { &*(lparam.0 as *const WINDOWPOS) };
+            let moved_or_sized =
+                (wp.flags & (SWP_NOMOVE | SWP_NOSIZE)) != (SWP_NOMOVE | SWP_NOSIZE);
+            if moved_or_sized {
+                if let Some(inner) = get_inner(hwnd) {
+                    update_window_region(hwnd, inner);
+                    sync_active_doc_for(hwnd, inner, None, false);
+                }
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
@@ -731,9 +912,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 )
             };
             if let Some(inner) = get_inner(hwnd) {
-                sync_active_doc_for(hwnd, inner, Some(new_dpi.max(1)));
+                update_window_region(hwnd, inner);
+                sync_active_doc_for(hwnd, inner, Some(new_dpi.max(1)), true);
+                invalidate_strip(hwnd, inner.hollow_body);
             }
-            let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
             LRESULT(0)
         }
 
@@ -756,9 +938,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         )
                     };
                     if let Some(inner) = get_inner(hwnd) {
-                        sync_active_doc_for(hwnd, inner, None);
+                        update_window_region(hwnd, inner);
+                        sync_active_doc_for(hwnd, inner, None, true);
+                        invalidate_strip(hwnd, inner.hollow_body);
                     }
-                    let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
                 } else {
                     let monitors = crate::win::discover::display_monitors();
                     if !monitors.is_empty() {
@@ -777,9 +960,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                                     )
                                 };
                                 if let Some(inner) = get_inner(hwnd) {
-                                    sync_active_doc_for(hwnd, inner, None);
+                                    update_window_region(hwnd, inner);
+                                    sync_active_doc_for(hwnd, inner, None, true);
+                                    invalidate_strip(hwnd, inner.hollow_body);
                                 }
-                                let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
                             }
                         }
                     }

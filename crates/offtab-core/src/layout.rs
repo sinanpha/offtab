@@ -6,6 +6,8 @@ pub const TAB_MIN_W_DIP: i32 = 120;
 pub const TAB_MAX_W_DIP: i32 = 240;
 pub const BUTTON_W_DIP: i32 = 46;
 pub const RESIZE_EDGE_DIP: i32 = 8;
+/// Visible side/bottom resize frame thickness when the group is not maximized.
+pub const FRAME_BORDER_DIP: i32 = 5;
 /// Width of the close (x) button inside a tab, at the tab's right end.
 pub const TAB_CLOSE_W_DIP: i32 = 28;
 
@@ -67,6 +69,22 @@ pub fn document_rect(group: Rect, dpi: u32) -> Rect {
     Rect {
         top: group.top + scale(STRIP_HEIGHT_DIP, dpi),
         ..group
+    }
+}
+
+/// Document bounds sitting below the tab strip and inset by `border_px` on left/right/bottom
+/// (0 when maximized so the document fills edge-to-edge; `scale(FRAME_BORDER_DIP, dpi)` when normal).
+pub fn document_rect_with_border(group: Rect, dpi: u32, border_px: i32) -> Rect {
+    let b = border_px.max(0);
+    let left = group.left + b;
+    let right = (group.right - b).max(left);
+    let bottom = (group.bottom - b).max(group.top);
+    let top = (group.top + scale(STRIP_HEIGHT_DIP, dpi)).min(bottom);
+    Rect {
+        left,
+        top,
+        right,
+        bottom,
     }
 }
 
@@ -215,6 +233,37 @@ mod tests {
             bottom: 1000,
         };
         assert_eq!(document_rect(g, 192).top, 68); // 34 dip * 2
+    }
+
+    #[test]
+    fn document_rect_with_border_zero_matches_document_rect() {
+        let g = Rect {
+            left: 0,
+            top: 56,
+            right: 2880,
+            bottom: 1704,
+        };
+        assert_eq!(document_rect_with_border(g, 192, 0), document_rect(g, 192));
+    }
+
+    #[test]
+    fn document_rect_with_border_insets_left_right_and_bottom() {
+        let g = Rect {
+            left: 100,
+            top: 50,
+            right: 1100,
+            bottom: 750,
+        };
+        let d = document_rect_with_border(g, 96, 5);
+        assert_eq!(
+            d,
+            Rect {
+                left: 105,
+                top: 84,
+                right: 1095,
+                bottom: 745,
+            }
+        );
     }
 
     #[test]

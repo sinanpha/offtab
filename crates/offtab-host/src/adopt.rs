@@ -1,7 +1,8 @@
 use std::ffi::c_void;
 
 use offtab_core::app::AppKind;
-use offtab_core::layout::{self, Rect};
+use offtab_core::filter;
+use offtab_core::layout::Rect;
 use offtab_core::model::{Tab, TabState};
 use offtab_core::state::{self, Orphan, PersistedState};
 use offtab_core::style::{self, WindowStyles};
@@ -12,7 +13,7 @@ use crate::paths;
 use crate::restore::taskbar_list;
 use crate::win::window::{
     get_restore_rect, get_styles, hide_window, is_iconic, is_window, is_zoomed, post_close,
-    set_foreground, set_rect, set_rect_top, set_styles, show_maximize, show_normal, show_window,
+    set_foreground, set_rect, set_rect_async, set_styles, show_maximize, show_normal, show_window,
     window_text,
 };
 
@@ -24,15 +25,18 @@ use crate::win::window::{
 /// changes owner, and never calls `AttachThreadInput`.
 pub fn adopt(
     hwnd: HWND,
-    _app: AppKind,
-    group_rect: Rect,
-    dpi: u32,
+    app: AppKind,
+    doc_rect: Rect,
     state: &mut PersistedState,
 ) -> std::io::Result<Tab> {
     let raw_hwnd = hwnd.0 as isize;
     let original = get_styles(hwnd);
     let original_rect = get_restore_rect(hwnd);
-    let title = window_text(hwnd);
+    let raw_title = window_text(hwnd);
+    let title = filter::extract_document_name(&raw_title, app)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or(raw_title);
 
     // 1. Persist orphan record FIRST, before touching the window.
     state.orphans.retain(|o| o.hwnd != raw_hwnd);
@@ -44,7 +48,7 @@ pub fn adopt(
     state::save(&paths::state_file(), state)?;
 
     // 2. If maximized or minimized, restore to normal state first so Windows releases
-    //    maximized bounds before we strip frame bits and position into `document_rect`.
+    //    maximized bounds before we strip frame bits and position into `doc_rect`.
     if is_zoomed(hwnd) || is_iconic(hwnd) {
         show_normal(hwnd);
     }
@@ -54,8 +58,7 @@ pub fn adopt(
     let current = get_styles(hwnd);
     set_styles(hwnd, style::managed(current));
 
-    // 4. Position snugly below the tab strip.
-    let doc_rect = layout::document_rect(group_rect, dpi);
+    // 4. Position snugly inside the frame's cutout below the tab strip.
     set_rect(hwnd, doc_rect);
 
     // 5. Remove the Office window's own taskbar button (the frame owns the taskbar entry).
@@ -107,13 +110,12 @@ pub fn release(tab: &Tab, state: &mut PersistedState) {
 
 /// Shows, positions, and brings an adopted tab's Office window to the foreground.
 /// Never calls `SetFocus` across processes and never calls `AttachThreadInput`.
-pub fn activate_tab(hwnd: HWND, group_rect: Rect, dpi: u32) {
+pub fn activate_tab(hwnd: HWND, doc_rect: Rect) {
     if !is_window(hwnd) {
         return;
     }
     show_window(hwnd);
-    let doc_rect = layout::document_rect(group_rect, dpi);
-    set_rect_top(hwnd, doc_rect);
+    set_rect_async(hwnd, doc_rect);
     set_foreground(hwnd);
 }
 

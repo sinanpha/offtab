@@ -1,12 +1,13 @@
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::sync::mpsc::Sender;
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::{
-    PostThreadMessageW, EVENT_OBJECT_DESTROY, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE,
-    EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+    GetClassNameW, PostThreadMessageW, EVENT_OBJECT_DESTROY, EVENT_OBJECT_LOCATIONCHANGE,
+    EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
     EVENT_SYSTEM_MINIMIZESTART, OBJID_WINDOW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
     WM_APP,
 };
@@ -29,6 +30,7 @@ struct HookSink {
     tx: Sender<WatchEvent>,
     thread_id: u32,
     wake_posted: Cell<bool>,
+    tracked: HashSet<isize>,
 }
 
 thread_local! {
@@ -65,6 +67,7 @@ pub fn install(tx: Sender<WatchEvent>) -> windows::core::Result<WatchHandle> {
             tx,
             thread_id,
             wake_posted: Cell::new(false),
+            tracked: HashSet::new(),
         });
     });
 
@@ -106,6 +109,34 @@ pub fn install(tx: Sender<WatchEvent>) -> windows::core::Result<WatchHandle> {
     }
 
     Ok(WatchHandle { hooks })
+}
+
+/// Updates the fast-path set of Office HWNDs currently tracked by `App`.
+/// High-frequency global events (`EVENT_OBJECT_LOCATIONCHANGE`, etc.) for non-tracked
+/// windows are dropped directly inside `win_event_proc` without waking the UI loop.
+pub fn set_tracked_hwnds(hwnds: impl IntoIterator<Item = isize>) {
+    WATCH_SINK.with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut() {
+            if let Some(sink) = slot.as_mut() {
+                sink.tracked.clear();
+                sink.tracked.extend(hwnds);
+            }
+        }
+    });
+}
+
+fn is_office_or_slideshow_class(hwnd: HWND) -> bool {
+    let mut buf = [0u16; 64];
+    // SAFETY: stack buffer of 64 UTF-16 code units; read-only class query.
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if len <= 0 {
+        return false;
+    }
+    let class = String::from_utf16_lossy(&buf[..len as usize]);
+    matches!(
+        class.as_str(),
+        "OpusApp" | "XLMAIN" | "PPTFrameClass" | "screenClass"
+    )
 }
 
 /// Clears the coalesced wake flag right before draining the `WatchEvent` channel.
@@ -154,6 +185,21 @@ unsafe extern "system" fn win_event_proc(
     WATCH_SINK.with(|cell| {
         if let Ok(slot) = cell.try_borrow() {
             if let Some(sink) = slot.as_ref() {
+                let raw = hwnd.0 as isize;
+                let accept = match event {
+                    EVENT_SYSTEM_FOREGROUND => true,
+                    EVENT_OBJECT_LOCATIONCHANGE
+                    | EVENT_OBJECT_DESTROY
+                    | EVENT_SYSTEM_MINIMIZESTART
+                    | EVENT_SYSTEM_MINIMIZEEND => sink.tracked.contains(&raw),
+                    EVENT_OBJECT_SHOW | EVENT_OBJECT_NAMECHANGE => {
+                        sink.tracked.contains(&raw) || is_office_or_slideshow_class(hwnd)
+                    }
+                    _ => false,
+                };
+                if !accept {
+                    return;
+                }
                 let _ = sink.tx.send(ev);
                 if !sink.wake_posted.replace(true) {
                     // SAFETY: thread_id is our live UI thread; wakes GetMessageW immediately.

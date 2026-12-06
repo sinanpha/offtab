@@ -5,8 +5,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetAncestor, GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
     GetWindowTextW, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW,
     SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, GA_ROOTOWNER, GWL_EXSTYLE,
-    GWL_STYLE, GW_OWNER, HWND_TOP, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_SHOW, SW_SHOWNORMAL, WINDOWPLACEMENT, WM_CLOSE,
+    GWL_STYLE, GW_OWNER, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_SHOW, SW_SHOWNORMAL, WINDOWPLACEMENT,
+    WM_CLOSE,
 };
 
 pub fn is_window(hwnd: HWND) -> bool {
@@ -84,6 +85,22 @@ pub fn place_behind(hwnd: HWND, after: HWND) {
     };
 }
 
+/// Asynchronous Z-order adjustment for cross-process windows so the host UI thread never stalls.
+pub fn place_behind_async(hwnd: HWND, after: HWND) {
+    // SAFETY: asynchronous pure Z-order adjustment on live handles; never changes parent/owner.
+    let _ = unsafe {
+        SetWindowPos(
+            hwnd,
+            Some(after),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+        )
+    };
+}
+
 pub fn get_rect(hwnd: HWND) -> Option<Rect> {
     let mut rc = RECT::default();
     // SAFETY: valid out-pointer.
@@ -138,15 +155,26 @@ pub fn hide_window(hwnd: HWND) {
     let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
 }
 
-pub fn set_rect_top(hwnd: HWND, r: Rect) {
+/// Asynchronously moves/resizes a cross-process Office window without altering Z-order
+/// or stalling the host UI thread.
+pub fn set_rect_async(hwnd: HWND, r: Rect) {
     let w = r.width();
     let h = r.height();
     if w <= 0 || h <= 0 {
         return;
     }
-    // SAFETY: positions a live top-level Office window above the frame body without
-    // changing parent/owner or stealing activation.
-    let _ = unsafe { SetWindowPos(hwnd, Some(HWND_TOP), r.left, r.top, w, h, SWP_NOACTIVATE) };
+    // SAFETY: asynchronous move/resize on a live handle; never changes parent/owner/activation.
+    let _ = unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            r.left,
+            r.top,
+            w,
+            h,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+        )
+    };
 }
 
 pub fn set_foreground(hwnd: HWND) {

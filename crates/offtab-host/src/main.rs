@@ -207,7 +207,7 @@ fn run_host(
 }
 
 fn run_demo(app: AppKind) -> windows::core::Result<()> {
-    let frame = Frame::create(app)?;
+    let frame = Frame::create_with_mode(app, false)?;
     let dpi = {
         // SAFETY: read-only DPI query on the live demo frame.
         let d = unsafe { GetDpiForWindow(frame.hwnd()) };
