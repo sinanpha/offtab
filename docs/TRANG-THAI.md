@@ -20,16 +20,17 @@ fix loop, rồi review toàn nhánh ở cuối.
 | 6 | `state.rs` + `paths.rs` + `restore_orphans` | xong + **kiểm tay ĐẠT** | `f72364a` |
 | 7 | `frame.rs` + `render.rs` + `--demo` | code xong + smoke test ĐẠT (chờ kiểm tay hiển thị/DPI) | `54aa45b` |
 | 8 | `filter.rs` + `adopt.rs` + `win/process.rs` + `--sandbox-only` | code xong (chờ kiểm tay Step 7–8 + bảng kiểm 7 mục trên Word thật) | `89deaff` |
+| 9 | `app.rs` — chuyển tab, đóng tab (`WM_CLOSE`), nút `+` | code xong (chờ kiểm tay Step 4–5 với 3 file sandbox) | `65c8a5c` |
 
-77 test xanh (74 core + 3 host), `cargo fmt --check` sạch, `cargo check` xanh cả `x86_64` và `i686`, `cargo tree -p offtab-core` không kéo `windows`.
+80 test xanh (74 core + 6 host), `cargo fmt --check` sạch, `cargo check` xanh cả `x86_64` và `i686`, `cargo tree -p offtab-core` không kéo `windows`.
 
 Kết quả kiểm tay Task 3: [`docs/kiem-thu/task-3.md`](kiem-thu/task-3.md).
 
 ## Điểm tiếp tục
 
-**Kiểm tay Task 8 trên Word thật với file sandbox** (`%LOCALAPPDATA%\OffTab\sandbox\OFFTAB_SANDBOX_1.docx`, chạy `cargo run -p offtab-host -- --sandbox-only` và chạy đủ bảng kiểm 7 mục: Ctrl+H, F12, Ctrl+P, Insert Table, gõ tiếng Việt, đóng khi chưa lưu, `--restore-all`, ghi vào `docs/kiem-thu/task-08.md`), sau đó chuyển sang **Task 9 (chuyển tab, đóng tab qua `WM_CLOSE`, nút `+`)**.
+**Task 10 (thanh tab làm thanh tiêu đề thay thế: `nonclient.rs`, kéo mép/góc resize, Aero Snap / Snap Layouts, thu nhỏ/khôi phục nhóm, `WM_DISPLAYCHANGE` clamp màn hình)** — có thể kiểm tay bằng `--demo` mà chưa cần chạm Office. Song song, có thể chạy bảng kiểm tay 7 mục cho Task 8–9 với 3 file sandbox `OFFTAB_SANDBOX_{1,2,3}.docx` dưới `%LOCALAPPDATA%\OffTab\sandbox\`.
 
-Còn lại: Task 9–13 (chuyển/đóng tab, non-client + Snap, WinEventHook, tách/nhập lại, Excel + PowerPoint + hai bitness).
+Còn lại: Task 10–13 (non-client + Snap, WinEventHook, tách/nhập lại, Excel + PowerPoint + hai bitness).
 
 ## Phán quyết đã ra (không có trong kế hoạch)
 
