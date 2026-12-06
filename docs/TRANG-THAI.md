@@ -19,20 +19,17 @@ fix loop, rồi review toàn nhánh ở cuối.
 | 5 | `model.rs` — mô hình tab | xong, review **Approved** | `73d7fd3` |
 | 6 | `state.rs` + `paths.rs` + `restore_orphans` | xong + **kiểm tay ĐẠT** | `f72364a` |
 | 7 | `frame.rs` + `render.rs` + `--demo` | code xong + smoke test ĐẠT (chờ kiểm tay hiển thị/DPI) | `54aa45b` |
+| 8 | `filter.rs` + `adopt.rs` + `win/process.rs` + `--sandbox-only` | code xong (chờ kiểm tay Step 7–8 + bảng kiểm 7 mục trên Word thật) | `89deaff` |
 
-67 test xanh (64 core + 3 host), `cargo fmt --check` sạch, `cargo check` xanh cả `x86_64` và `i686`, `cargo tree -p offtab-core` không kéo `windows`.
+77 test xanh (74 core + 3 host), `cargo fmt --check` sạch, `cargo check` xanh cả `x86_64` và `i686`, `cargo tree -p offtab-core` không kéo `windows`.
 
 Kết quả kiểm tay Task 3: [`docs/kiem-thu/task-3.md`](kiem-thu/task-3.md).
 
 ## Điểm tiếp tục
 
-**Kiểm tay hiển thị/DPI cho Task 7 (`cargo run -p offtab-host -- --demo`)**, sau
-đó sang **Task 8 (lọc + nhận/nhả cửa sổ Office với `--sandbox-only`)**.
-Task 8 là task đầu tiên chạm cửa sổ Office thật — nhớ đọc kỹ phần đo thật trên
-Word bên dưới và giữ lưới an toàn §10 (hỏi người dùng trước khi cần đóng Word).
+**Kiểm tay Task 8 trên Word thật với file sandbox** (`%LOCALAPPDATA%\OffTab\sandbox\OFFTAB_SANDBOX_1.docx`, chạy `cargo run -p offtab-host -- --sandbox-only` và chạy đủ bảng kiểm 7 mục: Ctrl+H, F12, Ctrl+P, Insert Table, gõ tiếng Việt, đóng khi chưa lưu, `--restore-all`, ghi vào `docs/kiem-thu/task-08.md`), sau đó chuyển sang **Task 9 (chuyển tab, đóng tab qua `WM_CLOSE`, nút `+`)**.
 
-Còn lại: Task 8–13 (lọc/nhận cửa sổ, chuyển tab, non-client + Snap, WinEventHook,
-tách/nhập lại, Excel + PowerPoint + hai bitness).
+Còn lại: Task 9–13 (chuyển/đóng tab, non-client + Snap, WinEventHook, tách/nhập lại, Excel + PowerPoint + hai bitness).
 
 ## Phán quyết đã ra (không có trong kế hoạch)
 
