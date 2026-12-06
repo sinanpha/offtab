@@ -1,8 +1,9 @@
-# OffTab — trạng thái thực thi kế hoạch 1 (mốc 0–3)
+# OffTab — trạng thái thực thi (mốc 0–6)
 
 Cập nhật 2026-12-06. Nhánh `feat/offtab-host`.
 
-Kế hoạch: [`docs/superpowers/plans/2026-12-06-offtab-host.md`](superpowers/plans/2026-12-06-offtab-host.md)
+Kế hoạch 1 (mốc 0–3): [`docs/superpowers/plans/2026-12-06-offtab-host.md`](superpowers/plans/2026-12-06-offtab-host.md)
+Kế hoạch 2 (mốc 4–5): [`docs/superpowers/plans/2026-12-06-offtab-addin.md`](superpowers/plans/2026-12-06-offtab-addin.md)
 Thiết kế: [`docs/design/2026-12-06-offtab-design.md`](design/2026-12-06-offtab-design.md)
 
 Chạy theo lối subagent-driven: mỗi task một implementer mới, review sau mỗi task,
@@ -25,18 +26,21 @@ fix loop, rồi review toàn nhánh ở cuối.
 | 11 | `watch.rs` — theo dõi vòng đời cửa sổ bằng `WinEventHook` | code xong (chờ kiểm tay Step 5–6 trên Word thật) | `d0e4f01` |
 | 12 | Tách và nhập lại (`WM_RBUTTONUP`, `detached_paths`, tab mờ) | code xong + smoke test `--demo` ĐẠT (chờ kiểm tay Step 5–6) | `3a80905` |
 | 13 | Excel & PowerPoint, tạm dừng khi trình chiếu, build release 2 bitness | code xong + **build release `x86_64` & `i686` ĐẠT** (chờ kiểm tay 3 app thật) | `2b01674` |
+| P2.1–2 | `offtab-core::ipc` + `offtab-host` Named Pipe server, mutex `Local\OffTab.Host`, watchdog PID Office, `--from-addin` | xong + **105/105 test xanh** (gồm test Named Pipe thật) | `79144ea` |
+| P2.3 | `crates/offtab-addin` (`cdylib` COM `IClassFactory` + `IDTExtensibility2`, `exports.def` x64/x86, Lưới an toàn lớp 1) | xong + **109/109 test xanh**, release `x86_64` & `i686` ĐẠT | `56c56dd` |
+| M6 | `crates/offtab-setup` (`offtab-setup.exe`: dò Office 16+ & PE bitness, chặn Store/Policy, ghi HKCU, SmartScreen notice, `--uninstall` chạy `--restore-all` trước) | xong + **112/112 test xanh**, `--check` thực tế ĐẠT, đã đóng gói `dist/OffTab-x64` & `dist/OffTab-x64.zip` | (commit hiện tại) |
 
-97 test xanh (74 core + 23 host), `cargo fmt --check` sạch, `cargo build --release` xanh cả `x86_64` (545 KB) và `i686` (446 KB), `cargo tree -p offtab-core` không kéo `windows`, kiểm toán cấm API (`SetParent`, `GWLP_HWNDPARENT`, `AttachThreadInput`, `RegisterHotKey`, `WH_KEYBOARD_LL`, `TerminateProcess`, `WM_DESTROY`) sạch 0 dòng.
+112 test xanh (79 core + 26 host + 4 addin + 3 setup), `cargo fmt --check` sạch, `cargo build --release --workspace` xanh 0 cảnh báo cho cả `x86_64-pc-windows-msvc` và `i686-pc-windows-msvc`, `cargo tree -p offtab-core` không kéo `windows` (R5), kiểm toán cấm API (`SetParent`, `GWLP_HWNDPARENT`, `AttachThreadInput`, `RegisterHotKey`, `WH_KEYBOARD_LL`, `TerminateProcess`, `WM_DESTROY`) sạch 0 dòng mã gọi.
 
 Kết quả kiểm tay Task 3: [`docs/kiem-thu/task-3.md`](kiem-thu/task-3.md).
 
 ## Điểm tiếp tục
 
-**Toàn bộ mã Kế hoạch 1 (13 / 13 task, mốc 0–3) đã hoàn tất.**
+**Toàn bộ mã mốc 0–6 (Host, IPC, COM Add-in DLL x64/x86 và Trình cài đặt `offtab-setup.exe`) đã hoàn tất và đóng gói tại `dist/OffTab-x64/` + `dist/OffTab-x64.zip`.**
 
-Việc cần làm tiếp theo trước khi viết **Kế hoạch 2 (COM add-in DLL + named pipe)**:
-1. Kiểm tay đầy đủ trên 3 ứng dụng Office thật bằng 6 file sandbox đã tạo sẵn trong `%LOCALAPPDATA%\OffTab\sandbox\` (`OFFTAB_SANDBOX_{1,2,3}.docx`, `OFFTAB_SANDBOX_{1,2}.xlsx`, `OFFTAB_SANDBOX_1.pptx`), chạy bảng kiểm 7 mục (Ctrl+H, F12, Ctrl+P, Insert Table, gõ tiếng Việt, đóng khi chưa lưu, `--restore-all`) + PowerPoint trình chiếu F5/Esc, ghi kết quả vào `docs/kiem-thu/`.
-2. Dùng thử thực tế vài ngày để chốt phần dán hướng C theo thiết kế §12, rồi mới mở Kế hoạch 2.
+Việc cần làm tiếp theo:
+1. Người dùng chạy `dist/OffTab-x64/offtab-setup.exe` để cài đặt vào `%LOCALAPPDATA%\OffTab\bin\` (không cần quyền Admin).
+2. Kiểm tay bảng kiểm 7 mục trên Office thật (Ctrl+H, F12, Ctrl+P, Insert Table, gõ tiếng Việt, đóng khi chưa lưu, `--restore-all`) + PowerPoint trình chiếu F5/Esc.
 
 ## Phán quyết đã ra (không có trong kế hoạch)
 

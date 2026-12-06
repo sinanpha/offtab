@@ -635,7 +635,10 @@ impl App {
                     return;
                 }
                 let hwnd = HWND(raw as *mut c_void);
-                if !win::window::is_window(hwnd) || win::process::is_low_integrity(hwnd) {
+                if !win::window::is_window(hwnd)
+                    || !win::window::is_visible(hwnd)
+                    || win::process::is_low_integrity(hwnd)
+                {
                     return;
                 }
                 if self.sandbox_only {

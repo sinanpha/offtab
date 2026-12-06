@@ -1,0 +1,19 @@
+[package]
+name = "offtab-setup"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "offtab-setup"
+path = "src/main.rs"
+
+[dependencies]
+offtab-core = { path = "../offtab-core" }
+
+[dependencies.windows]
+version = "0.62"
+features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+    "Win32_System_Registry",
+]
