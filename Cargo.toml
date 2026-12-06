@@ -1,0 +1,3 @@
+[workspace]
+members = ["crates/offtab-core"]
+resolver = "2"
