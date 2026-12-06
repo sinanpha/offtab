@@ -33,27 +33,30 @@ fn main() {
     // Failure (already set by manifest) is harmless, so the result is ignored.
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
 
-    // Ruling R23: clean up any orphans from a prior crashed run and persist the cleared list
-    // before parsing CLI flags, so even a bare invocation cleans up stale records.
-    let state_path = paths::state_file();
-    let mut persisted = state::load(&state_path);
-    let before_orphans = persisted.orphans.len();
-    if before_orphans > 0 {
-        let out = restore::restore_orphans(&mut persisted);
-        if out.restored > 0 {
-            println!("đã khôi phục {} cửa sổ orphan", out.restored);
-        }
-        if out.failed > 0 {
-            eprintln!("{} cửa sổ orphan không khôi phục được", out.failed);
-        }
-        if persisted.orphans.len() != before_orphans {
-            if let Err(e) = state::save(&state_path, &persisted) {
-                eprintln!("không lưu được trạng thái sau khi dọn orphan ({e})");
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if matches!(args.as_slice(), [flag] if flag == "--from-addin") {
+        // Acquire the single-instance mutex BEFORE loading state.json or running restore_orphans,
+        // so a duplicate `--from-addin` spawn can never strip/restore windows managed by a live host.
+        let host_mutex = match ipc::HostMutex::acquire() {
+            Ok(Some(m)) => m,
+            Ok(None) => return,
+            Err(e) => {
+                eprintln!("lỗi khóa mutex host ({e})");
+                std::process::exit(1);
             }
+        };
+        let persisted = load_and_restore_orphans();
+        if let Err(e) = run_host(false, true, persisted, Some(host_mutex)) {
+            eprintln!("lỗi chạy host ({e})");
+            std::process::exit(1);
         }
+        return;
     }
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // Ruling R23: clean up any orphans from a prior crashed run and persist the cleared list
+    // before handling CLI flags, so even a bare invocation cleans up stale records.
+    let persisted = load_and_restore_orphans();
+
     match args.as_slice() {
         [flag] if flag == "--restore-all" => {
             let out = restore::restore_all();
@@ -88,25 +91,19 @@ fn main() {
             }
         }
         [] => {
-            if let Err(e) = run_host(true, false, persisted) {
+            if let Err(e) = run_host(true, false, persisted, None) {
                 eprintln!("lỗi chạy host ({e})");
                 std::process::exit(1);
             }
         }
         [flag] if flag == "--sandbox-only" => {
-            if let Err(e) = run_host(true, false, persisted) {
+            if let Err(e) = run_host(true, false, persisted, None) {
                 eprintln!("lỗi chạy host ({e})");
                 std::process::exit(1);
             }
         }
         [flag] if flag == "--all" => {
-            if let Err(e) = run_host(false, false, persisted) {
-                eprintln!("lỗi chạy host ({e})");
-                std::process::exit(1);
-            }
-        }
-        [flag] if flag == "--from-addin" => {
-            if let Err(e) = run_host(false, true, persisted) {
+            if let Err(e) = run_host(false, false, persisted, None) {
                 eprintln!("lỗi chạy host ({e})");
                 std::process::exit(1);
             }
@@ -118,20 +115,33 @@ fn main() {
     }
 }
 
+fn load_and_restore_orphans() -> PersistedState {
+    let state_path = paths::state_file();
+    let mut persisted = state::load(&state_path);
+    let before_orphans = persisted.orphans.len();
+    if before_orphans > 0 {
+        let out = restore::restore_orphans(&mut persisted);
+        if out.restored > 0 {
+            println!("đã khôi phục {} cửa sổ orphan", out.restored);
+        }
+        if out.failed > 0 {
+            eprintln!("{} cửa sổ orphan không khôi phục được", out.failed);
+        }
+        if persisted.orphans.len() != before_orphans {
+            if let Err(e) = state::save(&state_path, &persisted) {
+                eprintln!("không lưu được trạng thái sau khi dọn orphan ({e})");
+            }
+        }
+    }
+    persisted
+}
+
 fn run_host(
     sandbox_only: bool,
     from_addin: bool,
     persisted: PersistedState,
+    _host_mutex: Option<ipc::HostMutex>,
 ) -> windows::core::Result<()> {
-    let _host_mutex = if from_addin {
-        match ipc::HostMutex::acquire()? {
-            Some(m) => Some(m),
-            None => return Ok(()), // Another host instance is already running.
-        }
-    } else {
-        None
-    };
-
     let (ipc_tx, ipc_rx) = std::sync::mpsc::channel();
     let ipc_server = if from_addin {
         Some(ipc::IpcServer::start(ipc_tx)?)

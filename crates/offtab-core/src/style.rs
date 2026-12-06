@@ -33,6 +33,19 @@ pub fn managed(original: WindowStyles) -> WindowStyles {
     }
 }
 
+/// Sets or clears `WS_EX_APPWINDOW` without modifying any other style bits.
+pub fn with_taskbar_entry(styles: WindowStyles, on_taskbar: bool) -> WindowStyles {
+    let ex_style = if on_taskbar {
+        styles.ex_style | WS_EX_APPWINDOW
+    } else {
+        styles.ex_style & !WS_EX_APPWINDOW
+    };
+    WindowStyles {
+        style: styles.style,
+        ex_style,
+    }
+}
+
 /// Styles to put back when OffTab releases a window.
 pub fn default_restored(current: WindowStyles) -> WindowStyles {
     WindowStyles {
@@ -163,5 +176,17 @@ mod tests {
             ..w
         };
         assert!(needs_restore(s));
+    }
+
+    #[test]
+    fn with_taskbar_entry_toggles_only_appwindow_bit() {
+        let m = managed(typical_word_window());
+        assert_eq!(m.ex_style & WS_EX_APPWINDOW, 0);
+        let on = with_taskbar_entry(m, true);
+        assert_ne!(on.ex_style & WS_EX_APPWINDOW, 0);
+        assert_eq!(on.style, m.style);
+        assert_eq!(on.ex_style & !WS_EX_APPWINDOW, m.ex_style);
+        let off = with_taskbar_entry(on, false);
+        assert_eq!(off, m);
     }
 }

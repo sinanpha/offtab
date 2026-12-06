@@ -13,9 +13,16 @@ use crate::paths;
 use crate::restore::taskbar_list;
 use crate::win::window::{
     get_rect, get_restore_rect, get_styles, hide_window_async, is_iconic, is_visible, is_window,
-    is_zoomed, post_close, raise_and_position, set_foreground, set_rect, set_styles, show_maximize,
-    show_normal, show_restore, show_window, window_text,
+    is_zoomed, post_close, raise_and_position, set_ex_style_only, set_foreground, set_rect,
+    set_styles, set_styles_and_rect, show_maximize, show_normal, show_restore, show_window,
+    window_text,
 };
+
+/// Rejects Windows' minimized `(-32000, -32000)` sentinel and degenerate tiny rects while
+/// accepting negative coordinates on left/top secondary monitors.
+pub(crate) fn is_valid_doc_rect(r: Rect) -> bool {
+    r.left > -20_000 && r.top > -20_000 && r.width() >= 100 && r.height() >= 60
+}
 
 /// Adopts a top-level Office document window under the tab strip.
 ///
@@ -54,17 +61,22 @@ pub fn adopt(
     }
 
     // 3. Re-read current styles (without WS_MAXIMIZE/WS_MINIMIZE) before applying managed
-    //    styles so we never re-inject WS_MAXIMIZE into the restored window.
+    //    styles and positioning into `doc_rect` in a single SWP_FRAMECHANGED call.
+    //    Keep `WS_EX_APPWINDOW` initially so the active Office window owns the taskbar/dock
+    //    entry directly under the pinned Word/Excel/PowerPoint icon; `sync_group` hides
+    //    inactive tabs from the taskbar so only one button exists per app.
     let current = get_styles(hwnd);
-    set_styles(hwnd, style::managed(current));
+    set_styles_and_rect(
+        hwnd,
+        style::with_taskbar_entry(style::managed(current), true),
+        is_valid_doc_rect(doc_rect).then_some(doc_rect),
+    );
 
-    // 4. Position snugly inside the frame's cutout below the tab strip.
-    set_rect(hwnd, doc_rect);
-
-    // 5. Remove the Office window's own taskbar button (the frame owns the taskbar entry).
+    // 4. Ensure this newly adopted window is registered on the taskbar until `sync_group`
+    //    assigns the single active taskbar entry for the group.
     if let Some(tb) = taskbar_list() {
         // SAFETY: COM object initialized on this thread.
-        let _ = unsafe { tb.DeleteTab(hwnd) };
+        let _ = unsafe { tb.AddTab(hwnd) };
     }
 
     Ok(Tab {
@@ -140,11 +152,35 @@ pub fn release_recycled(tab: &Tab, state: &mut PersistedState) {
     }
 }
 
+/// Toggles whether an adopted Office window represents its app group on Windows Taskbar,
+/// Alt+Tab, and third-party docks (e.g. `windock`). Only the active tab is visible on the
+/// taskbar so pinned Word/Excel/PowerPoint icons light up natively without duplicate buttons.
+pub fn set_taskbar_visible(hwnd: HWND, visible: bool) {
+    if !is_window(hwnd) {
+        return;
+    }
+    let current = get_styles(hwnd);
+    let desired = style::with_taskbar_entry(current, visible);
+    if desired.ex_style != current.ex_style {
+        set_ex_style_only(hwnd, desired.ex_style);
+    }
+    if let Some(tb) = taskbar_list() {
+        // SAFETY: COM object initialized on this thread.
+        unsafe {
+            if visible {
+                let _ = tb.AddTab(hwnd);
+            } else {
+                let _ = tb.DeleteTab(hwnd);
+            }
+        }
+    }
+}
+
 /// Shows, positions, and brings an adopted tab's Office window to the foreground.
 /// Unminimizes iconic windows (`SW_RESTORE`) and skips move/resize when already visible at
 /// `doc_rect` for instant 0ms tab switching. Never calls `SetFocus` / `AttachThreadInput`.
 pub fn activate_tab(hwnd: HWND, doc_rect: Rect) {
-    if !is_window(hwnd) {
+    if !is_window(hwnd) || !is_valid_doc_rect(doc_rect) {
         return;
     }
     if is_iconic(hwnd) {
@@ -175,5 +211,44 @@ pub fn hide_tab(hwnd: HWND) {
 pub fn request_close(hwnd: HWND) {
     if is_window(hwnd) {
         post_close(hwnd);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn valid_doc_rect_rejects_minimized_and_tiny_rects_and_accepts_negative_monitor() {
+        assert!(!is_valid_doc_rect(Rect {
+            left: -32_000,
+            top: -32_000,
+            right: -32_000,
+            bottom: -32_000,
+        }));
+        assert!(!is_valid_doc_rect(Rect {
+            left: -32_000,
+            top: -31_932,
+            right: -31_999,
+            bottom: -31_931,
+        }));
+        assert!(!is_valid_doc_rect(Rect {
+            left: 0,
+            top: 68,
+            right: 50,
+            bottom: 100,
+        }));
+        assert!(is_valid_doc_rect(Rect {
+            left: 0,
+            top: 68,
+            right: 1920,
+            bottom: 1040,
+        }));
+        assert!(is_valid_doc_rect(Rect {
+            left: -1680,
+            top: 68,
+            right: 0,
+            bottom: 1050,
+        }));
     }
 }

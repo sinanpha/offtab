@@ -369,10 +369,11 @@ unsafe extern "system" fn connect_invoke(
 unsafe extern "system" fn connect_on_connection(
     this: *mut c_void,
     application: *mut c_void,
-    _connect_mode: i32,
+    connect_mode: i32,
     _add_in_inst: *mut c_void,
     _custom: *mut *mut c_void,
 ) -> HRESULT {
+    const EXT_CM_STARTUP: i32 = 1;
     let obj = &*(this as *const OffTabConnect);
     let Some(app) = detect_current_app() else {
         return S_OK;
@@ -389,8 +390,9 @@ unsafe extern "system" fn connect_on_connection(
     guard.app = Some(app);
     guard.client = Some(client);
 
-    if !application.is_null() {
-        // Giữ 1 tham chiếu IDispatch để OnStartupComplete có thể đọc cửa sổ mở muộn.
+    // Chỉ giữ tham chiếu IDispatch tạm thời khi connect_mode == ext_cm_Startup (1),
+    // và giải phóng NGAY trong OnStartupComplete để không chặn Office thoát tiến trình.
+    if !application.is_null() && connect_mode == EXT_CM_STARTUP {
         let borrowed = std::mem::ManuallyDrop::new(IDispatch::from_raw(application));
         let cloned: IDispatch = (*borrowed).clone();
         guard.application_raw = cloned.into_raw() as usize;
@@ -404,17 +406,21 @@ unsafe extern "system" fn connect_on_startup_complete(
     _custom: *mut *mut c_void,
 ) -> HRESULT {
     let obj = &*(this as *const OffTabConnect);
-    let guard = match obj.state.lock() {
+    let mut guard = match obj.state.lock() {
         Ok(g) => g,
         Err(poison) => poison.into_inner(),
     };
-    if let (Some(app), Some(client)) = (guard.app, guard.client.as_ref()) {
-        if guard.application_raw != 0 {
-            let windows = query_open_windows(guard.application_raw as *mut c_void, app);
+    let app_raw = std::mem::take(&mut guard.application_raw);
+    if app_raw != 0 {
+        if let (Some(app), Some(client)) = (guard.app, guard.client.as_ref()) {
+            let windows = query_open_windows(app_raw as *mut c_void, app);
             if !windows.is_empty() {
                 client.send_windows(windows);
             }
         }
+        // Giải phóng ngay tham chiếu Application để Word/Excel/PowerPoint có thể thoát sạch
+        // khi người dùng đóng cửa sổ tài liệu cuối cùng.
+        let _owned = IDispatch::from_raw(app_raw as *mut c_void);
     }
     S_OK
 }
@@ -449,8 +455,12 @@ unsafe extern "system" fn connect_on_disconnection(
 mod tests {
     use super::*;
 
+    // `DLL_LOCK_COUNT` is process-global; serialize tests that assert `can_unload_now() == S_OK`.
+    static LOCK_TEST_GUARD: Mutex<()> = Mutex::new(());
+
     #[test]
     fn com_class_factory_creates_idtextensibility2_and_tracks_unload_lock() {
+        let _guard = LOCK_TEST_GUARD.lock().unwrap();
         unsafe {
             let mut factory_ptr: *mut c_void = std::ptr::null_mut();
             let hr = get_class_object(&CLSID_OFFTAB_CONNECT, &IID_ICLASSFACTORY, &mut factory_ptr);
@@ -491,6 +501,37 @@ mod tests {
             let hr = get_class_object(&GUID::zeroed(), &IID_ICLASSFACTORY, &mut out);
             assert_eq!(hr, CLASS_E_CLASSNOTAVAILABLE);
             assert!(out.is_null());
+        }
+    }
+
+    #[test]
+    fn startup_complete_clears_application_reference_and_after_startup_never_stores_it() {
+        let _guard = LOCK_TEST_GUARD.lock().unwrap();
+        unsafe {
+            let inst = OffTabConnect::new_raw();
+            let mut custom: *mut c_void = std::ptr::null_mut();
+            // AfterStartup (connect_mode == 0) must not retain application_raw.
+            assert_eq!(
+                connect_on_connection(
+                    inst as *mut c_void,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    &mut custom
+                ),
+                S_OK
+            );
+            assert_eq!((*inst).state.lock().unwrap().application_raw, 0);
+
+            // OnStartupComplete with zeroed application_raw returns S_OK cleanly.
+            assert_eq!(
+                connect_on_startup_complete(inst as *mut c_void, &mut custom),
+                S_OK
+            );
+            assert_eq!((*inst).state.lock().unwrap().application_raw, 0);
+
+            connect_release(inst as *mut c_void);
+            assert_eq!(can_unload_now(), S_OK);
         }
     }
 }

@@ -7,19 +7,27 @@ use std::sync::Once;
 use offtab_core::app::AppKind;
 use offtab_core::layout::{self, Hit, Rect};
 use windows::core::{w, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, PROPERTYKEY, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, ClientToScreen, CombineRgn, CreateRectRgn, DeleteObject, EndPaint, GetMonitorInfoW,
     InvalidateRect, MonitorFromWindow, ScreenToClient, SetWindowRgn, HBRUSH, MONITORINFO,
     MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, RGN_DIFF,
 };
+use windows::Win32::Storage::EnhancedStorage::{
+    PKEY_AppUserModel_ID, PKEY_AppUserModel_RelaunchCommand,
+    PKEY_AppUserModel_RelaunchDisplayNameResource, PKEY_AppUserModel_RelaunchIconResource,
+};
+use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
+use windows::Win32::System::Variant::VT_LPWSTR;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::Shell::ExtractIconExW;
+use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
     DestroyWindow, GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW,
@@ -30,12 +38,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ICON_BIG, ICON_SMALL, IDC_ARROW, IDI_APPLICATION, MA_ACTIVATE, MA_NOACTIVATE, MF_STRING,
     NCCALCSIZE_PARAMS, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED, SWP_ASYNCWINDOWPOS,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    WINDOWPOS, WM_CAPTURECHANGED, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENTERSIZEMOVE,
-    WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN,
-    WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE,
-    WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
+    SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNA, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, WINDOWPOS, WM_CAPTURECHANGED, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST,
+    WM_NCLBUTTONDOWN, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETICON,
+    WM_SETTINGCHANGE, WM_SIZE, WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW,
+    WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
 };
 
 use crate::render::TabStripRenderer;
@@ -70,6 +79,7 @@ struct ViewState {
     tracking_nc_leave: bool,
     was_minimized: bool,
     in_size_move: bool,
+    suppress_doc_sync: bool,
     last_doc_rect: Option<(isize, Rect)>,
     last_rgn_key: Option<(i32, i32, i32, i32, i32, i32)>,
 }
@@ -110,6 +120,7 @@ impl Frame {
                 tracking_nc_leave: false,
                 was_minimized: false,
                 in_size_move: false,
+                suppress_doc_sync: false,
                 last_doc_rect: None,
                 last_rgn_key: None,
             }),
@@ -123,14 +134,20 @@ impl Frame {
         let hinstance = unsafe { GetModuleHandleW(None)? };
 
         let raw_inner = Rc::into_raw(Rc::clone(&inner));
-        // Ruling R2: use WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN (not WS_POPUP) and strip the
-        // OS non-client chrome via WM_NCCALCSIZE so Aero Snap, Win+Arrows, Snap Layouts, and
-        // Alt+Space work natively. Never WS_EX_TOOLWINDOW (spec §7.2: must have taskbar entry).
+        // Use WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN and strip the OS non-client chrome via
+        // WM_NCCALCSIZE for drag/resize/maximize. In hollow host mode, use WS_EX_TOOLWINDOW so
+        // `Frame` never creates a duplicate taskbar/dock button — the active Office document
+        // itself owns the single taskbar/dock entry under the real pinned Word/Excel/PPT icon.
+        let ex_style = if hollow_body {
+            WS_EX_TOOLWINDOW
+        } else {
+            WS_EX_APPWINDOW
+        };
         // SAFETY: class is registered above; `raw_inner` is stored in GWLP_USERDATA in WM_NCCREATE
         // and reclaimed in WM_NCDESTROY.
         let hwnd = unsafe {
             CreateWindowExW(
-                WS_EX_APPWINDOW,
+                ex_style,
                 PCWSTR(class_wide.as_ptr()),
                 PCWSTR(title_wide.as_ptr()),
                 WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
@@ -158,6 +175,9 @@ impl Frame {
         *inner.renderer.borrow_mut() = Some(renderer);
 
         let owned_icons = apply_app_icons(hwnd, app);
+        if hollow_body {
+            apply_window_app_id(hwnd, app);
+        }
 
         // Force WM_NCCALCSIZE so the non-client frame is removed before first paint.
         // SAFETY: live window handle; SWP_FRAMECHANGED only recomputes the frame geometry.
@@ -203,10 +223,87 @@ impl Frame {
     }
 
     pub fn document_rect(&self) -> Option<Rect> {
+        // SAFETY: read-only iconic check; minimized frames report (-32000, -32000).
+        if unsafe { IsIconic(self.hwnd).as_bool() } {
+            return None;
+        }
         let client = self.rect()?;
+        if !is_valid_frame_rect(client) {
+            return None;
+        }
         let dpi = self.dpi();
         let border = frame_border_px(self.hwnd, self.inner.hollow_body, dpi);
         Some(layout::document_rect_with_border(client, dpi, border))
+    }
+
+    /// Returns `true` when the tab group is currently minimized (either `Frame` itself is
+    /// iconic or hidden while the active Office document is minimized on the taskbar/dock).
+    pub fn is_minimized_group(&self) -> bool {
+        self.inner.view.borrow().was_minimized
+            || unsafe { IsIconic(self.hwnd).as_bool() }
+            || !unsafe { IsWindowVisible(self.hwnd).as_bool() }
+    }
+
+    /// Hides the tab strip and every inactive attached Office window synchronously when
+    /// minimizing the group. The active Office window is minimized separately (`SW_MINIMIZE`)
+    /// so it remains lit on Windows Taskbar and docks without Windows bouncing focus to `Frame`
+    /// or an inactive tab behind it.
+    pub fn hide_for_minimize(&self) {
+        let inactive_docs: Vec<HWND> = {
+            let mut v = self.inner.view.borrow_mut();
+            v.was_minimized = true;
+            v.attached_docs
+                .iter()
+                .copied()
+                .filter(|&h| Some(h) != v.active_doc)
+                .collect()
+        };
+        // SAFETY: hide the strip first (preserving maximized state) so focus cannot fall back to it.
+        let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+        for doc in inactive_docs {
+            // SAFETY: synchronous hide ensures inactive tabs are invisible before active_doc minimizes.
+            unsafe {
+                if IsWindow(Some(doc)).as_bool() && IsWindowVisible(doc).as_bool() {
+                    let _ = ShowWindow(doc, SW_HIDE);
+                }
+            }
+        }
+    }
+
+    /// Restores the frame if it is currently minimized (`IsIconic`) or hidden for minimize.
+    /// When `restore_active_doc` is `false`, suppresses `WM_SIZE` / `WM_WINDOWPOSCHANGED` from
+    /// touching the previous `active_doc` because the caller is about to adopt or switch tabs
+    /// and call `sync_group`.
+    pub fn restore_if_minimized(&self, restore_active_doc: bool) -> bool {
+        // SAFETY: read-only state checks on live frame handle.
+        let iconic = unsafe { IsIconic(self.hwnd).as_bool() };
+        let hidden_min = self.inner.view.borrow().was_minimized
+            || !unsafe { IsWindowVisible(self.hwnd).as_bool() };
+        if !iconic && !hidden_min {
+            return false;
+        }
+        {
+            let mut v = self.inner.view.borrow_mut();
+            v.was_minimized = false;
+            v.last_doc_rect = None;
+            if !restore_active_doc {
+                v.suppress_doc_sync = true;
+            }
+        }
+        // SAFETY: live window handle; SW_SHOWNA preserves maximized state without stealing focus.
+        let _ = unsafe {
+            if iconic {
+                ShowWindow(self.hwnd, SW_RESTORE)
+            } else {
+                ShowWindow(self.hwnd, SW_SHOWNA)
+            }
+        };
+        if !restore_active_doc {
+            self.inner.view.borrow_mut().suppress_doc_sync = false;
+        }
+        update_window_region(self.hwnd, &self.inner);
+        invalidate_strip(self.hwnd, self.inner.hollow_body);
+        true
     }
 
     pub fn set_geometry(&self, r: Rect) {
@@ -313,6 +410,78 @@ pub(crate) fn window_class_name(app: AppKind) -> &'static str {
         AppKind::Word => "OffTabFrameWord",
         AppKind::Excel => "OffTabFrameExcel",
         AppKind::PowerPoint => "OffTabFramePpt",
+    }
+}
+
+pub(crate) fn app_user_model_id(app: AppKind) -> &'static str {
+    match app {
+        AppKind::Word => "Microsoft.Office.WINWORD.EXE.15",
+        AppKind::Excel => "Microsoft.Office.EXCEL.EXE.15",
+        AppKind::PowerPoint => "Microsoft.Office.POWERPNT.EXE.15",
+    }
+}
+
+/// Rejects Windows' minimized `(-32000, -32000)` sentinel and tiny non-client states while
+/// accepting negative coordinates on left/top secondary monitors.
+pub(crate) fn is_valid_frame_rect(r: Rect) -> bool {
+    r.left > -20_000 && r.top > -20_000 && r.width() >= 200 && r.height() >= 100
+}
+
+fn set_prop_string(store: &IPropertyStore, key: &PROPERTYKEY, value: &str) {
+    let mut wide = to_wide(value);
+    // Wrap in `ManuallyDrop` because `windows` 0.62 implements `Drop for PROPVARIANT` via
+    // `PropVariantClear`, which would call `CoTaskMemFree` on our Rust `Vec<u16>` buffer.
+    let mut pv = std::mem::ManuallyDrop::new(PROPVARIANT::default());
+    // SAFETY: `wide` stays alive across `SetValue`, which copies the string internally.
+    unsafe {
+        let inner = &mut *pv.Anonymous.Anonymous;
+        inner.vt = VT_LPWSTR;
+        inner.Anonymous.pwszVal = PWSTR(wide.as_mut_ptr());
+        let _ = store.SetValue(key, &*pv);
+    }
+}
+
+fn apply_window_app_id(hwnd: HWND, app: AppKind) {
+    // SAFETY: ensures STA COM is initialized on the UI thread before Shell property store access.
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    // SAFETY: live window handle; sets Office AppUserModelID before first ShowWindow so
+    // Windows groups this frame onto the pinned Word/Excel/PowerPoint taskbar button.
+    let Ok(store) = (unsafe { SHGetPropertyStoreForWindow::<IPropertyStore>(hwnd) }) else {
+        return;
+    };
+    set_prop_string(&store, &PKEY_AppUserModel_ID, app_user_model_id(app));
+    set_prop_string(
+        &store,
+        &PKEY_AppUserModel_RelaunchDisplayNameResource,
+        app.display_name(),
+    );
+    if let Some(exe_path) = office_exe_path(app) {
+        set_prop_string(
+            &store,
+            &PKEY_AppUserModel_RelaunchCommand,
+            &format!("\"{exe_path}\""),
+        );
+        set_prop_string(
+            &store,
+            &PKEY_AppUserModel_RelaunchIconResource,
+            &format!("{exe_path},0"),
+        );
+    }
+    let _ = unsafe { store.Commit() };
+}
+
+fn clear_window_app_id(hwnd: HWND) {
+    // SAFETY: clears window property store entries in WM_NCDESTROY per MSDN requirement.
+    let Ok(store) = (unsafe { SHGetPropertyStoreForWindow::<IPropertyStore>(hwnd) }) else {
+        return;
+    };
+    let empty = PROPVARIANT::default();
+    unsafe {
+        let _ = store.SetValue(&PKEY_AppUserModel_ID, &empty);
+        let _ = store.SetValue(&PKEY_AppUserModel_RelaunchCommand, &empty);
+        let _ = store.SetValue(&PKEY_AppUserModel_RelaunchDisplayNameResource, &empty);
+        let _ = store.SetValue(&PKEY_AppUserModel_RelaunchIconResource, &empty);
+        let _ = store.Commit();
     }
 }
 
@@ -676,7 +845,13 @@ fn sync_active_doc_for(
     if unsafe { IsIconic(frame_hwnd).as_bool() } {
         return;
     }
-    let doc = inner.view.borrow().active_doc;
+    let doc = {
+        let v = inner.view.borrow();
+        if v.suppress_doc_sync {
+            return;
+        }
+        v.active_doc
+    };
     let Some(doc) = doc else {
         return;
     };
@@ -687,6 +862,9 @@ fn sync_active_doc_for(
     let Some(frame_rect) = client_rect_screen(frame_hwnd) else {
         return;
     };
+    if !is_valid_frame_rect(frame_rect) {
+        return;
+    }
     let dpi = dpi_override.unwrap_or_else(|| window_dpi(frame_hwnd));
     let border_px = frame_border_px(frame_hwnd, inner.hollow_body, dpi);
     let doc_rect = layout::document_rect_with_border(frame_rect, dpi, border_px);
@@ -935,43 +1113,49 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     }
                 } else if kind == SIZE_RESTORED || kind == SIZE_MAXIMIZED {
                     update_window_region(hwnd, inner);
-                    let doc_to_restore = {
-                        let mut v = inner.view.borrow_mut();
-                        if v.was_minimized {
-                            v.was_minimized = false;
-                            v.last_doc_rect = None;
-                            v.active_doc
+                    let suppressed = inner.view.borrow().suppress_doc_sync;
+                    if !suppressed {
+                        let doc_to_restore = {
+                            let mut v = inner.view.borrow_mut();
+                            if v.was_minimized {
+                                v.was_minimized = false;
+                                v.last_doc_rect = None;
+                                v.active_doc
+                            } else {
+                                hide_inactive_docs(&v);
+                                None
+                            }
+                        };
+                        if let Some(doc) = doc_to_restore {
+                            if unsafe { IsWindow(Some(doc)).as_bool() } {
+                                if unsafe { IsIconic(doc).as_bool() } {
+                                    let _ = unsafe { ShowWindow(doc, SW_RESTORE) };
+                                }
+                                if let Some(frame_rect) =
+                                    client_rect_screen(hwnd).filter(|&r| is_valid_frame_rect(r))
+                                {
+                                    let dpi = window_dpi(hwnd);
+                                    let border = frame_border_px(hwnd, inner.hollow_body, dpi);
+                                    let dr =
+                                        layout::document_rect_with_border(frame_rect, dpi, border);
+                                    let _ = unsafe {
+                                        SetWindowPos(
+                                            doc,
+                                            Some(HWND_TOP),
+                                            dr.left,
+                                            dr.top,
+                                            dr.width().max(1),
+                                            dr.height().max(1),
+                                            SWP_SHOWWINDOW | SWP_NOACTIVATE,
+                                        )
+                                    };
+                                    let _ = unsafe { SetForegroundWindow(doc) };
+                                    crate::win::window::place_behind(hwnd, doc);
+                                }
+                            }
                         } else {
-                            hide_inactive_docs(&v);
-                            None
+                            sync_active_doc_for(hwnd, inner, None, false);
                         }
-                    };
-                    if let Some(doc) = doc_to_restore {
-                        if unsafe { IsWindow(Some(doc)).as_bool() } {
-                            if unsafe { IsIconic(doc).as_bool() } {
-                                let _ = unsafe { ShowWindow(doc, SW_RESTORE) };
-                            }
-                            if let Some(frame_rect) = client_rect_screen(hwnd) {
-                                let dpi = window_dpi(hwnd);
-                                let border = frame_border_px(hwnd, inner.hollow_body, dpi);
-                                let dr = layout::document_rect_with_border(frame_rect, dpi, border);
-                                let _ = unsafe {
-                                    SetWindowPos(
-                                        doc,
-                                        Some(HWND_TOP),
-                                        dr.left,
-                                        dr.top,
-                                        dr.width().max(1),
-                                        dr.height().max(1),
-                                        SWP_SHOWWINDOW | SWP_NOACTIVATE,
-                                    )
-                                };
-                                let _ = unsafe { SetForegroundWindow(doc) };
-                                crate::win::window::place_behind(hwnd, doc);
-                            }
-                        }
-                    } else {
-                        sync_active_doc_for(hwnd, inner, None, false);
                     }
                     invalidate_strip(hwnd, inner.hollow_body);
                 }
@@ -989,7 +1173,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     update_window_region(hwnd, inner);
                     {
                         let view = inner.view.borrow();
-                        if !view.in_size_move {
+                        if !view.in_size_move && !view.suppress_doc_sync {
                             hide_inactive_docs(&view);
                         }
                     }
@@ -1296,6 +1480,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
 
         WM_NCDESTROY => {
+            clear_window_app_id(hwnd);
             // SAFETY: reclaim the raw Rc stored during WM_NCCREATE and clear GWLP_USERDATA.
             let ptr =
                 unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as usize as *const FrameInner;
@@ -1380,5 +1565,65 @@ mod tests {
         assert!(!should_no_activate_on_click(Hit::TabClose(0), Some(1)));
         assert!(!should_no_activate_on_click(Hit::Caption, Some(1)));
         assert!(!should_no_activate_on_click(Hit::Nothing, Some(1)));
+    }
+
+    #[test]
+    fn app_user_model_id_matches_office_16_ids() {
+        assert_eq!(
+            app_user_model_id(AppKind::Word),
+            "Microsoft.Office.WINWORD.EXE.15"
+        );
+        assert_eq!(
+            app_user_model_id(AppKind::Excel),
+            "Microsoft.Office.EXCEL.EXE.15"
+        );
+        assert_eq!(
+            app_user_model_id(AppKind::PowerPoint),
+            "Microsoft.Office.POWERPNT.EXE.15"
+        );
+    }
+
+    #[test]
+    fn valid_frame_rect_rejects_minimized_sentinel_and_accepts_left_monitor() {
+        assert!(!is_valid_frame_rect(Rect {
+            left: -32_000,
+            top: -32_000,
+            right: -32_000,
+            bottom: -32_000,
+        }));
+        assert!(!is_valid_frame_rect(Rect {
+            left: -32_000,
+            top: -31_932,
+            right: -32_000,
+            bottom: -31_931,
+        }));
+        assert!(!is_valid_frame_rect(Rect {
+            left: 0,
+            top: 0,
+            right: 100,
+            bottom: 50,
+        }));
+        assert!(is_valid_frame_rect(Rect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        }));
+        assert!(is_valid_frame_rect(Rect {
+            left: -1680,
+            top: 0,
+            right: 0,
+            bottom: 1050,
+        }));
+    }
+
+    #[test]
+    fn apply_and_clear_window_app_id_round_trips_on_live_frame_without_corruption() {
+        let frame = Frame::create(AppKind::Word).expect("create frame");
+        let store: IPropertyStore =
+            unsafe { SHGetPropertyStoreForWindow(frame.hwnd()) }.expect("property store");
+        let val = unsafe { store.GetValue(&PKEY_AppUserModel_ID) }.expect("get AUMID");
+        assert_eq!(val.to_string(), "Microsoft.Office.WINWORD.EXE.15");
+        drop(frame);
     }
 }

@@ -2,13 +2,13 @@ use offtab_core::layout::Rect;
 use offtab_core::style::WindowStyles;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetAncestor, GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
-    GetWindowTextW, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync,
-    GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT, GW_OWNER, HWND_TOP, SHOW_WINDOW_CMD,
-    SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WINDOWPLACEMENT,
-    WM_CLOSE,
+    GetAncestor, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongPtrW,
+    GetWindowPlacement, GetWindowRect, GetWindowTextW, IsIconic, IsWindow, IsWindowVisible,
+    IsZoomed, PostMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    ShowWindowAsync, GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT, GW_OWNER, HWND_TOP,
+    SC_MINIMIZE, SHOW_WINDOW_CMD, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOW,
+    SW_SHOWNORMAL, WINDOWPLACEMENT, WM_CLOSE, WM_SYSCOMMAND,
 };
 
 pub fn is_window(hwnd: HWND) -> bool {
@@ -46,6 +46,11 @@ pub fn is_iconic(hwnd: HWND) -> bool {
 pub fn is_zoomed(hwnd: HWND) -> bool {
     // SAFETY: read-only maximized state query.
     unsafe { IsZoomed(hwnd).as_bool() }
+}
+
+pub fn is_foreground(hwnd: HWND) -> bool {
+    // SAFETY: read-only foreground window query.
+    unsafe { GetForegroundWindow() == hwnd }
 }
 
 pub fn owner_is_null(hwnd: HWND) -> bool {
@@ -154,6 +159,19 @@ pub fn show_restore(hwnd: HWND) {
 pub fn show_maximize(hwnd: HWND) {
     // SAFETY: standard window state change on a live handle.
     let _ = unsafe { ShowWindow(hwnd, SW_MAXIMIZE) };
+}
+
+pub fn show_minimize(hwnd: HWND) {
+    // SAFETY: polite minimize via WM_SYSCOMMAND(SC_MINIMIZE), matching the OS taskbar/dock
+    // path (Word 365 ignores direct ShowWindow(SW_MINIMIZE) on caption-stripped OpusApp).
+    let _ = unsafe {
+        PostMessageW(
+            Some(hwnd),
+            WM_SYSCOMMAND,
+            WPARAM(SC_MINIMIZE as usize),
+            LPARAM(0),
+        )
+    };
 }
 
 pub fn show_window(hwnd: HWND) {
@@ -287,6 +305,48 @@ pub fn set_styles(hwnd: HWND, s: WindowStyles) {
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
         )
+    };
+}
+
+/// Updates only `GWL_EXSTYLE` (e.g. toggling `WS_EX_APPWINDOW`) without triggering
+/// `SWP_FRAMECHANGED`, avoiding cross-process layout stalls on Office's UI thread.
+pub fn set_ex_style_only(hwnd: HWND, ex_style: u32) {
+    // SAFETY: plain extended style write on a live window handle.
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style as _);
+    }
+}
+
+pub fn set_styles_and_rect(hwnd: HWND, s: WindowStyles, r: Option<Rect>) {
+    // SAFETY: plain style-word writes on a window handle; a stale hwnd fails harmlessly.
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWL_STYLE, s.style as _);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, s.ex_style as _);
+    }
+    let valid_rect = r.filter(|rect| rect.width() > 0 && rect.height() > 0);
+    // SAFETY: single SetWindowPos combines SWP_FRAMECHANGED with positioning so adoption
+    // incurs one cross-process round-trip instead of two.
+    let _ = unsafe {
+        match valid_rect {
+            Some(rect) => SetWindowPos(
+                hwnd,
+                None,
+                rect.left,
+                rect.top,
+                rect.width(),
+                rect.height(),
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            ),
+            None => SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            ),
+        }
     };
 }
 

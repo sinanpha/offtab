@@ -43,6 +43,7 @@ pub struct App {
     connected_clients: BTreeSet<(u32, AppKind)>,
     ever_had_ipc_client: bool,
     last_moved_fix: BTreeMap<isize, (Rect, Instant)>,
+    last_minimized: BTreeMap<AppKind, (isize, Instant)>,
 }
 
 impl App {
@@ -59,6 +60,7 @@ impl App {
             connected_clients: BTreeSet::new(),
             ever_had_ipc_client: false,
             last_moved_fix: BTreeMap::new(),
+            last_minimized: BTreeMap::new(),
         }
     }
 
@@ -196,7 +198,10 @@ impl App {
         seed_hwnd: HWND,
         monitors: &[layout::Rect],
     ) -> windows::core::Result<()> {
-        if self.frames.contains_key(&app) {
+        if let Some(frame) = self.frames.get(&app) {
+            if frame.restore_if_minimized(false) {
+                self.last_minimized.remove(&app);
+            }
             return Ok(());
         }
         let frame = Frame::create(app)?;
@@ -356,7 +361,7 @@ impl App {
         let frame_open = self
             .frames
             .get(&app)
-            .is_some_and(|f| !win::window::is_iconic(f.hwnd()));
+            .is_some_and(|f| !f.is_minimized_group());
         if !frame_open {
             return;
         }
@@ -367,6 +372,9 @@ impl App {
             .is_some_and(|t| t.hwnd == raw && t.state == TabState::Attached);
         let title_is_bare = win::window::is_window(hwnd)
             && filter::is_bare_app_title(&win::window::window_text(hwnd));
+        if win::window::is_visible(hwnd) && !title_is_bare {
+            return;
+        }
         if is_active_attached || title_is_bare {
             self.remove_recycled_hwnd(raw);
         }
@@ -393,6 +401,7 @@ impl App {
         if self.model.group(app).is_none() || self.model.attached(app).next().is_none() {
             self.persist_group_geometry(app);
             self.frames.remove(&app);
+            self.last_minimized.remove(&app);
         } else {
             self.sync_group(app);
         }
@@ -420,6 +429,7 @@ impl App {
         if self.model.group(app).is_none() || self.model.attached(app).next().is_none() {
             self.persist_group_geometry(app);
             self.frames.remove(&app);
+            self.last_minimized.remove(&app);
         } else {
             self.sync_group(app);
         }
@@ -437,8 +447,7 @@ impl App {
         // Skip when the frame already has a queued click (`SelectTab`/`CloseTab`), so we do
         // not race with `poll_frames()` activating or closing the document.
         if let Some((&app, frame)) = self.frames.iter().find(|(_, f)| f.hwnd() == hwnd) {
-            if !frame.has_pending_msgs()
-                && !(app == AppKind::PowerPoint && self.ppt_slideshow_suspended)
+            if !(app == AppKind::PowerPoint && self.ppt_slideshow_suspended)
                 && !win::window::is_iconic(frame.hwnd())
             {
                 let active_doc = self
@@ -450,14 +459,23 @@ impl App {
                 if let Some(doc) = active_doc {
                     if win::window::is_window(doc) {
                         if win::window::is_iconic(doc) {
-                            win::window::show_restore(doc);
+                            // `Frame` is a WS_EX_TOOLWINDOW (not on taskbar/Alt+Tab), so receiving
+                            // foreground while `active_doc` is iconic means `active_doc` just
+                            // minimized externally and Windows bounced focus to `Frame`. Hide the
+                            // strip cleanly instead of un-minimizing `doc`.
+                            frame.hide_for_minimize();
+                            self.last_minimized
+                                .insert(app, (doc.0 as isize, Instant::now()));
+                            return;
                         }
-                        if !win::window::is_visible(doc) {
-                            if let Some(dr) = frame.document_rect() {
-                                win::window::show_and_place_behind_async(doc, frame.hwnd(), dr);
+                        if win::window::is_foreground(hwnd) && !frame.has_pending_msgs() {
+                            if !win::window::is_visible(doc) {
+                                if let Some(dr) = frame.document_rect() {
+                                    win::window::show_and_place_behind_async(doc, frame.hwnd(), dr);
+                                }
+                            } else {
+                                win::window::place_behind_async(doc, frame.hwnd());
                             }
-                        } else {
-                            win::window::place_behind_async(doc, frame.hwnd());
                         }
                     }
                 }
@@ -468,16 +486,66 @@ impl App {
             if app == AppKind::PowerPoint && self.ppt_slideshow_suspended {
                 return;
             }
+            let frame_open = self
+                .frames
+                .get(&app)
+                .is_some_and(|f| !f.is_minimized_group());
+            let prev_active_doc = self
+                .model
+                .group(app)
+                .and_then(|g| g.active.and_then(|i| g.tabs.get(i)))
+                .filter(|t| t.state == TabState::Attached)
+                .map(|t| HWND(t.hwnd as *mut c_void));
+            if let Some(prev) = prev_active_doc {
+                if frame_open && prev != owner_hwnd && win::window::is_iconic(prev) {
+                    // Active tab just minimized externally (e.g. clicked pinned dock/taskbar icon)
+                    // and Windows bounced focus to an inactive visible tab behind it. Hide the strip
+                    // and inactive tabs instead of switching away from the minimized active tab.
+                    if let Some(frame) = self.frames.get(&app) {
+                        frame.hide_for_minimize();
+                    }
+                    self.last_minimized
+                        .insert(app, (prev.0 as isize, Instant::now()));
+                    return;
+                }
+            }
+            let recently_minimized = self.last_minimized.get(&app).is_some_and(|&(min_raw, at)| {
+                at.elapsed() < Duration::from_millis(500)
+                    && win::window::is_iconic(HWND(min_raw as *mut c_void))
+            });
+            if recently_minimized {
+                // Stale focus event (either for the just-minimized active tab itself or a
+                // fallback bounce onto an inactive tab behind it) while the active tab is still
+                // iconic. Keep the minimized active tab intact.
+                if let Some(frame) = self.frames.get(&app) {
+                    frame.hide_for_minimize();
+                }
+                return;
+            }
+            let frame_was_minimized = self
+                .frames
+                .get(&app)
+                .is_some_and(|f| f.restore_if_minimized(false));
+            if frame_was_minimized {
+                self.last_minimized.remove(&app);
+            }
+            let owner_hidden =
+                !win::window::is_visible(owner_hwnd) || win::window::is_iconic(owner_hwnd);
             let needs_switch = self
                 .model
                 .group(app)
                 .and_then(|g| g.active.and_then(|i| g.tabs.get(i)))
                 .map(|t| t.hwnd != owner_hwnd.0 as isize)
                 .unwrap_or(true);
-            if needs_switch && self.model.activate(owner_hwnd.0 as isize) {
-                self.sync_group(app);
+            if needs_switch {
+                self.model.activate(owner_hwnd.0 as isize);
             }
-            if let Some(frame) = self.frames.get(&app) {
+            if frame_was_minimized || owner_hidden || needs_switch {
+                self.sync_group(app);
+                if hwnd != owner_hwnd && win::window::is_window(hwnd) {
+                    win::window::set_foreground(hwnd);
+                }
+            } else if let Some(frame) = self.frames.get(&app) {
                 if !win::window::is_iconic(frame.hwnd()) {
                     // Lift the tab strip right behind the Office window (and behind its dialogs).
                     win::window::place_behind(frame.hwnd(), owner_hwnd);
@@ -493,7 +561,7 @@ impl App {
             if app == AppKind::PowerPoint && self.ppt_slideshow_suspended {
                 continue;
             }
-            if win::window::is_iconic(frame.hwnd()) {
+            if frame.is_minimized_group() {
                 continue;
             }
             let active_doc = self
@@ -525,10 +593,8 @@ impl App {
             return;
         }
         if let Some(frame) = self.frames.get(&app) {
-            if !win::window::is_iconic(frame.hwnd()) {
-                // SAFETY: live frame handle.
-                let _ = unsafe { ShowWindow(frame.hwnd(), SW_MINIMIZE) };
-            }
+            frame.hide_for_minimize();
+            self.last_minimized.insert(app, (raw, Instant::now()));
         }
     }
 
@@ -545,12 +611,11 @@ impl App {
         if !is_attached {
             return;
         }
+        self.last_minimized.remove(&app);
         if let Some(frame) = self.frames.get(&app) {
-            if win::window::is_iconic(frame.hwnd()) {
-                // SAFETY: live frame handle.
-                let _ = unsafe { ShowWindow(frame.hwnd(), SW_RESTORE) };
-            }
+            frame.restore_if_minimized(false);
         }
+        self.model.activate(raw);
         self.sync_group(app);
     }
 
@@ -892,7 +957,17 @@ impl App {
                     if app == AppKind::PowerPoint && self.ppt_slideshow_suspended {
                         return;
                     }
-                    if self.model.activate(raw) {
+                    let frame_was_minimized = self
+                        .frames
+                        .get(&app)
+                        .is_some_and(|f| f.restore_if_minimized(false));
+                    if frame_was_minimized {
+                        self.last_minimized.remove(&app);
+                    }
+                    let hwnd = HWND(raw as *mut c_void);
+                    let needs_show = !win::window::is_visible(hwnd) || win::window::is_iconic(hwnd);
+                    let switched = self.model.activate(raw);
+                    if switched || frame_was_minimized || needs_show {
                         self.sync_group(app);
                     }
                 }
@@ -998,6 +1073,17 @@ impl App {
             self.update_watched_hwnds();
         }
 
+        // Also clear any lingering orphan records whose window handles are no longer valid
+        // and no longer tracked in `self.model`.
+        let before_orphans = self.persisted.orphans.len();
+        self.persisted.orphans.retain(|o| {
+            self.model.app_of(o.hwnd).is_some()
+                || win::window::is_window(HWND(o.hwnd as *mut c_void))
+        });
+        if self.persisted.orphans.len() != before_orphans {
+            orphans_changed = true;
+        }
+
         if orphans_changed {
             if let Err(e) = state::save(&paths::state_file(), &self.persisted) {
                 eprintln!("không lưu được trạng thái sau khi dọn tab đã đóng ({e})");
@@ -1069,9 +1155,24 @@ impl App {
                 spawn_new_document(app);
             }
             FrameMsg::Minimize => {
+                let active_doc = self
+                    .model
+                    .group(app)
+                    .and_then(|g| g.active.and_then(|i| g.tabs.get(i)))
+                    .filter(|t| t.state == TabState::Attached)
+                    .map(|t| HWND(t.hwnd as *mut c_void));
                 if let Some(frame) = self.frames.get(&app) {
-                    // SAFETY: live frame handle.
-                    let _ = unsafe { ShowWindow(frame.hwnd(), SW_MINIMIZE) };
+                    if let Some(doc) = active_doc.filter(|&h| win::window::is_window(h)) {
+                        // Hide the strip + inactive tabs and minimize the active Office window
+                        // so the pinned Word/Excel/PowerPoint taskbar & dock icon stays active.
+                        frame.hide_for_minimize();
+                        self.last_minimized
+                            .insert(app, (doc.0 as isize, Instant::now()));
+                        win::window::show_minimize(doc);
+                    } else {
+                        // SAFETY: live frame handle fallback when no attached doc exists.
+                        let _ = unsafe { ShowWindow(frame.hwnd(), SW_MINIMIZE) };
+                    }
                 }
             }
             FrameMsg::ToggleMaximize => {
@@ -1289,15 +1390,31 @@ impl App {
 
         let doc_rect = frame.document_rect();
         let frame_hwnd = frame.hwnd();
+        let minimized_group = frame.is_minimized_group();
 
         frame.set_tabs_with_states(titles, detached, visual_active);
-        frame.set_group_docs(active_hwnd, all_attached);
+        frame.set_group_docs(active_hwnd, all_attached.clone());
+
+        if minimized_group {
+            return;
+        }
 
         // Raise & foreground the active tab WITHOUT calling SW_HIDE on inactive tabs:
         // inactive tabs remain warm right behind the active tab at the same doc_rect so
         // tab switching is 0ms instant with zero Word DirectComposition surface teardown
         // and zero desktop wallpaper flash. Inactive tabs are only hidden on minimize/move/resize.
+        // Assign taskbar/dock ownership to the active tab FIRST, then remove inactive tabs from
+        // the taskbar so the pinned Word/Excel/PowerPoint icon stays continuously lit.
         if let (Some(doc), Some(rect)) = (active_hwnd, doc_rect) {
+            adopt::set_taskbar_visible(doc, true);
+            for &other in &all_attached {
+                if other != doc {
+                    adopt::set_taskbar_visible(other, false);
+                    if win::window::is_iconic(other) {
+                        win::window::hide_window_async(other);
+                    }
+                }
+            }
             adopt::activate_tab(doc, rect);
             win::window::place_behind(frame_hwnd, doc);
         }
@@ -1329,6 +1446,7 @@ impl App {
             }
         }
         self.frames.remove(&app);
+        self.last_minimized.remove(&app);
         self.update_watched_hwnds();
     }
 
