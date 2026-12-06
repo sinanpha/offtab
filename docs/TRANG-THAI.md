@@ -23,16 +23,17 @@ fix loop, rồi review toàn nhánh ở cuối.
 | 9 | `app.rs` — chuyển tab, đóng tab (`WM_CLOSE`), nút `+` | code xong (chờ kiểm tay Step 4–5 với 3 file sandbox) | `65c8a5c` |
 | 10 | `nonclient.rs` — thanh tiêu đề thay thế, Snap, thu nhỏ/khôi phục, DPI/màn hình | code xong + smoke test ĐẠT (chờ kiểm tay `--demo` & Word thật) | `124e6da` |
 | 11 | `watch.rs` — theo dõi vòng đời cửa sổ bằng `WinEventHook` | code xong (chờ kiểm tay Step 5–6 trên Word thật) | `d0e4f01` |
+| 12 | Tách và nhập lại (`WM_RBUTTONUP`, `detached_paths`, tab mờ) | code xong + smoke test `--demo` ĐẠT (chờ kiểm tay Step 5–6) | `3a80905` |
 
-89 test xanh (74 core + 15 host), `cargo fmt --check` sạch, `cargo check` xanh cả `x86_64` và `i686`, `cargo tree -p offtab-core` không kéo `windows`.
+93 test xanh (74 core + 19 host), `cargo fmt --check` sạch, `cargo check` xanh cả `x86_64` và `i686`, `cargo tree -p offtab-core` không kéo `windows`.
 
 Kết quả kiểm tay Task 3: [`docs/kiem-thu/task-3.md`](kiem-thu/task-3.md).
 
 ## Điểm tiếp tục
 
-**Task 12 (tách cửa sổ ra khỏi nhóm và nhập lại: menu chuột phải `WM_RBUTTONUP`, tab mờ ở cuối thanh tab, nhớ theo đường dẫn trong `detached_paths`).**
+**Task 13 (task cuối Kế hoạch 1: Excel & PowerPoint — kiểm tra không hard-code Word, xử lý PowerPoint trình chiếu toàn màn hình, build `--release` cả `x86_64-pc-windows-msvc` và `i686-pc-windows-msvc`).**
 
-Còn lại: Task 12–13 (tách/nhập lại, Excel + PowerPoint + build release hai bitness).
+Còn lại: Task 13 (sau đó kiểm tay đầy đủ trên Word/Excel/PowerPoint thật với sandbox trước khi sang Kế hoạch 2).
 
 ## Phán quyết đã ra (không có trong kế hoạch)
 
