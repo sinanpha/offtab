@@ -1,10 +1,10 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 
 use offtab_core::app::AppKind;
 use offtab_core::filter;
 use offtab_core::layout::{self, STRIP_HEIGHT_DIP};
-use offtab_core::model::{Model, TabState};
+use offtab_core::model::{Group, Model, Tab, TabState};
 use offtab_core::state::{self, PersistedState};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::HWND;
@@ -66,7 +66,28 @@ impl App {
 
         let mut adopted_total = 0usize;
         for (app, windows) in by_app {
-            if self.ensure_frame(app, windows[0].0, &monitors).is_err() {
+            let mut to_attach = Vec::new();
+            let mut to_detach = Vec::new();
+            for (hwnd, matched_path) in windows {
+                let remembered_detached = matched_path
+                    .as_deref()
+                    .is_some_and(|p| contains_detached_path(&self.persisted.detached_paths, p));
+                if remembered_detached {
+                    to_detach.push((hwnd, matched_path));
+                } else {
+                    to_attach.push((hwnd, matched_path));
+                }
+            }
+
+            for (hwnd, matched_path) in to_detach {
+                self.add_detached_window(app, hwnd, matched_path);
+            }
+
+            if to_attach.is_empty() {
+                continue;
+            }
+
+            if self.ensure_frame(app, to_attach[0].0, &monitors).is_err() {
                 continue;
             }
             let (group_rect, dpi) = match self.frames.get(&app) {
@@ -75,7 +96,7 @@ impl App {
             };
 
             let mut adopted_in_app = 0usize;
-            for (hwnd, matched_path) in windows {
+            for (hwnd, matched_path) in to_attach {
                 match adopt::adopt(hwnd, app, group_rect, dpi, &mut self.persisted) {
                     Ok(mut tab) => {
                         tab.path = matched_path;
@@ -100,6 +121,19 @@ impl App {
         }
 
         Ok(adopted_total)
+    }
+
+    fn add_detached_window(&mut self, app: AppKind, hwnd: HWND, path: Option<String>) {
+        // Task 12 Step 4: remembered detached document is tracked without touching its styles.
+        let tab = Tab {
+            hwnd: hwnd.0 as isize,
+            title: win::window::window_text(hwnd),
+            path,
+            original: win::window::get_styles(hwnd),
+            original_rect: win::window::get_restore_rect(hwnd),
+            state: TabState::Detached,
+        };
+        self.model.add(app, tab);
     }
 
     fn ensure_frame(
@@ -166,11 +200,7 @@ impl App {
                     }
                 }
                 if changed {
-                    if let Some(frame) = self.frames.get(&app) {
-                        let active = self.model.group(app).and_then(|g| g.active);
-                        frame.set_tabs(self.model.display_titles(app), active);
-                        frame.redraw();
-                    }
+                    self.sync_group(app);
                 }
             }
             return;
@@ -198,6 +228,18 @@ impl App {
         } else {
             None
         };
+
+        // Remember detached documents across sessions: never touch their styles or taskbar.
+        if matched_path
+            .as_deref()
+            .is_some_and(|p| contains_detached_path(&self.persisted.detached_paths, p))
+        {
+            self.add_detached_window(app, hwnd, matched_path);
+            if self.frames.contains_key(&app) {
+                self.sync_group(app);
+            }
+            return;
+        }
 
         let monitors = win::discover::display_monitors();
         let created_new = !self.frames.contains_key(&app);
@@ -244,7 +286,7 @@ impl App {
                 eprintln!("không lưu được trạng thái sau khi gỡ cửa sổ đã đóng ({e})");
             }
         }
-        if self.model.group(app).is_none() {
+        if self.model.group(app).is_none() || self.model.attached(app).next().is_none() {
             self.frames.remove(&app);
         } else {
             self.sync_group(app);
@@ -409,12 +451,13 @@ impl App {
         None
     }
 
-    pub fn has_frames(&self) -> bool {
-        !self.frames.is_empty()
+    pub fn has_active_work(&self) -> bool {
+        !self.frames.is_empty() || !self.model.apps().is_empty()
     }
 
     /// Drains queued `FrameMsg`s from every live frame, prunes any tabs whose Office
-    /// window has closed, and dispatches user actions. Returns `false` when no frames remain.
+    /// window has closed, and dispatches user actions. Returns `false` when no tracked
+    /// windows or frames remain.
     pub fn poll_frames(&mut self) -> bool {
         self.prune_closed_tabs();
         let pending: Vec<(AppKind, Vec<FrameMsg>)> = self
@@ -428,7 +471,7 @@ impl App {
             }
         }
         self.prune_closed_tabs();
-        self.has_frames()
+        self.has_active_work()
     }
 
     /// Removes tabs whose Office `HWND` is no longer a valid window, clears their orphan
@@ -470,7 +513,7 @@ impl App {
         }
 
         for app in modified_apps {
-            if self.model.group(app).is_none() {
+            if self.model.group(app).is_none() || self.model.attached(app).next().is_none() {
                 self.frames.remove(&app);
             } else {
                 self.sync_group(app);
@@ -478,28 +521,33 @@ impl App {
         }
     }
 
+    fn tab_at_visual_index(&self, app: AppKind, visual_index: usize) -> Option<(usize, &Tab)> {
+        let group = self.model.group(app)?;
+        let order = visual_order(group);
+        let &model_idx = order.get(visual_index)?;
+        Some((model_idx, &group.tabs[model_idx]))
+    }
+
     /// Handles a user interaction from one app's tab strip frame.
     pub fn handle(&mut self, app: AppKind, msg: FrameMsg) {
         match msg {
-            FrameMsg::SelectTab(index) => {
+            FrameMsg::SelectTab(visual_index) => {
                 let target = self
-                    .model
-                    .group(app)
-                    .and_then(|g| g.tabs.get(index))
-                    .map(|t| t.hwnd);
+                    .tab_at_visual_index(app, visual_index)
+                    .map(|(_, t)| t.hwnd);
                 if let Some(hwnd) = target {
                     if self.model.activate(hwnd) {
                         self.sync_group(app);
                     }
                 }
             }
-            FrameMsg::CloseTab(index) => {
+            FrameMsg::CloseTab(visual_index) => {
                 // Never remove the tab from `Model` here: Office may show "Save changes?"
                 // and the user may click Cancel. Removal happens on EVENT_OBJECT_DESTROY.
-                let target = self.model.group(app).and_then(|g| {
-                    let tab = g.tabs.get(index)?;
-                    Some((tab.hwnd, tab.state, g.active != Some(index)))
-                });
+                let active_idx = self.model.group(app).and_then(|g| g.active);
+                let target = self
+                    .tab_at_visual_index(app, visual_index)
+                    .map(|(model_idx, tab)| (tab.hwnd, tab.state, active_idx != Some(model_idx)));
                 if let Some((raw_hwnd, state, is_inactive)) = target {
                     if state == TabState::Attached && is_inactive && self.model.activate(raw_hwnd) {
                         // Make an inactive tab visible before WM_CLOSE so any save prompt
@@ -554,12 +602,101 @@ impl App {
                     adopt::request_close(hwnd);
                 }
             }
+            FrameMsg::Detach(visual_index) => self.detach_tab(app, visual_index),
+            FrameMsg::Reattach(visual_index) => self.reattach_tab(app, visual_index),
+        }
+    }
+
+    fn detach_tab(&mut self, app: AppKind, visual_index: usize) {
+        let Some(tab) = self
+            .tab_at_visual_index(app, visual_index)
+            .filter(|(_, t)| t.state == TabState::Attached)
+            .map(|(_, t)| t.clone())
+        else {
+            return;
+        };
+
+        adopt::release(&tab, &mut self.persisted);
+        self.model.detach(tab.hwnd);
+
+        if let Some(path) = &tab.path {
+            insert_detached_path(&mut self.persisted.detached_paths, path);
+            if let Err(e) = state::save(&paths::state_file(), &self.persisted) {
+                eprintln!("không lưu được danh sách tab đã tách ({e})");
+            }
+        }
+
+        // Spec §8.1: detaching the last attached tab hides the app's tab strip.
+        if self.model.attached(app).next().is_none() {
+            self.frames.remove(&app);
+        } else {
+            self.sync_group(app);
+        }
+    }
+
+    fn reattach_tab(&mut self, app: AppKind, visual_index: usize) {
+        let Some((raw_hwnd, path)) = self
+            .tab_at_visual_index(app, visual_index)
+            .filter(|(_, t)| t.state == TabState::Detached)
+            .map(|(_, t)| (t.hwnd, t.path.clone()))
+        else {
+            return;
+        };
+
+        let hwnd = HWND(raw_hwnd as *mut c_void);
+        if !win::window::is_window(hwnd) {
+            self.remove_dead_hwnd(raw_hwnd);
+            return;
+        }
+
+        let monitors = win::discover::display_monitors();
+        let created_new = !self.frames.contains_key(&app);
+        if self.ensure_frame(app, hwnd, &monitors).is_err() {
+            return;
+        }
+        let (group_rect, dpi) = match self.frames.get(&app) {
+            Some(f) => (f.rect().unwrap_or_default(), f.dpi()),
+            None => return,
+        };
+
+        match adopt::adopt(hwnd, app, group_rect, dpi, &mut self.persisted) {
+            Ok(fresh) => {
+                // Capture the window's latest standalone style & rect before reattaching.
+                if let Some(group) = self.model.group_mut(app) {
+                    if let Some(tab) = group.tabs.iter_mut().find(|t| t.hwnd == raw_hwnd) {
+                        tab.title = fresh.title;
+                        tab.original = fresh.original;
+                        tab.original_rect = fresh.original_rect;
+                    }
+                }
+                self.model.reattach(raw_hwnd);
+                if let Some(path) = &path {
+                    if remove_detached_path(&mut self.persisted.detached_paths, path) {
+                        if let Err(e) = state::save(&paths::state_file(), &self.persisted) {
+                            eprintln!("không lưu được trạng thái sau khi nhập lại tab ({e})");
+                        }
+                    }
+                }
+                if created_new {
+                    if let Some(frame) = self.frames.get(&app) {
+                        frame.show();
+                    }
+                }
+                self.sync_group(app);
+            }
+            Err(e) => {
+                eprintln!("không nhập lại được cửa sổ HWND 0x{:X} ({e})", raw_hwnd);
+                if created_new && self.model.attached(app).next().is_none() {
+                    self.frames.remove(&app);
+                }
+            }
         }
     }
 
     /// Synchronizes an app's frame and Office windows with `Model`:
-    /// shows, positions and foregrounds the active tab first, hides other `Attached` tabs
-    /// (leaving `Detached` windows untouched), and repaints the tab strip.
+    /// projects `Attached` tabs first and `Detached` tabs dimmed at the end,
+    /// shows/positions/foregrounds the active tab before hiding other `Attached` tabs,
+    /// and repaints the tab strip.
     pub fn sync_group(&mut self, app: AppKind) {
         let Some(frame) = self.frames.get(&app) else {
             return;
@@ -567,6 +704,17 @@ impl App {
         let Some(group) = self.model.group(app) else {
             return;
         };
+
+        let all_titles = self.model.display_titles(app);
+        let order = visual_order(group);
+        let titles: Vec<String> = order.iter().map(|&i| all_titles[i].clone()).collect();
+        let detached: Vec<bool> = order
+            .iter()
+            .map(|&i| group.tabs[i].state == TabState::Detached)
+            .collect();
+        let visual_active = group
+            .active
+            .and_then(|a| order.iter().position(|&idx| idx == a));
 
         let active_idx = group.active;
         let active_hwnd = active_idx
@@ -580,11 +728,10 @@ impl App {
             .map(|(_, t)| HWND(t.hwnd as *mut c_void))
             .collect();
 
-        let titles = self.model.display_titles(app);
         let group_rect = frame.rect();
         let dpi = frame.dpi();
 
-        frame.set_tabs(titles, active_idx);
+        frame.set_tabs_with_states(titles, detached, visual_active);
         frame.set_active_doc(active_hwnd);
 
         // Show & position the active tab BEFORE hiding the previous tab to avoid flicker.
@@ -620,6 +767,39 @@ impl App {
             self.release_group(app);
         }
     }
+}
+
+pub(crate) fn visual_order(group: &Group) -> Vec<usize> {
+    let mut order = Vec::with_capacity(group.tabs.len());
+    for (i, t) in group.tabs.iter().enumerate() {
+        if t.state == TabState::Attached {
+            order.push(i);
+        }
+    }
+    for (i, t) in group.tabs.iter().enumerate() {
+        if t.state == TabState::Detached {
+            order.push(i);
+        }
+    }
+    order
+}
+
+fn contains_detached_path(set: &BTreeSet<String>, path: &str) -> bool {
+    let key = path.to_lowercase();
+    set.iter().any(|p| p.to_lowercase() == key)
+}
+
+fn insert_detached_path(set: &mut BTreeSet<String>, path: &str) {
+    if !contains_detached_path(set, path) {
+        set.insert(path.to_string());
+    }
+}
+
+fn remove_detached_path(set: &mut BTreeSet<String>, path: &str) -> bool {
+    let key = path.to_lowercase();
+    let before = set.len();
+    set.retain(|p| p.to_lowercase() != key);
+    set.len() != before
 }
 
 pub(crate) fn new_tab_command(app: AppKind) -> (&'static str, Option<&'static str>) {
@@ -777,5 +957,71 @@ mod tests {
         );
         app.handle_watch_event(WatchEvent::Appeared(HWND(123_456_789 as *mut c_void)));
         assert_eq!(app.model.group(AppKind::Word).unwrap().tabs.len(), 1);
+    }
+
+    #[test]
+    fn visual_order_places_detached_tabs_at_the_end_and_maps_active() {
+        let mut app = App::new(true, PersistedState::default());
+        for (hwnd, title) in [
+            (101, "A.docx - Word"),
+            (103, "B.docx - Word"),
+            (105, "C.docx - Word"),
+        ] {
+            app.model.add(
+                AppKind::Word,
+                Tab {
+                    hwnd,
+                    title: title.into(),
+                    path: None,
+                    original: WindowStyles::default(),
+                    original_rect: Rect::default(),
+                    state: TabState::Attached,
+                },
+            );
+        }
+        assert!(app.model.detach(103));
+        assert!(app.model.activate(105));
+        let group = app.model.group(AppKind::Word).unwrap();
+        let order = visual_order(group);
+        // Visual order: [A(0), C(2), B(1)] — detached tab B sits at the end.
+        assert_eq!(order, vec![0, 2, 1]);
+        assert_eq!(
+            app.tab_at_visual_index(AppKind::Word, 2).unwrap().1.hwnd,
+            103
+        );
+        let visual_active = group
+            .active
+            .and_then(|a| order.iter().position(|&idx| idx == a));
+        assert_eq!(visual_active, Some(1));
+    }
+
+    #[test]
+    fn detached_paths_helpers_are_case_insensitive() {
+        let mut set = BTreeSet::new();
+        insert_detached_path(&mut set, r"C:\Sandbox\OFFTAB_SANDBOX_1.docx");
+        insert_detached_path(&mut set, r"c:\sandbox\offtab_sandbox_1.docx");
+        assert_eq!(set.len(), 1);
+        assert!(contains_detached_path(
+            &set,
+            r"c:\sandbox\OFFTAB_SANDBOX_1.DOCX"
+        ));
+        assert!(remove_detached_path(
+            &mut set,
+            r"C:\SANDBOX\offtab_sandbox_1.docx"
+        ));
+        assert!(set.is_empty());
+    }
+
+    #[test]
+    fn detached_remembered_tab_is_not_added_to_orphans() {
+        let mut app = App::new(true, PersistedState::default());
+        app.add_detached_window(
+            AppKind::Word,
+            HWND(123_456_789 as *mut c_void),
+            Some(r"C:\Sandbox\OFFTAB_SANDBOX_1.docx".into()),
+        );
+        let tab = app.model.tab(123_456_789).unwrap();
+        assert_eq!(tab.state, TabState::Detached);
+        assert!(app.persisted.orphans.is_empty());
     }
 }

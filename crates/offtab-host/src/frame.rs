@@ -6,7 +6,7 @@ use std::sync::Once;
 
 use offtab_core::app::AppKind;
 use offtab_core::layout::{self, Hit, Rect};
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, ClientToScreen, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromWindow,
@@ -20,24 +20,28 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::ExtractIconExW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, GetClientRect, GetWindowLongPtrW,
-    IsIconic, IsWindow, IsZoomed, LoadCursorW, LoadIconW, RegisterClassExW, SendMessageW,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
+    DestroyWindow, GetClientRect, GetWindowLongPtrW, IsIconic, IsWindow, IsZoomed, LoadCursorW,
+    LoadIconW, RegisterClassExW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, TrackPopupMenu, CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW,
     GWLP_USERDATA, HICON, HTCLOSE, HTMAXBUTTON, HTMINBUTTON, HWND_TOP, ICON_BIG, ICON_SMALL,
-    IDC_ARROW, IDI_APPLICATION, NCCALCSIZE_PARAMS, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW,
-    WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
-    WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN,
-    WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_PAINT, WM_SETICON, WM_SIZE, WM_WINDOWPOSCHANGED,
-    WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
+    IDC_ARROW, IDI_APPLICATION, MF_STRING, NCCALCSIZE_PARAMS, SIZE_MAXIMIZED, SIZE_MINIMIZED,
+    SIZE_RESTORED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
+    SW_SHOW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_CLOSE, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_NCCALCSIZE,
+    WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE,
+    WM_PAINT, WM_RBUTTONUP, WM_SETICON, WM_SIZE, WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_CLIPCHILDREN,
+    WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
 };
 
 use crate::render::TabStripRenderer;
 
 /// `WM_MOUSELEAVE` from `winuser.h` (delivered after `TrackMouseEvent(TME_LEAVE)`).
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const CMD_DETACH: u32 = 1;
+const CMD_REATTACH: u32 = 2;
 
-/// User action translated from a mouse click in the tab strip.
+/// User action translated from a mouse click or tab context menu in the tab strip.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FrameMsg {
     SelectTab(usize),
@@ -46,10 +50,13 @@ pub enum FrameMsg {
     Minimize,
     ToggleMaximize,
     CloseGroup,
+    Detach(usize),
+    Reattach(usize),
 }
 
 struct ViewState {
     titles: Vec<String>,
+    detached: Vec<bool>,
     active: Option<usize>,
     active_doc: Option<HWND>,
     hover: Hit,
@@ -78,6 +85,7 @@ impl Frame {
         let inner = Rc::new(FrameInner {
             view: RefCell::new(ViewState {
                 titles: Vec::new(),
+                detached: Vec::new(),
                 active: None,
                 active_doc: None,
                 hover: Hit::Nothing,
@@ -181,9 +189,15 @@ impl Frame {
         };
     }
 
-    pub fn set_tabs(&self, titles: Vec<String>, active: Option<usize>) {
+    pub fn set_tabs_with_states(
+        &self,
+        titles: Vec<String>,
+        detached: Vec<bool>,
+        active: Option<usize>,
+    ) {
         let mut view = self.inner.view.borrow_mut();
         view.titles = titles;
+        view.detached = detached;
         view.active = active;
     }
 
@@ -233,6 +247,14 @@ pub(crate) fn window_class_name(app: AppKind) -> &'static str {
         AppKind::Word => "OffTabFrameWord",
         AppKind::Excel => "OffTabFrameExcel",
         AppKind::PowerPoint => "OffTabFramePpt",
+    }
+}
+
+pub(crate) fn menu_cmd_to_msg(cmd: u32, index: usize) -> Option<FrameMsg> {
+    match cmd {
+        CMD_DETACH => Some(FrameMsg::Detach(index)),
+        CMD_REATTACH => Some(FrameMsg::Reattach(index)),
+        _ => None,
     }
 }
 
@@ -629,14 +651,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             // SAFETY: balanced BeginPaint/EndPaint pair.
             let _ = unsafe { BeginPaint(hwnd, &mut ps) };
             if let Some(inner) = get_inner(hwnd) {
-                let (titles, active, hover) = {
+                let (titles, detached, active, hover) = {
                     let v = inner.view.borrow();
-                    (v.titles.clone(), v.active, v.hover)
+                    (v.titles.clone(), v.detached.clone(), v.active, v.hover)
                 };
                 let size = client_size(hwnd);
                 let dpi = window_dpi(hwnd);
                 if let Some(renderer) = inner.renderer.borrow_mut().as_mut() {
                     renderer.set_hover(hover);
+                    renderer.set_detached(&detached);
                     renderer.draw(&titles, active, dpi, size);
                 }
             }
@@ -824,6 +847,60 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
 
+        WM_RBUTTONUP => {
+            let (x, y) = lparam_xy(lparam);
+            // Read tab hit and drop the RefCell borrow BEFORE TrackPopupMenu, which runs a
+            // nested modal message loop that synchronously re-enters wndproc.
+            let target = get_inner(hwnd).and_then(|inner| {
+                let (w, _) = client_size(hwnd);
+                let dpi = window_dpi(hwnd);
+                let view = inner.view.borrow();
+                let hit = layout::hit_test(w, view.titles.len(), dpi, x, y);
+                match hit {
+                    Hit::Tab(i) | Hit::TabClose(i) if i < view.titles.len() => {
+                        let is_detached = view.detached.get(i).copied().unwrap_or(false);
+                        Some((i, is_detached))
+                    }
+                    _ => None,
+                }
+            });
+            if let Some((index, is_detached)) = target {
+                let mut pt = POINT { x, y };
+                // SAFETY: converts client point to screen coordinates for TrackPopupMenu.
+                if unsafe { ClientToScreen(hwnd, &mut pt).as_bool() } {
+                    // SAFETY: creates a short-lived popup menu and destroys it immediately after.
+                    if let Ok(menu) = unsafe { CreatePopupMenu() } {
+                        let (cmd_id, label) = if is_detached {
+                            (CMD_REATTACH as usize, w!("Nhập lại"))
+                        } else {
+                            (CMD_DETACH as usize, w!("Tách ra"))
+                        };
+                        let _ = unsafe { AppendMenuW(menu, MF_STRING, cmd_id, label) };
+                        // Required by Win32 so clicking outside the popup menu dismisses it.
+                        let _ = unsafe { SetForegroundWindow(hwnd) };
+                        let chosen = unsafe {
+                            TrackPopupMenu(
+                                menu,
+                                TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+                                pt.x,
+                                pt.y,
+                                Some(0),
+                                hwnd,
+                                None,
+                            )
+                        };
+                        let _ = unsafe { DestroyMenu(menu) };
+                        if let Some(fmsg) = menu_cmd_to_msg(chosen.0 as u32, index) {
+                            if let Some(inner) = get_inner(hwnd) {
+                                inner.queue.borrow_mut().push_back(fmsg);
+                            }
+                        }
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+
         WM_CLOSE => {
             if let Some(inner) = get_inner(hwnd) {
                 inner.queue.borrow_mut().push_back(FrameMsg::CloseGroup);
@@ -891,5 +968,16 @@ mod tests {
         assert_eq!(hit_to_msg(Hit::CloseGroup, true), None);
         assert_eq!(hit_to_msg(Hit::Caption, true), None);
         assert_eq!(hit_to_msg(Hit::Nothing, true), None);
+    }
+
+    #[test]
+    fn menu_cmd_to_msg_maps_detach_reattach_and_cancel() {
+        assert_eq!(menu_cmd_to_msg(CMD_DETACH, 2), Some(FrameMsg::Detach(2)));
+        assert_eq!(
+            menu_cmd_to_msg(CMD_REATTACH, 1),
+            Some(FrameMsg::Reattach(1))
+        );
+        assert_eq!(menu_cmd_to_msg(0, 0), None);
+        assert_eq!(menu_cmd_to_msg(99, 0), None);
     }
 }

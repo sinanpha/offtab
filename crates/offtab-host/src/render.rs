@@ -33,6 +33,7 @@ pub struct TabStripRenderer {
     text_format: Option<IDWriteTextFormat>,
     text_format_dpi: u32,
     hover: Hit,
+    detached: Vec<bool>,
 }
 
 impl TabStripRenderer {
@@ -52,11 +53,17 @@ impl TabStripRenderer {
             text_format: None,
             text_format_dpi: 0,
             hover: Hit::Nothing,
+            detached: Vec::new(),
         })
     }
 
     pub fn set_hover(&mut self, hit: Hit) {
         self.hover = hit;
+    }
+
+    pub fn set_detached(&mut self, detached: &[bool]) {
+        self.detached.clear();
+        self.detached.extend_from_slice(detached);
     }
 
     pub fn draw(&mut self, titles: &[String], active: Option<usize>, dpi: u32, size: (i32, i32)) {
@@ -178,6 +185,7 @@ impl TabStripRenderer {
         // SAFETY: creating temporary brushes on the active render target for this frame.
         let brush_strip_bg = unsafe { rt.CreateSolidColorBrush(&rgb(0xE8, 0xEA, 0xED), None)? };
         let brush_active_bg = unsafe { rt.CreateSolidColorBrush(&rgb(0xFF, 0xFF, 0xFF), None)? };
+        let brush_detached_bg = unsafe { rt.CreateSolidColorBrush(&rgb(0xE2, 0xE4, 0xE8), None)? };
         let brush_hover_bg = unsafe { rt.CreateSolidColorBrush(&rgb(0xDC, 0xE0, 0xE5), None)? };
         let brush_close_pill = unsafe { rt.CreateSolidColorBrush(&rgb(0xC8, 0xCE, 0xD6), None)? };
         let brush_close_red = unsafe { rt.CreateSolidColorBrush(&rgb(0xE8, 0x11, 0x23), None)? };
@@ -186,6 +194,8 @@ impl TabStripRenderer {
         let brush_text_active = unsafe { rt.CreateSolidColorBrush(&rgb(0x1F, 0x1F, 0x1F), None)? };
         let brush_text_inactive =
             unsafe { rt.CreateSolidColorBrush(&rgb(0x4A, 0x4F, 0x55), None)? };
+        let brush_text_detached =
+            unsafe { rt.CreateSolidColorBrush(&rgb(0x9A, 0xA0, 0xA6), None)? };
         let brush_glyph = unsafe { rt.CreateSolidColorBrush(&rgb(0x4A, 0x4F, 0x55), None)? };
         let brush_white = unsafe { rt.CreateSolidColorBrush(&rgb(0xFF, 0xFF, 0xFF), None)? };
         let brush_border = unsafe { rt.CreateSolidColorBrush(&rgb(0xD0, 0xD4, 0xDA), None)? };
@@ -216,6 +226,7 @@ impl TabStripRenderer {
                 }
                 let x1 = x0.saturating_add(tw);
                 let is_active = active == Some(i);
+                let is_detached = !is_active && self.detached.get(i).copied().unwrap_or(false);
                 let is_tab_hover = self.hover == Hit::Tab(i) || self.hover == Hit::TabClose(i);
                 let is_close_hover = self.hover == Hit::TabClose(i);
 
@@ -225,6 +236,8 @@ impl TabStripRenderer {
                     rt.FillRectangle(&rect_f(x0 as f32, 0.0, x1 as f32, accent_h), &brush_accent);
                 } else if is_tab_hover {
                     rt.FillRectangle(&tab_rect, &brush_hover_bg);
+                } else if is_detached {
+                    rt.FillRectangle(&tab_rect, &brush_detached_bg);
                 }
 
                 // Right divider between non-active adjacent tabs.
@@ -246,6 +259,8 @@ impl TabStripRenderer {
                 let wide: Vec<u16> = title.encode_utf16().collect();
                 let text_brush = if is_active {
                     &brush_text_active
+                } else if is_detached {
+                    &brush_text_detached
                 } else {
                     &brush_text_inactive
                 };
@@ -268,7 +283,12 @@ impl TabStripRenderer {
                         &brush_close_pill,
                     );
                 }
-                draw_cross(rt, cx, cy, close_half, &brush_glyph, stroke);
+                let close_brush = if is_detached {
+                    &brush_text_detached
+                } else {
+                    &brush_glyph
+                };
+                draw_cross(rt, cx, cy, close_half, close_brush, stroke);
             }
 
             rt.PopAxisAlignedClip();

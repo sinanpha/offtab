@@ -90,7 +90,7 @@ fn run_host(sandbox_only: bool, persisted: PersistedState) -> windows::core::Res
 
     let mut app = App::new(sandbox_only, persisted);
     let adopted = app.adopt_existing()?;
-    if adopted == 0 || !app.has_frames() {
+    if adopted == 0 && !app.has_active_work() {
         println!("không tìm thấy cửa sổ Office hợp lệ nào trong sandbox");
         return Ok(());
     }
@@ -137,6 +137,7 @@ fn run_demo() -> windows::core::Result<()> {
         "Hop dong.docx".to_string(),
         "Phu luc.docx".to_string(),
     ];
+    let mut detached = vec![false, false, false];
     let mut active: Option<usize> = Some(0);
     let mut next_doc = 1usize;
 
@@ -148,7 +149,7 @@ fn run_demo() -> windows::core::Result<()> {
         right: 160 + w,
         bottom: 120 + h,
     });
-    frame.set_tabs(titles.clone(), active);
+    frame.set_tabs_with_states(titles.clone(), detached.clone(), active);
     frame.show();
 
     let mut msg = MSG::default();
@@ -164,37 +165,46 @@ fn run_demo() -> windows::core::Result<()> {
             println!("{fmsg:?}");
             match fmsg {
                 FrameMsg::SelectTab(i) => {
-                    if i < titles.len() {
+                    if i < titles.len() && !detached[i] {
                         active = Some(i);
-                        frame.set_tabs(titles.clone(), active);
+                        frame.set_tabs_with_states(titles.clone(), detached.clone(), active);
                         frame.redraw();
                     }
                 }
                 FrameMsg::CloseTab(i) => {
                     if i < titles.len() {
                         titles.remove(i);
-                        active = if titles.is_empty() {
-                            None
-                        } else {
-                            let cur = active.unwrap_or(0);
-                            if cur >= titles.len() {
-                                Some(titles.len() - 1)
-                            } else if i < cur {
-                                Some(cur - 1)
-                            } else {
-                                Some(cur)
-                            }
-                        };
-                        frame.set_tabs(titles.clone(), active);
+                        detached.remove(i);
+                        active = detached.iter().position(|&d| !d);
+                        frame.set_tabs_with_states(titles.clone(), detached.clone(), active);
                         frame.redraw();
                     }
                 }
                 FrameMsg::NewTab => {
                     titles.push(format!("Tai lieu {next_doc}.docx"));
+                    detached.push(false);
                     next_doc += 1;
                     active = Some(titles.len() - 1);
-                    frame.set_tabs(titles.clone(), active);
+                    frame.set_tabs_with_states(titles.clone(), detached.clone(), active);
                     frame.redraw();
+                }
+                FrameMsg::Detach(i) => {
+                    if i < detached.len() {
+                        detached[i] = true;
+                        if active == Some(i) {
+                            active = detached.iter().position(|&d| !d);
+                        }
+                        frame.set_tabs_with_states(titles.clone(), detached.clone(), active);
+                        frame.redraw();
+                    }
+                }
+                FrameMsg::Reattach(i) => {
+                    if i < detached.len() {
+                        detached[i] = false;
+                        active = Some(i);
+                        frame.set_tabs_with_states(titles.clone(), detached.clone(), active);
+                        frame.redraw();
+                    }
                 }
                 FrameMsg::Minimize => {
                     // SAFETY: live demo window handle.
