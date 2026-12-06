@@ -20,7 +20,8 @@ pub struct WindowStyles {
 
 const MANAGED_STYLE_STRIP: u32 = WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
 const MANAGED_EX_STRIP: u32 = WS_EX_APPWINDOW | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE;
-const RESTORED_STYLE_ADD: u32 = WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+const RESTORED_STYLE_ADD: u32 =
+    WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
 const RESTORED_EX_ADD: u32 = WS_EX_WINDOWEDGE | WS_EX_APPWINDOW;
 
 /// Styles for a window OffTab manages: strips the frame bits. WS_POPUP and
@@ -46,8 +47,13 @@ mod tests {
 
     fn typical_word_window() -> WindowStyles {
         WindowStyles {
-            style: WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME
-                 | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_CLIPCHILDREN,
+            style: WS_POPUP
+                | WS_CAPTION
+                | WS_SYSMENU
+                | WS_THICKFRAME
+                | WS_MINIMIZEBOX
+                | WS_MAXIMIZEBOX
+                | WS_CLIPCHILDREN,
             ex_style: WS_EX_WINDOWEDGE | WS_EX_APPWINDOW,
         }
     }
@@ -85,6 +91,17 @@ mod tests {
     }
 
     #[test]
+    fn managed_strips_a_client_edge_when_the_window_has_one() {
+        let with_edge = WindowStyles {
+            ex_style: typical_word_window().ex_style | WS_EX_CLIENTEDGE,
+            ..typical_word_window()
+        };
+        assert_ne!(with_edge.ex_style & WS_EX_CLIENTEDGE, 0); // fixture really has the bit
+        let m = managed(with_edge);
+        assert_eq!(m.ex_style & WS_EX_CLIENTEDGE, 0);
+    }
+
+    #[test]
     fn default_restored_does_not_invent_a_client_edge() {
         let m = managed(typical_word_window());
         let r = default_restored(m);
@@ -103,7 +120,13 @@ mod tests {
     fn default_restored_adds_the_five_bits_back() {
         let m = managed(typical_word_window());
         let r = default_restored(m);
-        for bit in [WS_CAPTION, WS_THICKFRAME, WS_SYSMENU, WS_MINIMIZEBOX, WS_MAXIMIZEBOX] {
+        for bit in [
+            WS_CAPTION,
+            WS_THICKFRAME,
+            WS_SYSMENU,
+            WS_MINIMIZEBOX,
+            WS_MAXIMIZEBOX,
+        ] {
             assert_ne!(r.style & bit, 0);
         }
     }

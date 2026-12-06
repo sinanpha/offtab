@@ -20,7 +20,9 @@ impl AppKind {
 
     /// Maps a window class name back to its application kind. Case-sensitive.
     pub fn from_window_class(class: &str) -> Option<AppKind> {
-        AppKind::ALL.into_iter().find(|app| app.window_class() == class)
+        AppKind::ALL
+            .into_iter()
+            .find(|app| app.window_class() == class)
     }
 
     pub fn display_name(self) -> &'static str {
