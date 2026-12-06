@@ -1,13 +1,23 @@
+mod frame;
 mod paths;
+mod render;
 mod restore;
 mod win;
 
+use offtab_core::app::AppKind;
+use offtab_core::layout::{self, Rect};
 use offtab_core::state;
 use windows::Win32::UI::HiDpi::{
-    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, GetMessageW, IsZoomed, ShowWindow, TranslateMessage, MSG, SW_MAXIMIZE,
+    SW_MINIMIZE, SW_RESTORE,
 };
 
-const USAGE: &str = "usage: offtab --restore-all";
+use crate::frame::{Frame, FrameMsg};
+
+const USAGE: &str = "usage: offtab [--restore-all | --demo]";
 
 fn main() {
     // SAFETY: plain process-wide setting, no pointers; must run before any window exists.
@@ -44,9 +54,117 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        [flag] if flag == "--demo" => {
+            if let Err(e) = run_demo() {
+                eprintln!("lỗi chạy --demo ({e})");
+                std::process::exit(1);
+            }
+        }
         _ => {
             eprintln!("{USAGE}");
             std::process::exit(2);
         }
     }
+}
+
+fn run_demo() -> windows::core::Result<()> {
+    let frame = Frame::create(AppKind::Word)?;
+    let dpi = {
+        // SAFETY: read-only DPI query on the live demo frame.
+        let d = unsafe { GetDpiForWindow(frame.hwnd()) };
+        if d == 0 {
+            96
+        } else {
+            d
+        }
+    };
+
+    let mut titles = vec![
+        "Bao cao.docx".to_string(),
+        "Hop dong.docx".to_string(),
+        "Phu luc.docx".to_string(),
+    ];
+    let mut active: Option<usize> = Some(0);
+    let mut next_doc = 1usize;
+
+    let w = layout::scale(900, dpi);
+    let h = layout::scale(220, dpi);
+    frame.set_geometry(Rect {
+        left: 160,
+        top: 120,
+        right: 160 + w,
+        bottom: 120 + h,
+    });
+    frame.set_tabs(titles.clone(), active);
+    frame.show();
+
+    let mut msg = MSG::default();
+    // SAFETY: standard Win32 message loop for the current UI thread.
+    while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        let mut should_exit = false;
+        for fmsg in frame.drain_msgs() {
+            println!("{fmsg:?}");
+            match fmsg {
+                FrameMsg::SelectTab(i) => {
+                    if i < titles.len() {
+                        active = Some(i);
+                        frame.set_tabs(titles.clone(), active);
+                        frame.redraw();
+                    }
+                }
+                FrameMsg::CloseTab(i) => {
+                    if i < titles.len() {
+                        titles.remove(i);
+                        active = if titles.is_empty() {
+                            None
+                        } else {
+                            let cur = active.unwrap_or(0);
+                            if cur >= titles.len() {
+                                Some(titles.len() - 1)
+                            } else if i < cur {
+                                Some(cur - 1)
+                            } else {
+                                Some(cur)
+                            }
+                        };
+                        frame.set_tabs(titles.clone(), active);
+                        frame.redraw();
+                    }
+                }
+                FrameMsg::NewTab => {
+                    titles.push(format!("Tai lieu {next_doc}.docx"));
+                    next_doc += 1;
+                    active = Some(titles.len() - 1);
+                    frame.set_tabs(titles.clone(), active);
+                    frame.redraw();
+                }
+                FrameMsg::Minimize => {
+                    // SAFETY: live demo window handle.
+                    let _ = unsafe { ShowWindow(frame.hwnd(), SW_MINIMIZE) };
+                }
+                FrameMsg::ToggleMaximize => {
+                    // SAFETY: live demo window handle.
+                    let cmd = if unsafe { IsZoomed(frame.hwnd()).as_bool() } {
+                        SW_RESTORE
+                    } else {
+                        SW_MAXIMIZE
+                    };
+                    let _ = unsafe { ShowWindow(frame.hwnd(), cmd) };
+                }
+                FrameMsg::CloseGroup => {
+                    should_exit = true;
+                }
+            }
+        }
+        if should_exit {
+            break;
+        }
+    }
+
+    Ok(())
 }

@@ -28,6 +28,7 @@ version = "0.1.0"
 dependencies = [
  "offtab-core",
  "windows",
+ "windows-numerics",
 ]
 
 [[package]]

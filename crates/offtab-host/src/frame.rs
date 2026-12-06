@@ -1,0 +1,647 @@
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::ffi::c_void;
+use std::rc::Rc;
+use std::sync::Once;
+
+use offtab_core::app::AppKind;
+use offtab_core::layout::{self, Hit, Rect};
+use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromWindow, ScreenToClient,
+    HBRUSH, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows::Win32::UI::Shell::ExtractIconExW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, GetClientRect, GetWindowLongPtrW,
+    IsWindow, IsZoomed, LoadCursorW, LoadIconW, RegisterClassExW, SendMessageW, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA,
+    HICON, HTCAPTION, HTCLIENT, ICON_BIG, ICON_SMALL, IDC_ARROW, IDI_APPLICATION,
+    NCCALCSIZE_PARAMS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SW_SHOW, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE,
+    WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_SETICON, WM_SIZE,
+    WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
+};
+
+use crate::render::TabStripRenderer;
+
+/// `WM_MOUSELEAVE` from `winuser.h` (delivered after `TrackMouseEvent(TME_LEAVE)`).
+const WM_MOUSELEAVE: u32 = 0x02A3;
+
+/// User action translated from a mouse click in the tab strip.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FrameMsg {
+    SelectTab(usize),
+    CloseTab(usize),
+    NewTab,
+    Minimize,
+    ToggleMaximize,
+    CloseGroup,
+}
+
+struct ViewState {
+    titles: Vec<String>,
+    active: Option<usize>,
+    hover: Hit,
+    tracking_leave: bool,
+}
+
+struct FrameInner {
+    view: RefCell<ViewState>,
+    renderer: RefCell<Option<TabStripRenderer>>,
+    queue: RefCell<VecDeque<FrameMsg>>,
+}
+
+/// Top-level tab strip frame window for one Office application.
+pub struct Frame {
+    hwnd: HWND,
+    inner: Rc<FrameInner>,
+    owned_icons: Vec<HICON>,
+}
+
+impl Frame {
+    pub fn create(app: AppKind) -> windows::core::Result<Frame> {
+        register_class(app)?;
+
+        let inner = Rc::new(FrameInner {
+            view: RefCell::new(ViewState {
+                titles: Vec::new(),
+                active: None,
+                hover: Hit::Nothing,
+                tracking_leave: false,
+            }),
+            renderer: RefCell::new(None),
+            queue: RefCell::new(VecDeque::new()),
+        });
+
+        let class_wide = to_wide(window_class_name(app));
+        let title_wide = to_wide(app.display_name());
+        // SAFETY: `GetModuleHandleW(None)` returns the current executable's HMODULE.
+        let hinstance = unsafe { GetModuleHandleW(None)? };
+
+        let raw_inner = Rc::into_raw(Rc::clone(&inner));
+        // Ruling R2: use WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN (not WS_POPUP) and strip the
+        // OS non-client chrome via WM_NCCALCSIZE so Aero Snap, Win+Arrows, Snap Layouts, and
+        // Alt+Space work natively. Never WS_EX_TOOLWINDOW (spec §7.2: must have taskbar entry).
+        // SAFETY: class is registered above; `raw_inner` is stored in GWLP_USERDATA in WM_NCCREATE
+        // and reclaimed in WM_NCDESTROY.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_APPWINDOW,
+                PCWSTR(class_wide.as_ptr()),
+                PCWSTR(title_wide.as_ptr()),
+                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                160,
+                120,
+                900,
+                220,
+                None,
+                None,
+                Some(hinstance.into()),
+                Some(raw_inner as *const c_void),
+            )
+        };
+        let hwnd = match hwnd {
+            Ok(h) => h,
+            Err(e) => {
+                // Creation failed before WM_NCDESTROY could reclaim the Rc.
+                // SAFETY: `raw_inner` was created with `Rc::into_raw` above and not reclaimed.
+                unsafe { drop(Rc::from_raw(raw_inner)) };
+                return Err(e);
+            }
+        };
+
+        let renderer = TabStripRenderer::new(hwnd, app)?;
+        *inner.renderer.borrow_mut() = Some(renderer);
+
+        let owned_icons = apply_app_icons(hwnd, app);
+
+        // Force WM_NCCALCSIZE so the non-client frame is removed before first paint.
+        // SAFETY: live window handle; SWP_FRAMECHANGED only recomputes the frame geometry.
+        let _ = unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
+            )
+        };
+
+        Ok(Frame {
+            hwnd,
+            inner,
+            owned_icons,
+        })
+    }
+
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+
+    pub fn set_geometry(&self, r: Rect) {
+        let w = r.width().max(1);
+        let h = r.height().max(1);
+        // SAFETY: live window handle; plain position/size update.
+        let _ = unsafe {
+            SetWindowPos(
+                self.hwnd,
+                None,
+                r.left,
+                r.top,
+                w,
+                h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        };
+    }
+
+    pub fn set_tabs(&self, titles: Vec<String>, active: Option<usize>) {
+        let mut view = self.inner.view.borrow_mut();
+        view.titles = titles;
+        view.active = active;
+    }
+
+    pub fn show(&self) {
+        // SAFETY: live window handle.
+        let _ = unsafe { ShowWindow(self.hwnd, SW_SHOW) };
+        self.redraw();
+    }
+
+    pub fn redraw(&self) {
+        // SAFETY: live window handle; triggers WM_PAINT without GDI erase flash.
+        let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
+    }
+
+    pub fn drain_msgs(&self) -> Vec<FrameMsg> {
+        self.inner.queue.borrow_mut().drain(..).collect()
+    }
+}
+
+impl Drop for Frame {
+    fn drop(&mut self) {
+        // SAFETY: only destroys the window if still alive; WM_NCDESTROY reclaims wndproc's Rc.
+        unsafe {
+            if IsWindow(Some(self.hwnd)).as_bool() {
+                let _ = DestroyWindow(self.hwnd);
+            }
+            for icon in self.owned_icons.drain(..) {
+                let _ = DestroyIcon(icon);
+            }
+        }
+    }
+}
+
+pub(crate) fn window_class_name(app: AppKind) -> &'static str {
+    match app {
+        AppKind::Word => "OffTabFrameWord",
+        AppKind::Excel => "OffTabFrameExcel",
+        AppKind::PowerPoint => "OffTabFramePpt",
+    }
+}
+
+pub(crate) fn hit_to_msg(hit: Hit, middle_button: bool) -> Option<FrameMsg> {
+    if middle_button {
+        return match hit {
+            Hit::Tab(i) | Hit::TabClose(i) => Some(FrameMsg::CloseTab(i)),
+            _ => None,
+        };
+    }
+    match hit {
+        Hit::Tab(i) => Some(FrameMsg::SelectTab(i)),
+        Hit::TabClose(i) => Some(FrameMsg::CloseTab(i)),
+        Hit::NewTab => Some(FrameMsg::NewTab),
+        Hit::Minimize => Some(FrameMsg::Minimize),
+        Hit::Maximize => Some(FrameMsg::ToggleMaximize),
+        Hit::CloseGroup => Some(FrameMsg::CloseGroup),
+        Hit::Caption | Hit::Nothing => None,
+    }
+}
+
+fn register_class(app: AppKind) -> windows::core::Result<()> {
+    static WORD_ONCE: Once = Once::new();
+    static EXCEL_ONCE: Once = Once::new();
+    static PPT_ONCE: Once = Once::new();
+
+    let once = match app {
+        AppKind::Word => &WORD_ONCE,
+        AppKind::Excel => &EXCEL_ONCE,
+        AppKind::PowerPoint => &PPT_ONCE,
+    };
+
+    let mut reg_err: Option<windows::core::Error> = None;
+    once.call_once(|| {
+        let class_wide = to_wide(window_class_name(app));
+        // SAFETY: registering a process-wide window class once per AppKind.
+        let res = unsafe {
+            let hinstance = match GetModuleHandleW(None) {
+                Ok(h) => h,
+                Err(e) => {
+                    reg_err = Some(e);
+                    return;
+                }
+            };
+            let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
+                lpfnWndProc: Some(wndproc),
+                hInstance: hinstance.into(),
+                hCursor: cursor,
+                hbrBackground: HBRUSH(std::ptr::null_mut()),
+                lpszClassName: PCWSTR(class_wide.as_ptr()),
+                ..Default::default()
+            };
+            if RegisterClassExW(&wc) == 0 {
+                Err(windows::core::Error::from_thread())
+            } else {
+                Ok(())
+            }
+        };
+        if let Err(e) = res {
+            reg_err = Some(e);
+        }
+    });
+
+    match reg_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+fn apply_app_icons(hwnd: HWND, app: AppKind) -> Vec<HICON> {
+    let mut owned = Vec::new();
+    if let Some(exe_path) = office_exe_path(app) {
+        let wide = to_wide(&exe_path);
+        let mut big = HICON::default();
+        let mut small = HICON::default();
+        // SAFETY: extracts the primary large and small icon handles from the Office exe.
+        let count = unsafe {
+            ExtractIconExW(
+                PCWSTR(wide.as_ptr()),
+                0,
+                Some(&mut big),
+                Some(&mut small),
+                1,
+            )
+        };
+        if count > 0 {
+            if !big.is_invalid() {
+                // SAFETY: live window handle and valid extracted HICON.
+                unsafe {
+                    SendMessageW(
+                        hwnd,
+                        WM_SETICON,
+                        Some(WPARAM(ICON_BIG as usize)),
+                        Some(LPARAM(big.0 as isize)),
+                    );
+                }
+                owned.push(big);
+            }
+            if !small.is_invalid() {
+                // SAFETY: live window handle and valid extracted HICON.
+                unsafe {
+                    SendMessageW(
+                        hwnd,
+                        WM_SETICON,
+                        Some(WPARAM(ICON_SMALL as usize)),
+                        Some(LPARAM(small.0 as isize)),
+                    );
+                }
+                owned.push(small);
+            }
+            if !owned.is_empty() {
+                return owned;
+            }
+        }
+    }
+
+    // Fallback to the shared system application icon (must not be destroyed).
+    // SAFETY: loading a standard shared system icon.
+    if let Ok(fallback) = unsafe { LoadIconW(None, IDI_APPLICATION) } {
+        // SAFETY: live window handle and valid shared system HICON.
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_BIG as usize)),
+                Some(LPARAM(fallback.0 as isize)),
+            );
+            SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_SMALL as usize)),
+                Some(LPARAM(fallback.0 as isize)),
+            );
+        }
+    }
+    owned
+}
+
+fn office_exe_path(app: AppKind) -> Option<String> {
+    let subkey = match app {
+        AppKind::Word => r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\Winword.exe",
+        AppKind::Excel => r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\excel.exe",
+        AppKind::PowerPoint => r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\powerpnt.exe",
+    };
+    let subkey_w = to_wide(subkey);
+    let mut buf = [0u16; 512];
+    let mut bytes = (buf.len() * std::mem::size_of::<u16>()) as u32;
+    // SAFETY: `buf` is valid for `bytes` bytes; `RegGetValueW` null-terminates REG_SZ strings.
+    let err = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(subkey_w.as_ptr()),
+            PCWSTR::null(),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr() as *mut c_void),
+            Some(&mut bytes),
+        )
+    };
+    if err.is_err() {
+        return None;
+    }
+    // SAFETY: `buf` was written as a null-terminated UTF-16 string by `RegGetValueW`.
+    let path = unsafe { PWSTR(buf.as_mut_ptr()).to_string().ok()? };
+    let trimmed = path.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn window_dpi(hwnd: HWND) -> u32 {
+    // SAFETY: read-only DPI query; returns 0 on error.
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    if dpi == 0 {
+        96
+    } else {
+        dpi
+    }
+}
+
+fn client_size(hwnd: HWND) -> (i32, i32) {
+    let mut rc = RECT::default();
+    // SAFETY: valid out-pointer.
+    if unsafe { GetClientRect(hwnd, &mut rc) }.is_ok() {
+        (rc.right - rc.left, rc.bottom - rc.top)
+    } else {
+        (0, 0)
+    }
+}
+
+fn lparam_xy(lparam: LPARAM) -> (i32, i32) {
+    let x = (lparam.0 & 0xFFFF) as i16 as i32;
+    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+    (x, y)
+}
+
+fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn get_inner<'a>(hwnd: HWND) -> Option<&'a FrameInner> {
+    // SAFETY: pointer was stored via `Rc::into_raw` in WM_NCCREATE and cleared in WM_NCDESTROY.
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as usize as *const FrameInner;
+    if ptr.is_null() {
+        None
+    } else {
+        // SAFETY: `FrameInner` stays alive until WM_NCDESTROY reclaims the raw Rc.
+        Some(unsafe { &*ptr })
+    }
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_NCCREATE => {
+            // SAFETY: lparam points to CREATESTRUCTW during WM_NCCREATE.
+            let cs = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
+            // SAFETY: store raw Rc pointer into GWLP_USERDATA (`as usize as _` works on x64 and i686).
+            unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as usize as _) };
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        WM_NCCALCSIZE => {
+            if wparam.0 != 0 {
+                // SAFETY: lparam points to NCCALCSIZE_PARAMS when wparam is TRUE.
+                let params = unsafe { &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS) };
+                // When maximized, Windows inflates the frame past monitor edges by the hidden
+                // resize border; clamp rgrc[0] to the monitor's work area so the strip isn't clipped.
+                if unsafe { IsZoomed(hwnd).as_bool() } {
+                    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+                    let mut mi = MONITORINFO {
+                        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    if unsafe { GetMonitorInfoW(monitor, &mut mi).as_bool() } {
+                        params.rgrc[0] = mi.rcWork;
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+
+        WM_NCHITTEST => {
+            if let Some(inner) = get_inner(hwnd) {
+                let (sx, sy) = lparam_xy(lparam);
+                let mut pt = POINT { x: sx, y: sy };
+                // SAFETY: converts screen coordinates to client coordinates for `layout::hit_test`.
+                let _ = unsafe { ScreenToClient(hwnd, &mut pt) };
+                let (w, _) = client_size(hwnd);
+                let dpi = window_dpi(hwnd);
+                let tab_count = inner.view.borrow().titles.len();
+                let hit = layout::hit_test(w, tab_count, dpi, pt.x, pt.y);
+                if hit == Hit::Caption {
+                    return LRESULT(HTCAPTION as isize);
+                }
+            }
+            LRESULT(HTCLIENT as isize)
+        }
+
+        WM_ERASEBKGND => LRESULT(1),
+
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            // SAFETY: balanced BeginPaint/EndPaint pair.
+            let _ = unsafe { BeginPaint(hwnd, &mut ps) };
+            if let Some(inner) = get_inner(hwnd) {
+                let (titles, active, hover) = {
+                    let v = inner.view.borrow();
+                    (v.titles.clone(), v.active, v.hover)
+                };
+                let size = client_size(hwnd);
+                let dpi = window_dpi(hwnd);
+                if let Some(renderer) = inner.renderer.borrow_mut().as_mut() {
+                    renderer.set_hover(hover);
+                    renderer.draw(&titles, active, dpi, size);
+                }
+            }
+            let _ = unsafe { EndPaint(hwnd, &ps) };
+            LRESULT(0)
+        }
+
+        WM_SIZE => {
+            let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+            LRESULT(0)
+        }
+
+        WM_DPICHANGED => {
+            // SAFETY: lparam points to Windows' suggested RECT for the new monitor DPI.
+            let suggested = unsafe { *(lparam.0 as *const RECT) };
+            let _ = unsafe {
+                SetWindowPos(
+                    hwnd,
+                    None,
+                    suggested.left,
+                    suggested.top,
+                    suggested.right - suggested.left,
+                    suggested.bottom - suggested.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+            };
+            let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+            LRESULT(0)
+        }
+
+        WM_MOUSEMOVE => {
+            let mut should_redraw = false;
+            let mut need_track = false;
+            if let Some(inner) = get_inner(hwnd) {
+                let (x, y) = lparam_xy(lparam);
+                let (w, _) = client_size(hwnd);
+                let dpi = window_dpi(hwnd);
+                let mut view = inner.view.borrow_mut();
+                let hit = layout::hit_test(w, view.titles.len(), dpi, x, y);
+                if view.hover != hit {
+                    view.hover = hit;
+                    should_redraw = true;
+                }
+                if !view.tracking_leave {
+                    view.tracking_leave = true;
+                    need_track = true;
+                }
+            }
+            if need_track {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                // SAFETY: valid TRACKMOUSEEVENT struct for this live hwnd.
+                let _ = unsafe { TrackMouseEvent(&mut tme) };
+            }
+            if should_redraw {
+                let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+            }
+            LRESULT(0)
+        }
+
+        WM_MOUSELEAVE => {
+            let mut should_redraw = false;
+            if let Some(inner) = get_inner(hwnd) {
+                let mut view = inner.view.borrow_mut();
+                view.tracking_leave = false;
+                if view.hover != Hit::Nothing {
+                    view.hover = Hit::Nothing;
+                    should_redraw = true;
+                }
+            }
+            if should_redraw {
+                let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+            }
+            LRESULT(0)
+        }
+
+        WM_LBUTTONDOWN | WM_MBUTTONDOWN => {
+            if let Some(inner) = get_inner(hwnd) {
+                let (x, y) = lparam_xy(lparam);
+                let (w, _) = client_size(hwnd);
+                let dpi = window_dpi(hwnd);
+                let tab_count = inner.view.borrow().titles.len();
+                let hit = layout::hit_test(w, tab_count, dpi, x, y);
+                if let Some(fmsg) = hit_to_msg(hit, msg == WM_MBUTTONDOWN) {
+                    inner.queue.borrow_mut().push_back(fmsg);
+                }
+            }
+            LRESULT(0)
+        }
+
+        WM_CLOSE => {
+            if let Some(inner) = get_inner(hwnd) {
+                inner.queue.borrow_mut().push_back(FrameMsg::CloseGroup);
+            }
+            LRESULT(0)
+        }
+
+        WM_NCDESTROY => {
+            // SAFETY: reclaim the raw Rc stored during WM_NCCREATE and clear GWLP_USERDATA.
+            let ptr =
+                unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as usize as *const FrameInner;
+            unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
+            if !ptr.is_null() {
+                unsafe { drop(Rc::from_raw(ptr)) };
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_class_names_are_distinct_per_app() {
+        assert_eq!(window_class_name(AppKind::Word), "OffTabFrameWord");
+        assert_eq!(window_class_name(AppKind::Excel), "OffTabFrameExcel");
+        assert_eq!(window_class_name(AppKind::PowerPoint), "OffTabFramePpt");
+    }
+
+    #[test]
+    fn left_click_maps_every_control_hit_to_frame_msg() {
+        assert_eq!(hit_to_msg(Hit::Tab(2), false), Some(FrameMsg::SelectTab(2)));
+        assert_eq!(
+            hit_to_msg(Hit::TabClose(1), false),
+            Some(FrameMsg::CloseTab(1))
+        );
+        assert_eq!(hit_to_msg(Hit::NewTab, false), Some(FrameMsg::NewTab));
+        assert_eq!(hit_to_msg(Hit::Minimize, false), Some(FrameMsg::Minimize));
+        assert_eq!(
+            hit_to_msg(Hit::Maximize, false),
+            Some(FrameMsg::ToggleMaximize)
+        );
+        assert_eq!(
+            hit_to_msg(Hit::CloseGroup, false),
+            Some(FrameMsg::CloseGroup)
+        );
+        assert_eq!(hit_to_msg(Hit::Caption, false), None);
+        assert_eq!(hit_to_msg(Hit::Nothing, false), None);
+    }
+
+    #[test]
+    fn middle_click_closes_tab_only_on_tab_or_tab_close() {
+        assert_eq!(hit_to_msg(Hit::Tab(0), true), Some(FrameMsg::CloseTab(0)));
+        assert_eq!(
+            hit_to_msg(Hit::TabClose(3), true),
+            Some(FrameMsg::CloseTab(3))
+        );
+        assert_eq!(hit_to_msg(Hit::NewTab, true), None);
+        assert_eq!(hit_to_msg(Hit::Minimize, true), None);
+        assert_eq!(hit_to_msg(Hit::Maximize, true), None);
+        assert_eq!(hit_to_msg(Hit::CloseGroup, true), None);
+        assert_eq!(hit_to_msg(Hit::Caption, true), None);
+        assert_eq!(hit_to_msg(Hit::Nothing, true), None);
+    }
+}
