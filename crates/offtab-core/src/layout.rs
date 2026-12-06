@@ -55,9 +55,11 @@ pub enum NcZone {
     Client,
 }
 
-/// Converts a DIP length to pixels at `dpi`, rounding down.
+/// Converts a DIP length to pixels at `dpi`, rounding down. A `dpi` of 0 (what
+/// `GetDpiForWindow` returns for a dead window) is treated as 1, so no caller
+/// can get a zero tab width and divide by it.
 pub fn scale(dip: i32, dpi: u32) -> i32 {
-    dip * dpi as i32 / 96
+    dip * dpi.max(1) as i32 / 96
 }
 
 /// The document sits directly below the tab strip.
@@ -315,5 +317,78 @@ mod tests {
         // o 192 dpi mep rong 16px, nen x=12 van la mep
         assert_eq!(nc_hit(f, 12, 300, 192), NcZone::Left);
         assert_eq!(nc_hit(f, 12, 300, 96), NcZone::Client);
+    }
+
+    #[test]
+    fn nc_hit_names_every_edge_and_corner() {
+        let f = Rect {
+            left: 0,
+            top: 0,
+            right: 1000,
+            bottom: 600,
+        };
+        assert_eq!(nc_hit(f, 500, 2, 96), NcZone::Top);
+        assert_eq!(nc_hit(f, 998, 2, 96), NcZone::TopRight);
+        assert_eq!(nc_hit(f, 2, 598, 96), NcZone::BottomLeft);
+    }
+
+    #[test]
+    fn tab_width_reserves_the_button_area() {
+        // co duho: 816 / 4 = 204; khong du tru: 1000 / 4 = 250 -> 240
+        assert_eq!(tab_width(1000, 4, 96), 204);
+    }
+
+    #[test]
+    fn new_tab_button_sits_right_of_the_last_tab() {
+        // 3 tab x 240 = 720 -> nut + o [720, 766)
+        assert_eq!(hit_test(1000, 3, 96, 720, 17), Hit::NewTab);
+        assert_eq!(hit_test(1000, 3, 96, 765, 17), Hit::NewTab);
+        assert_eq!(hit_test(1000, 3, 96, 766, 17), Hit::Caption);
+    }
+
+    #[test]
+    fn new_tab_button_stays_clickable_when_tabs_overflow() {
+        // 20 tab x 120 tran; nut + bi chan o strip_w - 4*46 = 816
+        assert_eq!(hit_test(1000, 20, 96, 816, 17), Hit::NewTab);
+        assert_eq!(hit_test(1000, 20, 96, 815, 17), Hit::TabClose(6));
+        assert_eq!(hit_test(1000, 20, 96, 862, 17), Hit::Minimize);
+    }
+
+    #[test]
+    fn hit_test_with_zero_dpi_does_not_panic() {
+        // dpi 0 duoc coi nhu 1, nen ket qua giong dpi 1
+        assert_eq!(hit_test(1000, 3, 0, 20, 0), hit_test(1000, 3, 1, 20, 0));
+    }
+
+    #[test]
+    fn clamp_picks_the_monitor_with_the_larger_overlap() {
+        let m1 = Rect {
+            left: 0,
+            top: 0,
+            right: 1000,
+            bottom: 800,
+        };
+        let m2 = Rect {
+            left: 1000,
+            top: 0,
+            right: 2000,
+            bottom: 800,
+        };
+        // giao m1 100 px, giao m2 500 px -> dua vao m2
+        let g = Rect {
+            left: 900,
+            top: 100,
+            right: 1500,
+            bottom: 500,
+        };
+        assert_eq!(
+            clamp_to_monitors(g, &[m1, m2]),
+            Rect {
+                left: 1000,
+                top: 100,
+                right: 1600,
+                bottom: 500
+            }
+        );
     }
 }
