@@ -12,8 +12,11 @@ use crate::win::window::{get_styles, set_styles};
 /// Windows that already look normal are left untouched. Returns how many were fixed.
 pub fn restore_all() -> usize {
     let taskbar = taskbar_list();
+    let windows = office_windows();
+    // Always report how many were seen, so "restored 0" can be told apart from "saw nothing".
+    println!("tìm thấy {} cửa sổ Office", windows.len());
     let mut restored = 0;
-    for (hwnd, _kind, title) in office_windows() {
+    for (hwnd, _kind, title) in windows {
         let current = get_styles(hwnd);
         if !needs_restore(current) {
             continue;
