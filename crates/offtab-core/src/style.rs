@@ -1,0 +1,100 @@
+// Win32 style bits, declared here so offtab-core never depends on the `windows` crate.
+pub const WS_CAPTION: u32 = 0x00C0_0000;
+pub const WS_THICKFRAME: u32 = 0x0004_0000;
+pub const WS_SYSMENU: u32 = 0x0008_0000;
+pub const WS_MINIMIZEBOX: u32 = 0x0002_0000;
+pub const WS_MAXIMIZEBOX: u32 = 0x0001_0000;
+pub const WS_POPUP: u32 = 0x8000_0000;
+pub const WS_CLIPCHILDREN: u32 = 0x0200_0000;
+
+pub const WS_EX_WINDOWEDGE: u32 = 0x0000_0100;
+pub const WS_EX_CLIENTEDGE: u32 = 0x0000_0200;
+pub const WS_EX_APPWINDOW: u32 = 0x0004_0000;
+
+/// The GWL_STYLE and GWL_EXSTYLE values of a window.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct WindowStyles {
+    pub style: u32,
+    pub ex_style: u32,
+}
+
+const MANAGED_STYLE_STRIP: u32 = WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+const MANAGED_EX_STRIP: u32 = WS_EX_APPWINDOW | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE;
+const RESTORED_STYLE_ADD: u32 = WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+
+/// Styles for a window OffTab manages: strips the frame bits. WS_POPUP and
+/// WS_SYSMENU are always kept (see the spike note in the tests).
+pub fn managed(original: WindowStyles) -> WindowStyles {
+    WindowStyles {
+        style: original.style & !MANAGED_STYLE_STRIP,
+        ex_style: original.ex_style & !MANAGED_EX_STRIP,
+    }
+}
+
+/// Styles to put back when OffTab releases a window.
+pub fn default_restored(current: WindowStyles) -> WindowStyles {
+    WindowStyles {
+        style: current.style | RESTORED_STYLE_ADD,
+        ex_style: current.ex_style | MANAGED_EX_STRIP,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn typical_word_window() -> WindowStyles {
+        WindowStyles {
+            style: WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME
+                 | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_CLIPCHILDREN,
+            ex_style: WS_EX_WINDOWEDGE | WS_EX_APPWINDOW,
+        }
+    }
+
+    #[test]
+    fn managed_strips_exactly_the_four_style_bits() {
+        let m = managed(typical_word_window());
+        assert_eq!(m.style & WS_CAPTION, 0);
+        assert_eq!(m.style & WS_THICKFRAME, 0);
+        assert_eq!(m.style & WS_MINIMIZEBOX, 0);
+        assert_eq!(m.style & WS_MAXIMIZEBOX, 0);
+    }
+
+    #[test]
+    fn managed_keeps_popup_and_sysmenu() {
+        // Spike do duoc: bo WS_POPUP hoac WS_SYSMENU la mo duong toi SetParent,
+        // thu da giet huong A. Hai bit nay bat kha xam pham.
+        let m = managed(typical_word_window());
+        assert_ne!(m.style & WS_POPUP, 0);
+        assert_ne!(m.style & WS_SYSMENU, 0);
+    }
+
+    #[test]
+    fn managed_keeps_unrelated_bits() {
+        let m = managed(typical_word_window());
+        assert_ne!(m.style & WS_CLIPCHILDREN, 0);
+    }
+
+    #[test]
+    fn managed_strips_the_three_ex_bits() {
+        let m = managed(typical_word_window());
+        assert_eq!(m.ex_style & WS_EX_APPWINDOW, 0);
+        assert_eq!(m.ex_style & WS_EX_WINDOWEDGE, 0);
+        assert_eq!(m.ex_style & WS_EX_CLIENTEDGE, 0);
+    }
+
+    #[test]
+    fn managed_is_idempotent() {
+        let once = managed(typical_word_window());
+        assert_eq!(managed(once), once);
+    }
+
+    #[test]
+    fn default_restored_adds_the_five_bits_back() {
+        let m = managed(typical_word_window());
+        let r = default_restored(m);
+        for bit in [WS_CAPTION, WS_THICKFRAME, WS_SYSMENU, WS_MINIMIZEBOX, WS_MAXIMIZEBOX] {
+            assert_ne!(r.style & bit, 0);
+        }
+    }
+}
