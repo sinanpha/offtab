@@ -383,8 +383,17 @@ impl App {
                     .filter(|t| t.state == TabState::Attached)
                     .map(|t| HWND(t.hwnd as *mut c_void));
                 if let Some(doc) = active_doc {
-                    if win::window::is_window(doc) && win::window::is_visible(doc) {
-                        win::window::place_behind_async(doc, frame.hwnd());
+                    if win::window::is_window(doc) {
+                        if win::window::is_iconic(doc) {
+                            win::window::show_restore(doc);
+                        }
+                        if !win::window::is_visible(doc) {
+                            if let Some(dr) = frame.document_rect() {
+                                win::window::show_and_place_behind_async(doc, frame.hwnd(), dr);
+                            }
+                        } else {
+                            win::window::place_behind_async(doc, frame.hwnd());
+                        }
                     }
                 }
             }
@@ -1130,27 +1139,26 @@ impl App {
         let active_hwnd = active_idx
             .and_then(|i| group.tabs.get(i))
             .map(|t| HWND(t.hwnd as *mut c_void));
-        let inactive_attached: Vec<HWND> = group
+        let all_attached: Vec<HWND> = group
             .tabs
             .iter()
-            .enumerate()
-            .filter(|(i, t)| t.state == TabState::Attached && Some(*i) != active_idx)
-            .map(|(_, t)| HWND(t.hwnd as *mut c_void))
+            .filter(|t| t.state == TabState::Attached)
+            .map(|t| HWND(t.hwnd as *mut c_void))
             .collect();
 
         let doc_rect = frame.document_rect();
         let frame_hwnd = frame.hwnd();
 
         frame.set_tabs_with_states(titles, detached, visual_active);
-        frame.set_active_doc_only(active_hwnd);
+        frame.set_group_docs(active_hwnd, all_attached);
 
-        // Show & position the active tab BEFORE hiding the previous tab to avoid flicker.
+        // Raise & foreground the active tab WITHOUT calling SW_HIDE on inactive tabs:
+        // inactive tabs remain warm right behind the active tab at the same doc_rect so
+        // tab switching is 0ms instant with zero Word DirectComposition surface teardown
+        // and zero desktop wallpaper flash. Inactive tabs are only hidden on minimize/move/resize.
         if let (Some(doc), Some(rect)) = (active_hwnd, doc_rect) {
             adopt::activate_tab(doc, rect);
             win::window::place_behind(frame_hwnd, doc);
-        }
-        for h in inactive_attached {
-            adopt::hide_tab(h);
         }
         frame.redraw();
     }

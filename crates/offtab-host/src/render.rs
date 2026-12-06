@@ -1,66 +1,217 @@
+use std::ffi::c_void;
+
 use offtab_core::app::AppKind;
 use offtab_core::layout::{self, Hit, BUTTON_W_DIP, STRIP_HEIGHT_DIP, TAB_CLOSE_W_DIP};
-use windows::core::w;
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, D2DERR_RECREATE_TARGET, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F,
+    D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED,
+    D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1SolidColorBrush,
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE,
+    D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1PathGeometry, ID2D1SolidColorBrush,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE,
+    D2D1_ROUNDED_RECT, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
-    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
-    DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-    DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
+    DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_MEASURING_MODE_NATURAL,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush, DeleteDC, DeleteObject,
     FillRect, SelectObject, HBITMAP, HBRUSH, HDC, HGDIOBJ, SRCCOPY,
 };
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows_numerics::Vector2;
 
+/// Visual theme matching Microsoft Office's UI Theme (Dark Gray, Black, or Light).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ThemeMode {
+    DarkGray,
+    DarkBlack,
+    Light,
+}
+
+#[derive(Clone, Copy)]
+struct Palette {
+    strip_bg: D2D1_COLOR_F,
+    active_bg: D2D1_COLOR_F,
+    detached_bg: D2D1_COLOR_F,
+    hover_pill: D2D1_COLOR_F,
+    close_circle_hover: D2D1_COLOR_F,
+    btn_hover: D2D1_COLOR_F,
+    close_group_red: D2D1_COLOR_F,
+    divider: D2D1_COLOR_F,
+    bottom_hairline: D2D1_COLOR_F,
+    text_active: D2D1_COLOR_F,
+    text_inactive: D2D1_COLOR_F,
+    text_detached: D2D1_COLOR_F,
+    glyph: D2D1_COLOR_F,
+    glyph_bright: D2D1_COLOR_F,
+    badge_detached: D2D1_COLOR_F,
+    border_bgr: u32,
+    demo_body_bgr: u32,
+}
+
+impl Palette {
+    fn for_theme(mode: ThemeMode) -> Self {
+        match mode {
+            // Matches Office Dark Gray (#444444 header) + modern Chrome Dark strip (#1F2024).
+            ThemeMode::DarkGray => Self {
+                strip_bg: rgb(0x1F, 0x20, 0x24),
+                active_bg: rgb(0x44, 0x44, 0x44),
+                detached_bg: rgb(0x26, 0x28, 0x2C),
+                hover_pill: rgb(0x2F, 0x31, 0x36),
+                close_circle_hover: rgb(0x5C, 0x60, 0x66),
+                btn_hover: rgb(0x32, 0x35, 0x3B),
+                close_group_red: rgb(0xC4, 0x2B, 0x1C),
+                divider: rgb(0x3C, 0x3F, 0x45),
+                bottom_hairline: rgb(0x34, 0x36, 0x3B),
+                text_active: rgb(0xF1, 0xF3, 0xF4),
+                text_inactive: rgb(0xBD, 0xC1, 0xC6),
+                text_detached: rgb(0x78, 0x7C, 0x82),
+                glyph: rgb(0xC4, 0xC7, 0xC5),
+                glyph_bright: rgb(0xFF, 0xFF, 0xFF),
+                badge_detached: rgb(0x5A, 0x5E, 0x66),
+                border_bgr: 0x0024_201F,
+                demo_body_bgr: 0x0044_4444,
+            },
+            // Matches Office Black (#2B2D30 header) + deep Chrome Dark (#18191C).
+            ThemeMode::DarkBlack => Self {
+                strip_bg: rgb(0x18, 0x19, 0x1C),
+                active_bg: rgb(0x2B, 0x2D, 0x30),
+                detached_bg: rgb(0x21, 0x23, 0x27),
+                hover_pill: rgb(0x26, 0x28, 0x2D),
+                close_circle_hover: rgb(0x4A, 0x4E, 0x54),
+                btn_hover: rgb(0x2C, 0x2E, 0x33),
+                close_group_red: rgb(0xC4, 0x2B, 0x1C),
+                divider: rgb(0x38, 0x3B, 0x40),
+                bottom_hairline: rgb(0x2A, 0x2C, 0x30),
+                text_active: rgb(0xF1, 0xF3, 0xF4),
+                text_inactive: rgb(0xBD, 0xC1, 0xC6),
+                text_detached: rgb(0x74, 0x78, 0x7E),
+                glyph: rgb(0xC4, 0xC7, 0xC5),
+                glyph_bright: rgb(0xFF, 0xFF, 0xFF),
+                badge_detached: rgb(0x52, 0x56, 0x5E),
+                border_bgr: 0x001C_1918,
+                demo_body_bgr: 0x0030_2D2B,
+            },
+            // Matches Office Colorful/White + modern Chrome Light.
+            ThemeMode::Light => Self {
+                strip_bg: rgb(0xDE, 0xE1, 0xE6),
+                active_bg: rgb(0xFF, 0xFF, 0xFF),
+                detached_bg: rgb(0xD5, 0xD9, 0xE0),
+                hover_pill: rgb(0xCD, 0xD2, 0xDA),
+                close_circle_hover: rgb(0xD0, 0xD4, 0xDA),
+                btn_hover: rgb(0xCB, 0xD0, 0xD8),
+                close_group_red: rgb(0xE8, 0x11, 0x23),
+                divider: rgb(0xB6, 0xBC, 0xC6),
+                bottom_hairline: rgb(0xC8, 0xCD, 0xD4),
+                text_active: rgb(0x1F, 0x1F, 0x1F),
+                text_inactive: rgb(0x4A, 0x4F, 0x55),
+                text_detached: rgb(0x8C, 0x92, 0x99),
+                glyph: rgb(0x4A, 0x4F, 0x55),
+                glyph_bright: rgb(0xFF, 0xFF, 0xFF),
+                badge_detached: rgb(0x9A, 0xA0, 0xA6),
+                border_bgr: 0x00E6_E1DE,
+                demo_body_bgr: 0x00FF_FFFF,
+            },
+        }
+    }
+}
+
+pub(crate) fn theme_from_registry_values(
+    office_ui_theme: Option<u32>,
+    apps_use_light: Option<u32>,
+) -> ThemeMode {
+    match office_ui_theme {
+        Some(3) => ThemeMode::DarkGray,
+        Some(4) => ThemeMode::DarkBlack,
+        Some(0) | Some(5) => ThemeMode::Light,
+        // 6 = "Use system setting", or unset -> fall back to Windows AppsUseLightTheme.
+        _ => match apps_use_light {
+            Some(0) => ThemeMode::DarkGray,
+            _ => ThemeMode::Light,
+        },
+    }
+}
+
+fn detect_theme() -> ThemeMode {
+    let office_theme =
+        read_hkcu_dword(w!(r"Software\Microsoft\Office\16.0\Common"), w!("UI Theme"));
+    let apps_light = read_hkcu_dword(
+        w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+        w!("AppsUseLightTheme"),
+    );
+    theme_from_registry_values(office_theme, apps_light)
+}
+
+fn read_hkcu_dword(subkey: PCWSTR, value: PCWSTR) -> Option<u32> {
+    let mut data: u32 = 0;
+    let mut bytes = std::mem::size_of::<u32>() as u32;
+    // SAFETY: `data` is valid for `bytes` bytes; read-only HKCU DWORD query.
+    let res = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey,
+            value,
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut data as *mut u32 as *mut c_void),
+            Some(&mut bytes),
+        )
+    };
+    if res.is_ok() {
+        Some(data)
+    } else {
+        None
+    }
+}
+
 struct Brushes {
-    strip_bg: ID2D1SolidColorBrush,
     active_bg: ID2D1SolidColorBrush,
     detached_bg: ID2D1SolidColorBrush,
-    hover_bg: ID2D1SolidColorBrush,
-    close_pill: ID2D1SolidColorBrush,
-    close_red: ID2D1SolidColorBrush,
+    hover_pill: ID2D1SolidColorBrush,
+    close_circle_hover: ID2D1SolidColorBrush,
+    btn_hover: ID2D1SolidColorBrush,
+    close_group_red: ID2D1SolidColorBrush,
     accent: ID2D1SolidColorBrush,
+    badge_detached: ID2D1SolidColorBrush,
     divider: ID2D1SolidColorBrush,
+    bottom_hairline: ID2D1SolidColorBrush,
     text_active: ID2D1SolidColorBrush,
     text_inactive: ID2D1SolidColorBrush,
     text_detached: ID2D1SolidColorBrush,
     glyph: ID2D1SolidColorBrush,
-    white: ID2D1SolidColorBrush,
-    border: ID2D1SolidColorBrush,
+    glyph_bright: ID2D1SolidColorBrush,
 }
 
 impl Brushes {
-    fn new(rt: &ID2D1DCRenderTarget, app: AppKind) -> windows::core::Result<Self> {
+    fn new(rt: &ID2D1DCRenderTarget, app: AppKind, p: Palette) -> windows::core::Result<Self> {
         // SAFETY: creating solid color brushes on the live DC render target.
         unsafe {
             Ok(Self {
-                strip_bg: rt.CreateSolidColorBrush(&rgb(0xE8, 0xEA, 0xED), None)?,
-                active_bg: rt.CreateSolidColorBrush(&rgb(0xFF, 0xFF, 0xFF), None)?,
-                detached_bg: rt.CreateSolidColorBrush(&rgb(0xE2, 0xE4, 0xE8), None)?,
-                hover_bg: rt.CreateSolidColorBrush(&rgb(0xDC, 0xE0, 0xE5), None)?,
-                close_pill: rt.CreateSolidColorBrush(&rgb(0xC8, 0xCE, 0xD6), None)?,
-                close_red: rt.CreateSolidColorBrush(&rgb(0xE8, 0x11, 0x23), None)?,
+                active_bg: rt.CreateSolidColorBrush(&p.active_bg, None)?,
+                detached_bg: rt.CreateSolidColorBrush(&p.detached_bg, None)?,
+                hover_pill: rt.CreateSolidColorBrush(&p.hover_pill, None)?,
+                close_circle_hover: rt.CreateSolidColorBrush(&p.close_circle_hover, None)?,
+                btn_hover: rt.CreateSolidColorBrush(&p.btn_hover, None)?,
+                close_group_red: rt.CreateSolidColorBrush(&p.close_group_red, None)?,
                 accent: rt.CreateSolidColorBrush(&accent_color(app), None)?,
-                divider: rt.CreateSolidColorBrush(&rgb(0xC8, 0xCD, 0xD3), None)?,
-                text_active: rt.CreateSolidColorBrush(&rgb(0x1F, 0x1F, 0x1F), None)?,
-                text_inactive: rt.CreateSolidColorBrush(&rgb(0x4A, 0x4F, 0x55), None)?,
-                text_detached: rt.CreateSolidColorBrush(&rgb(0x9A, 0xA0, 0xA6), None)?,
-                glyph: rt.CreateSolidColorBrush(&rgb(0x4A, 0x4F, 0x55), None)?,
-                white: rt.CreateSolidColorBrush(&rgb(0xFF, 0xFF, 0xFF), None)?,
-                border: rt.CreateSolidColorBrush(&rgb(0xD0, 0xD4, 0xDA), None)?,
+                badge_detached: rt.CreateSolidColorBrush(&p.badge_detached, None)?,
+                divider: rt.CreateSolidColorBrush(&p.divider, None)?,
+                bottom_hairline: rt.CreateSolidColorBrush(&p.bottom_hairline, None)?,
+                text_active: rt.CreateSolidColorBrush(&p.text_active, None)?,
+                text_inactive: rt.CreateSolidColorBrush(&p.text_inactive, None)?,
+                text_detached: rt.CreateSolidColorBrush(&p.text_detached, None)?,
+                glyph: rt.CreateSolidColorBrush(&p.glyph, None)?,
+                glyph_bright: rt.CreateSolidColorBrush(&p.glyph_bright, None)?,
             })
         }
     }
@@ -115,12 +266,14 @@ impl Drop for StripBackbuffer {
     }
 }
 
-/// Direct2D + DirectWrite renderer for one application's tab strip.
+/// Direct2D + DirectWrite renderer for one application's modern Chrome-style tab strip.
 ///
-/// Renders strictly to a strip-sized `(strip_w × strip_h)` backbuffer via `ID2D1DCRenderTarget`
-/// so a full-screen frame never allocates a full-screen GPU swapchain or stalls on VSync.
+/// Automatically follows Microsoft Office's UI Theme (Dark Gray, Black, or Light) and
+/// renders strictly into a strip-sized `(strip_w × strip_h)` memory DC via `ID2D1DCRenderTarget`.
 pub struct TabStripRenderer {
     app: AppKind,
+    theme: ThemeMode,
+    palette: Palette,
     d2d: ID2D1Factory,
     dwrite: IDWriteFactory,
     target: Option<ID2D1DCRenderTarget>,
@@ -129,6 +282,8 @@ pub struct TabStripRenderer {
     gdi_border_brush: HBRUSH,
     gdi_demo_bg_brush: HBRUSH,
     text_format: Option<IDWriteTextFormat>,
+    text_format_active: Option<IDWriteTextFormat>,
+    badge_format: Option<IDWriteTextFormat>,
     text_format_dpi: u32,
     hover: Hit,
     detached: Vec<bool>,
@@ -136,16 +291,20 @@ pub struct TabStripRenderer {
 
 impl TabStripRenderer {
     pub fn new(app: AppKind) -> windows::core::Result<Self> {
+        let theme = detect_theme();
+        let palette = Palette::for_theme(theme);
         // SAFETY: creating independent COM factories on the UI thread.
         let d2d: ID2D1Factory =
             unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
         // SAFETY: shared DirectWrite factory creation is thread-safe.
         let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
         // SAFETY: creating two small cached GDI solid brushes (BGR format).
-        let gdi_border_brush = unsafe { CreateSolidBrush(COLORREF(0x00DA_D4D0)) };
-        let gdi_demo_bg_brush = unsafe { CreateSolidBrush(COLORREF(0x00F3_F3F3)) };
+        let gdi_border_brush = unsafe { CreateSolidBrush(COLORREF(palette.border_bgr)) };
+        let gdi_demo_bg_brush = unsafe { CreateSolidBrush(COLORREF(palette.demo_body_bgr)) };
         Ok(Self {
             app,
+            theme,
+            palette,
             d2d,
             dwrite,
             target: None,
@@ -154,10 +313,33 @@ impl TabStripRenderer {
             gdi_border_brush,
             gdi_demo_bg_brush,
             text_format: None,
+            text_format_active: None,
+            badge_format: None,
             text_format_dpi: 0,
             hover: Hit::Nothing,
             detached: Vec::new(),
         })
+    }
+
+    pub fn refresh_theme(&mut self) {
+        let next = detect_theme();
+        if next == self.theme {
+            return;
+        }
+        self.theme = next;
+        self.palette = Palette::for_theme(next);
+        self.brushes = None;
+        // SAFETY: replacing cached GDI brushes with new theme colors.
+        unsafe {
+            if !self.gdi_border_brush.is_invalid() {
+                let _ = DeleteObject(self.gdi_border_brush.into());
+            }
+            if !self.gdi_demo_bg_brush.is_invalid() {
+                let _ = DeleteObject(self.gdi_demo_bg_brush.into());
+            }
+            self.gdi_border_brush = CreateSolidBrush(COLORREF(self.palette.border_bgr));
+            self.gdi_demo_bg_brush = CreateSolidBrush(COLORREF(self.palette.demo_body_bgr));
+        }
     }
 
     pub fn set_hover(&mut self, hit: Hit) {
@@ -179,6 +361,7 @@ impl TabStripRenderer {
         size: (i32, i32),
         border_px: i32,
         hollow_body: bool,
+        maximized: bool,
     ) {
         let (strip_w, total_h) = size;
         if strip_w <= 0 || total_h <= 0 {
@@ -190,7 +373,7 @@ impl TabStripRenderer {
         if self.ensure_target().is_err() {
             return;
         }
-        if self.ensure_text_format(dpi).is_err() {
+        if self.ensure_text_formats(dpi).is_err() {
             return;
         }
         let Some(mem_dc) = StripBackbuffer::ensure(&mut self.backbuffer, hdc, strip_w, strip_h)
@@ -204,7 +387,11 @@ impl TabStripRenderer {
         let Some(brushes) = self.brushes.as_ref() else {
             return;
         };
-        let Some(text_format) = self.text_format.clone() else {
+        let (Some(text_fmt), Some(active_fmt), Some(badge_fmt)) = (
+            self.text_format.clone(),
+            self.text_format_active.clone(),
+            self.badge_format.clone(),
+        ) else {
             return;
         };
 
@@ -222,12 +409,15 @@ impl TabStripRenderer {
         let result = self.paint_strip(
             &rt,
             brushes,
-            &text_format,
+            &text_fmt,
+            &active_fmt,
+            &badge_fmt,
             titles,
             active,
             dpi,
             strip_w,
             strip_h,
+            maximized,
         );
         match result {
             Ok(()) => {
@@ -283,61 +473,175 @@ impl TabStripRenderer {
     }
 
     fn ensure_target(&mut self) -> windows::core::Result<()> {
-        if self.target.is_some() && self.brushes.is_some() {
-            return Ok(());
+        if self.target.is_none() {
+            let props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                usage: D2D1_RENDER_TARGET_USAGE_NONE,
+                ..Default::default()
+            };
+            // SAFETY: creating a lightweight DC render target on the UI thread.
+            let rt = unsafe { self.d2d.CreateDCRenderTarget(&props)? };
+            self.target = Some(rt);
+            self.brushes = None;
         }
-        let props = D2D1_RENDER_TARGET_PROPERTIES {
-            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
-            pixelFormat: D2D1_PIXEL_FORMAT {
-                format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                alphaMode: D2D1_ALPHA_MODE_IGNORE,
-            },
-            dpiX: 96.0,
-            dpiY: 96.0,
-            usage: D2D1_RENDER_TARGET_USAGE_NONE,
-            ..Default::default()
-        };
-        // SAFETY: creating a lightweight DC render target on the UI thread.
-        let rt = unsafe { self.d2d.CreateDCRenderTarget(&props)? };
-        let brushes = Brushes::new(&rt, self.app)?;
-        self.target = Some(rt);
-        self.brushes = Some(brushes);
+        if self.brushes.is_none() {
+            if let Some(rt) = self.target.as_ref() {
+                self.brushes = Some(Brushes::new(rt, self.app, self.palette)?);
+            }
+        }
         Ok(())
     }
 
-    fn ensure_text_format(&mut self, dpi: u32) -> windows::core::Result<()> {
-        if self.text_format.is_some() && self.text_format_dpi == dpi {
+    fn ensure_text_formats(&mut self, dpi: u32) -> windows::core::Result<()> {
+        if self.text_format.is_some()
+            && self.text_format_active.is_some()
+            && self.badge_format.is_some()
+            && self.text_format_dpi == dpi
+        {
             return Ok(());
         }
-        let font_px = 12.5_f32 * (dpi as f32 / 96.0);
-        // SAFETY: valid DirectWrite factory and null-terminated static wide strings.
-        let fmt = unsafe {
-            self.dwrite.CreateTextFormat(
+        let scale_f = dpi as f32 / 96.0;
+        let font_px = 12.0_f32 * scale_f;
+        let badge_px = 9.5_f32 * scale_f;
+
+        let make_tab_fmt = |weight| -> windows::core::Result<IDWriteTextFormat> {
+            // SAFETY: valid DirectWrite factory and static wide strings.
+            let fmt = unsafe {
+                self.dwrite.CreateTextFormat(
+                    w!("Segoe UI"),
+                    None,
+                    weight,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    font_px,
+                    w!(""),
+                )?
+            };
+            // SAFETY: configuring freshly created text format on the UI thread.
+            unsafe {
+                fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+                fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                let sign = self.dwrite.CreateEllipsisTrimmingSign(&fmt)?;
+                let trimming = DWRITE_TRIMMING {
+                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                    delimiter: 0,
+                    delimiterCount: 0,
+                };
+                fmt.SetTrimming(&trimming, Some(&sign))?;
+            }
+            Ok(fmt)
+        };
+
+        let badge = unsafe {
+            let fmt = self.dwrite.CreateTextFormat(
                 w!("Segoe UI"),
                 None,
-                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_WEIGHT_BOLD,
                 DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL,
-                font_px,
+                badge_px,
                 w!(""),
-            )?
-        };
-        // SAFETY: configuring freshly created text format on the UI thread.
-        unsafe {
+            )?;
             fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-            fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+            fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
             fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-            let sign = self.dwrite.CreateEllipsisTrimmingSign(&fmt)?;
-            let trimming = DWRITE_TRIMMING {
-                granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-                delimiter: 0,
-                delimiterCount: 0,
-            };
-            fmt.SetTrimming(&trimming, Some(&sign))?;
-        }
-        self.text_format = Some(fmt);
+            fmt
+        };
+
+        self.text_format = Some(make_tab_fmt(DWRITE_FONT_WEIGHT_NORMAL)?);
+        self.text_format_active = Some(make_tab_fmt(DWRITE_FONT_WEIGHT_MEDIUM)?);
+        self.badge_format = Some(badge);
         self.text_format_dpi = dpi;
         Ok(())
+    }
+
+    fn build_chrome_tab_geometry(
+        &self,
+        x0: f32,
+        x1: f32,
+        y_top: f32,
+        y_bot: f32,
+        r_top: f32,
+        r_flare: f32,
+        left_flare: f32,
+    ) -> windows::core::Result<ID2D1PathGeometry> {
+        let w = (x1 - x0).max(2.0);
+        let h = (y_bot - y_top).max(2.0);
+        let rt = r_top.min(w * 0.45).min(h * 0.45);
+        let rf_r = r_flare.min(h * 0.45);
+        let rf_l = left_flare.min(h * 0.45);
+
+        // SAFETY: creating a single-pass closed path geometry on the UI thread's D2D factory.
+        unsafe {
+            let geo = self.d2d.CreatePathGeometry()?;
+            let sink = geo.Open()?;
+
+            if rf_l > 0.5 {
+                sink.BeginFigure(pt(x0 - rf_l, y_bot), D2D1_FIGURE_BEGIN_FILLED);
+                sink.AddArc(&D2D1_ARC_SEGMENT {
+                    point: pt(x0, y_bot - rf_l),
+                    size: D2D_SIZE_F {
+                        width: rf_l,
+                        height: rf_l,
+                    },
+                    rotationAngle: 0.0,
+                    sweepDirection: D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+                    arcSize: D2D1_ARC_SIZE_SMALL,
+                });
+            } else {
+                sink.BeginFigure(pt(x0, y_bot), D2D1_FIGURE_BEGIN_FILLED);
+            }
+
+            sink.AddLine(pt(x0, y_top + rt));
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: pt(x0 + rt, y_top),
+                size: D2D_SIZE_F {
+                    width: rt,
+                    height: rt,
+                },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: D2D1_ARC_SIZE_SMALL,
+            });
+            sink.AddLine(pt(x1 - rt, y_top));
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: pt(x1, y_top + rt),
+                size: D2D_SIZE_F {
+                    width: rt,
+                    height: rt,
+                },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: D2D1_ARC_SIZE_SMALL,
+            });
+
+            if rf_r > 0.5 {
+                sink.AddLine(pt(x1, y_bot - rf_r));
+                sink.AddArc(&D2D1_ARC_SEGMENT {
+                    point: pt(x1 + rf_r, y_bot),
+                    size: D2D_SIZE_F {
+                        width: rf_r,
+                        height: rf_r,
+                    },
+                    rotationAngle: 0.0,
+                    sweepDirection: D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+                    arcSize: D2D1_ARC_SIZE_SMALL,
+                });
+            } else {
+                sink.AddLine(pt(x1, y_bot));
+            }
+
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close()?;
+            Ok(geo)
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -346,11 +650,14 @@ impl TabStripRenderer {
         rt: &ID2D1DCRenderTarget,
         brushes: &Brushes,
         text_format: &IDWriteTextFormat,
+        active_format: &IDWriteTextFormat,
+        badge_format: &IDWriteTextFormat,
         titles: &[String],
         active: Option<usize>,
         dpi: u32,
         strip_w: i32,
         strip_h: i32,
+        maximized: bool,
     ) -> windows::core::Result<()> {
         let btn = layout::scale(BUTTON_W_DIP, dpi);
         let tw = layout::tab_width(strip_w, titles.len(), dpi);
@@ -359,20 +666,34 @@ impl TabStripRenderer {
         let tabs_end = tw.saturating_mul(n);
         let plus_left = tabs_end.min(strip_w - 4 * btn).max(0);
         let scale_f = (dpi as f32 / 96.0).max(1.0);
-        let stroke = (1.25 * scale_f).max(1.0);
+        let stroke = (1.15 * scale_f).max(1.0);
+        let strip_hf = strip_h as f32;
+        let top_margin = 4.0 * scale_f;
+        let tab_r_top = 8.0 * scale_f;
+        let tab_r_flare = 7.0 * scale_f;
+        let badge_letter: [u16; 1] = [match self.app {
+            AppKind::Word => b'W' as u16,
+            AppKind::Excel => b'X' as u16,
+            AppKind::PowerPoint => b'P' as u16,
+        }];
+
+        let mut active_span: Option<(f32, f32)> = None;
 
         // SAFETY: balanced BeginDraw/EndDraw pair on `rt`.
         unsafe {
             rt.BeginDraw();
-            rt.Clear(Some(&rgb(0xE8, 0xEA, 0xED)));
+            rt.Clear(Some(&self.palette.strip_bg));
 
-            // Tabs clipped strictly before `+` and window buttons (matches `layout::hit_test`).
-            let tab_clip = rect_f(0.0, 0.0, plus_left as f32, strip_h as f32);
+            // Clip tabs cleanly before the `+` and window control buttons (allow right flare).
+            let clip_right = (plus_left as f32 + tab_r_flare).min((strip_w - 3 * btn) as f32);
+            let tab_clip = rect_f(0.0, 0.0, clip_right.max(0.0), strip_hf);
             rt.PushAxisAlignedClip(&tab_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
-            let text_pad = layout::scale(10, dpi) as f32;
-            let accent_h = (2.0 * scale_f).round().max(2.0);
-            let close_half = 4.0 * scale_f;
+            let badge_size = 15.0 * scale_f;
+            let badge_left_pad = 10.0 * scale_f;
+            let badge_gap = 7.0 * scale_f;
+            let close_half = 3.6 * scale_f;
+            let tab_cy = top_margin + (strip_hf - top_margin) * 0.5;
 
             for (i, title) in titles.iter().enumerate() {
                 let x0 = (i as i32).saturating_mul(tw);
@@ -380,166 +701,301 @@ impl TabStripRenderer {
                     break;
                 }
                 let x1 = x0.saturating_add(tw);
+                let x0f = x0 as f32;
+                let x1f = x1 as f32;
                 let is_active = active == Some(i);
                 let is_detached = !is_active && self.detached.get(i).copied().unwrap_or(false);
                 let is_tab_hover = self.hover == Hit::Tab(i) || self.hover == Hit::TabClose(i);
                 let is_close_hover = self.hover == Hit::TabClose(i);
 
-                let tab_rect = rect_f(x0 as f32, 0.0, x1 as f32, strip_h as f32);
                 if is_active {
-                    rt.FillRectangle(&tab_rect, &brushes.active_bg);
-                    rt.FillRectangle(
-                        &rect_f(x0 as f32, 0.0, x1 as f32, accent_h),
-                        &brushes.accent,
-                    );
+                    let left_flare = if i == 0 { 0.0 } else { tab_r_flare };
+                    if let Ok(geo) = self.build_chrome_tab_geometry(
+                        x0f,
+                        x1f,
+                        top_margin,
+                        strip_hf,
+                        tab_r_top,
+                        tab_r_flare,
+                        left_flare,
+                    ) {
+                        rt.FillGeometry(&geo, &brushes.active_bg, None);
+                    }
+                    active_span = Some(((x0f - left_flare).max(0.0), x1f + tab_r_flare));
                 } else if is_tab_hover {
-                    rt.FillRectangle(&tab_rect, &brushes.hover_bg);
+                    let inset_x = 3.5 * scale_f;
+                    let inset_y = 4.0 * scale_f;
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: rect_f(
+                            x0f + inset_x,
+                            inset_y,
+                            (x1f - inset_x).max(x0f + inset_x + 1.0),
+                            (strip_hf - inset_y).max(inset_y + 1.0),
+                        ),
+                        radiusX: 7.0 * scale_f,
+                        radiusY: 7.0 * scale_f,
+                    };
+                    rt.FillRoundedRectangle(&rr, &brushes.hover_pill);
                 } else if is_detached {
-                    rt.FillRectangle(&tab_rect, &brushes.detached_bg);
+                    let inset_x = 3.5 * scale_f;
+                    let inset_y = 4.0 * scale_f;
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: rect_f(
+                            x0f + inset_x,
+                            inset_y,
+                            (x1f - inset_x).max(x0f + inset_x + 1.0),
+                            (strip_hf - inset_y).max(inset_y + 1.0),
+                        ),
+                        radiusX: 7.0 * scale_f,
+                        radiusY: 7.0 * scale_f,
+                    };
+                    rt.FillRoundedRectangle(&rr, &brushes.detached_bg);
                 }
 
-                // Right divider between non-active adjacent tabs.
-                if !is_active && active != Some(i + 1) {
-                    let div_x = (x1 as f32) - 0.5;
-                    let inset = 7.0 * scale_f;
+                // Subtle vertical divider between inactive, non-hovered adjacent tabs.
+                let next_hovered =
+                    self.hover == Hit::Tab(i + 1) || self.hover == Hit::TabClose(i + 1);
+                if !is_active && active != Some(i + 1) && !is_tab_hover && !next_hovered {
+                    let div_x = x1f - 0.5;
+                    let inset = 9.0 * scale_f;
                     rt.DrawLine(
                         pt(div_x, inset),
-                        pt(div_x, (strip_h as f32 - inset).max(inset)),
+                        pt(div_x, (strip_hf - inset).max(inset)),
                         &brushes.divider,
                         1.0,
                         None,
                     );
                 }
 
-                // Title text, clipped before the tab close button.
-                let text_left = x0 as f32 + text_pad;
+                // App favicon badge (mini rounded square with W / X / P).
+                let badge_x0 = x0f + badge_left_pad;
+                let badge_y0 = tab_cy - badge_size * 0.5;
+                let badge_rect = rect_f(
+                    badge_x0,
+                    badge_y0,
+                    badge_x0 + badge_size,
+                    badge_y0 + badge_size,
+                );
+                let badge_brush = if is_detached {
+                    &brushes.badge_detached
+                } else {
+                    &brushes.accent
+                };
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: badge_rect,
+                        radiusX: 3.5 * scale_f,
+                        radiusY: 3.5 * scale_f,
+                    },
+                    badge_brush,
+                );
+                rt.DrawText(
+                    &badge_letter,
+                    badge_format,
+                    &badge_rect,
+                    &brushes.glyph_bright,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+
+                // Title text, clipped cleanly before the tab close button.
+                let text_left = badge_x0 + badge_size + badge_gap;
                 let text_right = ((x1 - close_w) as f32).max(text_left);
                 let wide: Vec<u16> = title.encode_utf16().collect();
-                let text_brush = if is_active {
-                    &brushes.text_active
+                let (text_brush, fmt) = if is_active {
+                    (&brushes.text_active, active_format)
                 } else if is_detached {
-                    &brushes.text_detached
+                    (&brushes.text_detached, text_format)
                 } else {
-                    &brushes.text_inactive
+                    (&brushes.text_inactive, text_format)
                 };
                 rt.DrawText(
                     &wide,
-                    text_format,
-                    &rect_f(text_left, 0.0, text_right, strip_h as f32),
+                    fmt,
+                    &rect_f(text_left, top_margin, text_right, strip_hf),
                     text_brush,
                     D2D1_DRAW_TEXT_OPTIONS_CLIP,
                     DWRITE_MEASURING_MODE_NATURAL,
                 );
 
-                // Tab close `x` centered in `[x1 - close_w, x1]`.
+                // Tab close `x` centered in `[x1 - close_w, x1]` with circular hover.
                 let cx = (x1 - close_w) as f32 + close_w as f32 * 0.5;
-                let cy = strip_h as f32 * 0.5;
                 if is_close_hover {
-                    let pill = 9.0 * scale_f;
-                    rt.FillRectangle(
-                        &rect_f(cx - pill, cy - pill, cx + pill, cy + pill),
-                        &brushes.close_pill,
+                    let r = 8.5 * scale_f;
+                    rt.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: pt(cx, tab_cy),
+                            radiusX: r,
+                            radiusY: r,
+                        },
+                        &brushes.close_circle_hover,
                     );
                 }
                 let close_brush = if is_detached {
                     &brushes.text_detached
+                } else if is_close_hover || is_active {
+                    &brushes.text_active
                 } else {
                     &brushes.glyph
                 };
-                draw_cross(rt, cx, cy, close_half, close_brush, stroke);
+                draw_cross(rt, cx, tab_cy, close_half, close_brush, stroke);
             }
 
             rt.PopAxisAlignedClip();
 
-            // `+` button right after the last tab, clamped before window buttons.
-            let plus_rect = rect_f(
-                plus_left as f32,
-                0.0,
-                (plus_left + btn) as f32,
-                strip_h as f32,
-            );
-            if self.hover == Hit::NewTab {
-                rt.FillRectangle(&plus_rect, &brushes.hover_bg);
-            }
+            // `+` button right after the last tab with Chrome circular hover highlight.
             let plus_cx = plus_left as f32 + btn as f32 * 0.5;
-            let plus_cy = strip_h as f32 * 0.5;
+            let plus_cy = tab_cy;
+            if self.hover == Hit::NewTab {
+                let r = 11.5 * scale_f;
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: pt(plus_cx, plus_cy),
+                        radiusX: r,
+                        radiusY: r,
+                    },
+                    &brushes.btn_hover,
+                );
+            }
             let plus_half = 5.0 * scale_f;
+            let plus_brush = if self.hover == Hit::NewTab {
+                &brushes.text_active
+            } else {
+                &brushes.glyph
+            };
             rt.DrawLine(
                 pt(plus_cx - plus_half, plus_cy),
                 pt(plus_cx + plus_half, plus_cy),
-                &brushes.glyph,
+                plus_brush,
                 stroke,
                 None,
             );
             rt.DrawLine(
                 pt(plus_cx, plus_cy - plus_half),
                 pt(plus_cx, plus_cy + plus_half),
-                &brushes.glyph,
+                plus_brush,
                 stroke,
                 None,
             );
 
-            // Three window buttons on the right: Minimize, Maximize, CloseGroup.
+            // Three window buttons on the right: Minimize, Maximize/Restore, CloseGroup.
             let min_left = strip_w - 3 * btn;
             let max_left = strip_w - 2 * btn;
             let close_left = strip_w - btn;
-            let icon_half = 5.0 * scale_f;
-            let btn_cy = strip_h as f32 * 0.5;
+            let icon_half = 4.6 * scale_f;
+            let btn_cy = strip_hf * 0.5;
 
             // Minimize
-            let min_rect = rect_f(min_left as f32, 0.0, max_left as f32, strip_h as f32);
-            if self.hover == Hit::Minimize {
-                rt.FillRectangle(&min_rect, &brushes.hover_bg);
-            }
+            let min_rect = rect_f(min_left as f32, 0.0, max_left as f32, strip_hf);
+            let min_brush = if self.hover == Hit::Minimize {
+                rt.FillRectangle(&min_rect, &brushes.btn_hover);
+                &brushes.text_active
+            } else {
+                &brushes.glyph
+            };
             let min_cx = min_left as f32 + btn as f32 * 0.5;
             rt.DrawLine(
                 pt(min_cx - icon_half, btn_cy),
                 pt(min_cx + icon_half, btn_cy),
-                &brushes.glyph,
+                min_brush,
                 stroke,
                 None,
             );
 
-            // Maximize
-            let max_rect = rect_f(max_left as f32, 0.0, close_left as f32, strip_h as f32);
-            if self.hover == Hit::Maximize {
-                rt.FillRectangle(&max_rect, &brushes.hover_bg);
-            }
+            // Maximize / Restore
+            let max_rect = rect_f(max_left as f32, 0.0, close_left as f32, strip_hf);
+            let max_brush = if self.hover == Hit::Maximize {
+                rt.FillRectangle(&max_rect, &brushes.btn_hover);
+                &brushes.text_active
+            } else {
+                &brushes.glyph
+            };
             let max_cx = max_left as f32 + btn as f32 * 0.5;
-            rt.DrawRectangle(
-                &rect_f(
-                    max_cx - icon_half,
-                    btn_cy - icon_half,
-                    max_cx + icon_half,
-                    btn_cy + icon_half,
-                ),
-                &brushes.glyph,
-                stroke,
-                None,
-            );
+            if maximized {
+                let s = icon_half * 0.85;
+                let off = 2.0 * scale_f;
+                // Back square (top-right offset, only top & right edges visible)
+                rt.DrawLine(
+                    pt(max_cx - s + off, btn_cy - s - off),
+                    pt(max_cx + s + off, btn_cy - s - off),
+                    max_brush,
+                    stroke,
+                    None,
+                );
+                rt.DrawLine(
+                    pt(max_cx + s + off, btn_cy - s - off),
+                    pt(max_cx + s + off, btn_cy + s - off),
+                    max_brush,
+                    stroke,
+                    None,
+                );
+                // Front square
+                rt.DrawRectangle(
+                    &rect_f(max_cx - s, btn_cy - s, max_cx + s, btn_cy + s),
+                    max_brush,
+                    stroke,
+                    None,
+                );
+            } else {
+                rt.DrawRectangle(
+                    &rect_f(
+                        max_cx - icon_half,
+                        btn_cy - icon_half,
+                        max_cx + icon_half,
+                        btn_cy + icon_half,
+                    ),
+                    max_brush,
+                    stroke,
+                    None,
+                );
+            }
 
             // CloseGroup
-            let close_rect = rect_f(close_left as f32, 0.0, strip_w as f32, strip_h as f32);
+            let close_rect = rect_f(close_left as f32, 0.0, strip_w as f32, strip_hf);
             let close_glyph_brush = if self.hover == Hit::CloseGroup {
-                rt.FillRectangle(&close_rect, &brushes.close_red);
-                &brushes.white
+                rt.FillRectangle(&close_rect, &brushes.close_group_red);
+                &brushes.glyph_bright
             } else {
                 &brushes.glyph
             };
             let close_cx = close_left as f32 + btn as f32 * 0.5;
             draw_cross(rt, close_cx, btn_cy, icon_half, close_glyph_brush, stroke);
 
-            // Bottom strip separator.
-            let sep_y = (strip_h as f32) - 0.5;
-            rt.DrawLine(
-                pt(0.0, sep_y),
-                pt(strip_w as f32, sep_y),
-                &brushes.border,
-                1.0,
-                None,
-            );
+            // Subtle bottom hairline ONLY outside the active tab so the active tab merges
+            // seamlessly into Word/Excel/PowerPoint's header bar below.
+            let sep_y = strip_hf - 0.5;
+            match active_span {
+                Some((ax0, ax1)) => {
+                    if ax0 > 0.5 {
+                        rt.DrawLine(
+                            pt(0.0, sep_y),
+                            pt(ax0, sep_y),
+                            &brushes.bottom_hairline,
+                            1.0,
+                            None,
+                        );
+                    }
+                    if ax1 < strip_w as f32 - 0.5 {
+                        rt.DrawLine(
+                            pt(ax1, sep_y),
+                            pt(strip_w as f32, sep_y),
+                            &brushes.bottom_hairline,
+                            1.0,
+                            None,
+                        );
+                    }
+                }
+                None => {
+                    rt.DrawLine(
+                        pt(0.0, sep_y),
+                        pt(strip_w as f32, sep_y),
+                        &brushes.bottom_hairline,
+                        1.0,
+                        None,
+                    );
+                }
+            }
 
-            let _ = &brushes.strip_bg;
             rt.EndDraw(None, None)
         }
     }
@@ -588,9 +1044,9 @@ fn draw_cross(
 
 fn accent_color(app: AppKind) -> D2D1_COLOR_F {
     match app {
-        AppKind::Word => rgb(0x18, 0x5A, 0xBD),
-        AppKind::Excel => rgb(0x10, 0x7C, 0x41),
-        AppKind::PowerPoint => rgb(0xC4, 0x3E, 0x1C),
+        AppKind::Word => rgb(0x2B, 0x7C, 0xD3),
+        AppKind::Excel => rgb(0x1D, 0x8A, 0x4E),
+        AppKind::PowerPoint => rgb(0xD2, 0x47, 0x26),
     }
 }
 
@@ -628,5 +1084,39 @@ mod tests {
         assert_ne!(w, e);
         assert_ne!(e, p);
         assert_ne!(w, p);
+    }
+
+    #[test]
+    fn maps_office_and_windows_theme_registry_values() {
+        assert_eq!(
+            theme_from_registry_values(Some(3), Some(1)),
+            ThemeMode::DarkGray
+        );
+        assert_eq!(
+            theme_from_registry_values(Some(4), Some(1)),
+            ThemeMode::DarkBlack
+        );
+        assert_eq!(
+            theme_from_registry_values(Some(0), Some(0)),
+            ThemeMode::Light
+        );
+        assert_eq!(
+            theme_from_registry_values(Some(5), Some(0)),
+            ThemeMode::Light
+        );
+        // 6 = Use system setting
+        assert_eq!(
+            theme_from_registry_values(Some(6), Some(0)),
+            ThemeMode::DarkGray
+        );
+        assert_eq!(
+            theme_from_registry_values(Some(6), Some(1)),
+            ThemeMode::Light
+        );
+        assert_eq!(
+            theme_from_registry_values(None, Some(0)),
+            ThemeMode::DarkGray
+        );
+        assert_eq!(theme_from_registry_values(None, Some(1)), ThemeMode::Light);
     }
 }

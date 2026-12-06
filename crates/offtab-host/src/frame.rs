@@ -22,18 +22,19 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::ExtractIconExW;
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-    DestroyWindow, GetClientRect, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindow, IsZoomed,
-    LoadCursorW, LoadIconW, RegisterClassExW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TrackPopupMenu, CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW,
-    GWLP_USERDATA, HICON, HTCLOSE, HTMAXBUTTON, HTMINBUTTON, ICON_BIG, ICON_SMALL, IDC_ARROW,
-    IDI_APPLICATION, MF_STRING, NCCALCSIZE_PARAMS, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED,
+    DestroyWindow, GetClientRect, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindow,
+    IsWindowVisible, IsZoomed, LoadCursorW, LoadIconW, RegisterClassExW, SendMessageW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync,
+    TrackPopupMenu, CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HICON,
+    HTCLOSE, HTMAXBUTTON, HTMINBUTTON, HWND_TOP, ICON_BIG, ICON_SMALL, IDC_ARROW, IDI_APPLICATION,
+    MF_STRING, NCCALCSIZE_PARAMS, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED,
     SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SW_HIDE, SW_SHOW, SW_SHOWMAXIMIZED, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOWPOS,
-    WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE,
-    WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY,
-    WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_PAINT, WM_RBUTTONUP,
-    WM_SETICON, WM_SIZE, WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW,
-    WS_OVERLAPPEDWINDOW,
+    SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, WINDOWPOS, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENTERSIZEMOVE,
+    WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_NCCALCSIZE,
+    WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE,
+    WM_PAINT, WM_RBUTTONUP, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WM_WINDOWPOSCHANGED,
+    WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
 };
 
 use crate::render::TabStripRenderer;
@@ -61,6 +62,7 @@ struct ViewState {
     detached: Vec<bool>,
     active: Option<usize>,
     active_doc: Option<HWND>,
+    attached_docs: Vec<HWND>,
     hover: Hit,
     tracking_leave: bool,
     tracking_nc_leave: bool,
@@ -99,6 +101,7 @@ impl Frame {
                 detached: Vec::new(),
                 active: None,
                 active_doc: None,
+                attached_docs: Vec::new(),
                 hover: Hit::Nothing,
                 tracking_leave: false,
                 tracking_nc_leave: false,
@@ -233,8 +236,16 @@ impl Frame {
         view.active = active;
     }
 
-    /// Associates the currently active Office document window without moving it immediately
-    /// (caller is about to position/activate it explicitly).
+    /// Associates the active Office window and every attached Office window in this group
+    /// without moving them immediately (caller positions/activates the active tab explicitly).
+    pub fn set_group_docs(&self, active: Option<HWND>, attached: Vec<HWND>) {
+        let mut view = self.inner.view.borrow_mut();
+        view.active_doc = active;
+        view.attached_docs = attached;
+        view.last_doc_rect = None;
+    }
+
+    /// Associates the currently active Office document window without moving it immediately.
     pub fn set_active_doc_only(&self, doc: Option<HWND>) {
         let mut view = self.inner.view.borrow_mut();
         view.active_doc = doc;
@@ -612,6 +623,21 @@ fn update_window_region(hwnd: HWND, inner: &FrameInner) {
     }
 }
 
+fn hide_inactive_docs(view: &ViewState) {
+    for &h in &view.attached_docs {
+        if Some(h) == view.active_doc {
+            continue;
+        }
+        // SAFETY: read-only validity/visibility checks + asynchronous hide so inactive tabs
+        // at an old geometry never peek out during drag/resize/unmaximize.
+        unsafe {
+            if IsWindow(Some(h)).as_bool() && IsWindowVisible(h).as_bool() {
+                let _ = ShowWindowAsync(h, SW_HIDE);
+            }
+        }
+    }
+}
+
 fn sync_active_doc_for(
     frame_hwnd: HWND,
     inner: &FrameInner,
@@ -804,6 +830,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 };
                 let size = client_size(hwnd);
                 let dpi = window_dpi(hwnd);
+                let maximized = unsafe { IsZoomed(hwnd).as_bool() };
                 let border_px = frame_border_px(hwnd, inner.hollow_body, dpi);
                 if let Some(renderer) = inner.renderer.borrow_mut().as_mut() {
                     renderer.set_hover(hover);
@@ -816,6 +843,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         size,
                         border_px,
                         inner.hollow_body,
+                        maximized,
                     );
                 }
             }
@@ -823,9 +851,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
 
+        WM_SETTINGCHANGE => {
+            if let Some(inner) = get_inner(hwnd) {
+                if let Some(renderer) = inner.renderer.borrow_mut().as_mut() {
+                    renderer.refresh_theme();
+                }
+                invalidate_strip(hwnd, inner.hollow_body);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
         WM_ENTERSIZEMOVE => {
             if let Some(inner) = get_inner(hwnd) {
-                inner.view.borrow_mut().in_size_move = true;
+                let mut view = inner.view.borrow_mut();
+                view.in_size_move = true;
+                hide_inactive_docs(&view);
             }
             LRESULT(0)
         }
@@ -847,31 +887,60 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let kind = wparam.0 as u32;
             if let Some(inner) = get_inner(hwnd) {
                 if kind == SIZE_MINIMIZED {
-                    let doc = {
+                    let docs: Vec<HWND> = {
                         let mut v = inner.view.borrow_mut();
                         v.was_minimized = true;
-                        v.active_doc
+                        let mut list = v.attached_docs.clone();
+                        if let Some(active) = v.active_doc {
+                            if !list.contains(&active) {
+                                list.push(active);
+                            }
+                        }
+                        list
                     };
-                    if let Some(doc) = doc {
-                        if unsafe { IsWindow(Some(doc)).as_bool() } {
-                            let _ = unsafe { ShowWindow(doc, SW_HIDE) };
+                    for doc in docs {
+                        unsafe {
+                            if IsWindow(Some(doc)).as_bool() && IsWindowVisible(doc).as_bool() {
+                                let _ = ShowWindowAsync(doc, SW_HIDE);
+                            }
                         }
                     }
                 } else if kind == SIZE_RESTORED || kind == SIZE_MAXIMIZED {
                     update_window_region(hwnd, inner);
-                    let doc_to_show = {
+                    let doc_to_restore = {
                         let mut v = inner.view.borrow_mut();
                         if v.was_minimized {
                             v.was_minimized = false;
+                            v.last_doc_rect = None;
                             v.active_doc
                         } else {
+                            hide_inactive_docs(&v);
                             None
                         }
                     };
-                    if let Some(doc) = doc_to_show {
+                    if let Some(doc) = doc_to_restore {
                         if unsafe { IsWindow(Some(doc)).as_bool() } {
-                            let _ = unsafe { ShowWindow(doc, SW_SHOW) };
-                            sync_active_doc_for(hwnd, inner, None, true);
+                            if unsafe { IsIconic(doc).as_bool() } {
+                                let _ = unsafe { ShowWindow(doc, SW_RESTORE) };
+                            }
+                            if let Some(frame_rect) = client_rect_screen(hwnd) {
+                                let dpi = window_dpi(hwnd);
+                                let border = frame_border_px(hwnd, inner.hollow_body, dpi);
+                                let dr = layout::document_rect_with_border(frame_rect, dpi, border);
+                                let _ = unsafe {
+                                    SetWindowPos(
+                                        doc,
+                                        Some(HWND_TOP),
+                                        dr.left,
+                                        dr.top,
+                                        dr.width().max(1),
+                                        dr.height().max(1),
+                                        SWP_SHOWWINDOW | SWP_NOACTIVATE,
+                                    )
+                                };
+                                let _ = unsafe { SetForegroundWindow(doc) };
+                                crate::win::window::place_behind(hwnd, doc);
+                            }
                         }
                     } else {
                         sync_active_doc_for(hwnd, inner, None, false);
@@ -890,6 +959,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if moved_or_sized {
                 if let Some(inner) = get_inner(hwnd) {
                     update_window_region(hwnd, inner);
+                    {
+                        let view = inner.view.borrow();
+                        if !view.in_size_move {
+                            hide_inactive_docs(&view);
+                        }
+                    }
                     sync_active_doc_for(hwnd, inner, None, false);
                 }
             }

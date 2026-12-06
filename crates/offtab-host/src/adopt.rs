@@ -12,9 +12,9 @@ use windows::Win32::UI::WindowsAndMessaging::WS_MAXIMIZE;
 use crate::paths;
 use crate::restore::taskbar_list;
 use crate::win::window::{
-    get_restore_rect, get_styles, hide_window, is_iconic, is_window, is_zoomed, post_close,
-    set_foreground, set_rect, set_rect_async, set_styles, show_maximize, show_normal, show_window,
-    window_text,
+    get_rect, get_restore_rect, get_styles, hide_window_async, is_iconic, is_visible, is_window,
+    is_zoomed, post_close, raise_and_position, set_foreground, set_rect, set_styles, show_maximize,
+    show_normal, show_restore, show_window, window_text,
 };
 
 /// Adopts a top-level Office document window under the tab strip.
@@ -109,20 +109,32 @@ pub fn release(tab: &Tab, state: &mut PersistedState) {
 }
 
 /// Shows, positions, and brings an adopted tab's Office window to the foreground.
-/// Never calls `SetFocus` across processes and never calls `AttachThreadInput`.
+/// Unminimizes iconic windows (`SW_RESTORE`) and skips move/resize when already visible at
+/// `doc_rect` for instant 0ms tab switching. Never calls `SetFocus` / `AttachThreadInput`.
 pub fn activate_tab(hwnd: HWND, doc_rect: Rect) {
     if !is_window(hwnd) {
         return;
     }
-    show_window(hwnd);
-    set_rect_async(hwnd, doc_rect);
+    if is_iconic(hwnd) {
+        show_restore(hwnd);
+    }
+    let vis = is_visible(hwnd);
+    let pos_ok = get_rect(hwnd).is_some_and(|r| {
+        (r.left - doc_rect.left).abs() <= 1
+            && (r.top - doc_rect.top).abs() <= 1
+            && (r.right - doc_rect.right).abs() <= 1
+            && (r.bottom - doc_rect.bottom).abs() <= 1
+    });
+    raise_and_position(hwnd, doc_rect, vis, pos_ok);
     set_foreground(hwnd);
 }
 
-/// Hides an inactive attached Office window without altering its styles or taskbar state.
+/// Asynchronously hides a visible attached Office window (used on minimize/move/resize,
+/// not on regular tab switches so Word keeps its GPU surface warm).
+#[allow(dead_code)]
 pub fn hide_tab(hwnd: HWND) {
-    if is_window(hwnd) {
-        hide_window(hwnd);
+    if is_window(hwnd) && is_visible(hwnd) {
+        hide_window_async(hwnd);
     }
 }
 

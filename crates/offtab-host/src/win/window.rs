@@ -4,10 +4,10 @@ use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetAncestor, GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
     GetWindowTextW, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, GA_ROOTOWNER, GWL_EXSTYLE,
-    GWL_STYLE, GW_OWNER, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_SHOW, SW_SHOWNORMAL, WINDOWPLACEMENT,
-    WM_CLOSE,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync,
+    GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HWND_TOP, SHOW_WINDOW_CMD, SWP_ASYNCWINDOWPOS,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WINDOWPLACEMENT, WM_CLOSE,
 };
 
 pub fn is_window(hwnd: HWND) -> bool {
@@ -140,6 +140,11 @@ pub fn show_normal(hwnd: HWND) {
     let _ = unsafe { ShowWindow(hwnd, SW_SHOWNORMAL) };
 }
 
+pub fn show_restore(hwnd: HWND) {
+    // SAFETY: standard window restore on a live handle (unminimizes iconic windows).
+    let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
+}
+
 pub fn show_maximize(hwnd: HWND) {
     // SAFETY: standard window state change on a live handle.
     let _ = unsafe { ShowWindow(hwnd, SW_MAXIMIZE) };
@@ -150,9 +155,65 @@ pub fn show_window(hwnd: HWND) {
     let _ = unsafe { ShowWindow(hwnd, SW_SHOW) };
 }
 
-pub fn hide_window(hwnd: HWND) {
-    // SAFETY: standard window state change on a live handle.
-    let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+pub fn show_window_async(hwnd: HWND, cmd: SHOW_WINDOW_CMD) {
+    // SAFETY: asynchronous show/hide so cross-process calls never stall the host UI thread.
+    let _ = unsafe { ShowWindowAsync(hwnd, cmd) };
+}
+
+pub fn hide_window_async(hwnd: HWND) {
+    show_window_async(hwnd, SW_HIDE);
+}
+
+/// Raises a live Office document window to the top of Z-order. When it is already visible
+/// at `r`, skips move/resize so Word/Excel never re-layouts or tears down its GPU surface.
+pub fn raise_and_position(hwnd: HWND, r: Rect, already_visible: bool, already_positioned: bool) {
+    if already_visible && already_positioned {
+        // SAFETY: pure Z-order raise on a live handle; 0ms instant switch.
+        let _ = unsafe {
+            SetWindowPos(
+                hwnd,
+                Some(HWND_TOP),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+        };
+        return;
+    }
+    let w = r.width().max(1);
+    let h = r.height().max(1);
+    // SAFETY: shows and positions a live Office window at `r` without changing parent/owner.
+    let _ = unsafe {
+        SetWindowPos(
+            hwnd,
+            Some(HWND_TOP),
+            r.left,
+            r.top,
+            w,
+            h,
+            SWP_SHOWWINDOW | SWP_NOACTIVATE,
+        )
+    };
+}
+
+/// Asynchronously shows and places `hwnd` behind `after` at `r` without stealing focus.
+pub fn show_and_place_behind_async(hwnd: HWND, after: HWND, r: Rect) {
+    let w = r.width().max(1);
+    let h = r.height().max(1);
+    // SAFETY: asynchronous show + position + Z-order on live handles.
+    let _ = unsafe {
+        SetWindowPos(
+            hwnd,
+            Some(after),
+            r.left,
+            r.top,
+            w,
+            h,
+            SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+        )
+    };
 }
 
 /// Asynchronously moves/resizes a cross-process Office window without altering Z-order
