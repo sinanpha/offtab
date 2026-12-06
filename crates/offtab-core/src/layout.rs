@@ -1,0 +1,319 @@
+//! Pure layout geometry for the tab strip, hit testing and window-frame zones.
+//! No Win32 types here: coordinates are plain `i32` pixels, DPI-scaled on demand.
+
+pub const STRIP_HEIGHT_DIP: i32 = 34;
+pub const TAB_MIN_W_DIP: i32 = 120;
+pub const TAB_MAX_W_DIP: i32 = 240;
+pub const BUTTON_W_DIP: i32 = 46;
+pub const RESIZE_EDGE_DIP: i32 = 8;
+/// Width of the close (x) button inside a tab, at the tab's right end.
+const TAB_CLOSE_W_DIP: i32 = 28;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Rect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl Rect {
+    pub fn width(&self) -> i32 {
+        self.right - self.left
+    }
+
+    pub fn height(&self) -> i32 {
+        self.bottom - self.top
+    }
+}
+
+/// What the user hit inside the tab strip.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Hit {
+    Tab(usize),
+    TabClose(usize),
+    NewTab,
+    Minimize,
+    Maximize,
+    CloseGroup,
+    Caption,
+    Nothing,
+}
+
+/// Which part of the window frame Windows should treat a point as.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NcZone {
+    Left,
+    Right,
+    Top,
+    Bottom,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+    Caption,
+    Client,
+}
+
+/// Converts a DIP length to pixels at `dpi`, rounding down.
+pub fn scale(dip: i32, dpi: u32) -> i32 {
+    dip * dpi as i32 / 96
+}
+
+/// The document sits directly below the tab strip.
+pub fn document_rect(group: Rect, dpi: u32) -> Rect {
+    Rect {
+        top: group.top + scale(STRIP_HEIGHT_DIP, dpi),
+        ..group
+    }
+}
+
+/// Width of one tab. The three window buttons and the `+` button are reserved
+/// on the right, so tabs never sit under them.
+pub fn tab_width(strip_w: i32, tab_count: usize, dpi: u32) -> i32 {
+    let min = scale(TAB_MIN_W_DIP, dpi);
+    let max = scale(TAB_MAX_W_DIP, dpi);
+    if tab_count == 0 {
+        return max;
+    }
+    let available = (strip_w - scale(4 * BUTTON_W_DIP, dpi)).max(0);
+    let n = i32::try_from(tab_count).unwrap_or(i32::MAX);
+    (available / n).clamp(min, max)
+}
+
+/// Maps a point in the tab strip to the control under it. Checks run in this
+/// order: window buttons (right to left), `+`, then tabs (close button before
+/// the tab body). Anything left over is `Caption`, so the group can be dragged.
+pub fn hit_test(strip_w: i32, tab_count: usize, dpi: u32, x: i32, y: i32) -> Hit {
+    if x < 0 || x >= strip_w || y < 0 || y >= scale(STRIP_HEIGHT_DIP, dpi) {
+        return Hit::Nothing;
+    }
+
+    // Window buttons, rightmost first.
+    let btn = scale(BUTTON_W_DIP, dpi);
+    if x >= strip_w - btn {
+        return Hit::CloseGroup;
+    }
+    if x >= strip_w - 2 * btn {
+        return Hit::Maximize;
+    }
+    if x >= strip_w - 3 * btn {
+        return Hit::Minimize;
+    }
+
+    // `+` sits right after the last tab, but never past the window buttons.
+    let tw = tab_width(strip_w, tab_count, dpi);
+    let n = i32::try_from(tab_count).unwrap_or(i32::MAX);
+    let tabs_end = tw.saturating_mul(n);
+    let plus_left = tabs_end.min(strip_w - 4 * btn);
+    if x >= plus_left && x < plus_left + btn {
+        return Hit::NewTab;
+    }
+
+    // Tabs: the close button is the right end of each tab.
+    let index = x / tw;
+    if index < n {
+        let local = x - index * tw;
+        let close_w = scale(TAB_CLOSE_W_DIP, dpi);
+        let index = index as usize;
+        return if local >= tw - close_w {
+            Hit::TabClose(index)
+        } else {
+            Hit::Tab(index)
+        };
+    }
+
+    Hit::Caption
+}
+
+/// Pulls `group` back onto a monitor. The monitor with the largest overlap is
+/// used; with no overlap, the first one. Size is kept, unless the group is
+/// larger than that monitor, in which case it is shrunk to fit.
+pub fn clamp_to_monitors(group: Rect, monitors: &[Rect]) -> Rect {
+    let Some(&first) = monitors.first() else {
+        return group;
+    };
+
+    let mut best = first;
+    let mut best_area = 0i64;
+    for &m in monitors {
+        let w = (group.right.min(m.right) - group.left.max(m.left)).max(0) as i64;
+        let h = (group.bottom.min(m.bottom) - group.top.max(m.top)).max(0) as i64;
+        if w * h > best_area {
+            best_area = w * h;
+            best = m;
+        }
+    }
+
+    let w = group.width().min(best.width());
+    let h = group.height().min(best.height());
+    let left = group.left.clamp(best.left, best.right - w);
+    let top = group.top.clamp(best.top, best.bottom - h);
+    Rect {
+        left,
+        top,
+        right: left + w,
+        bottom: top + h,
+    }
+}
+
+/// Classifies a point on the window frame for `WM_NCHITTEST`. Edges and corners
+/// are checked first, then the caption strip, then the client area.
+pub fn nc_hit(frame: Rect, x: i32, y: i32, dpi: u32) -> NcZone {
+    let e = scale(RESIZE_EDGE_DIP, dpi);
+    let left = x < frame.left + e;
+    let right = x >= frame.right - e;
+    let top = y < frame.top + e;
+    let bottom = y >= frame.bottom - e;
+
+    match (top, bottom, left, right) {
+        (true, _, true, _) => NcZone::TopLeft,
+        (true, _, _, true) => NcZone::TopRight,
+        (_, true, true, _) => NcZone::BottomLeft,
+        (_, true, _, true) => NcZone::BottomRight,
+        (_, _, true, _) => NcZone::Left,
+        (_, _, _, true) => NcZone::Right,
+        (true, _, _, _) => NcZone::Top,
+        (_, true, _, _) => NcZone::Bottom,
+        _ if y < frame.top + scale(STRIP_HEIGHT_DIP, dpi) => NcZone::Caption,
+        _ => NcZone::Client,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn document_rect_sits_under_the_strip() {
+        let g = Rect {
+            left: 100,
+            top: 200,
+            right: 1100,
+            bottom: 900,
+        };
+        let d = document_rect(g, 96);
+        assert_eq!(
+            d,
+            Rect {
+                left: 100,
+                top: 234,
+                right: 1100,
+                bottom: 900
+            }
+        );
+    }
+
+    #[test]
+    fn document_rect_scales_with_dpi() {
+        let g = Rect {
+            left: 0,
+            top: 0,
+            right: 1000,
+            bottom: 1000,
+        };
+        assert_eq!(document_rect(g, 192).top, 68); // 34 dip * 2
+    }
+
+    #[test]
+    fn tabs_shrink_to_fit_but_not_below_minimum() {
+        assert_eq!(tab_width(1000, 2, 96), 240); // thua cho -> rong toi da
+        assert_eq!(tab_width(1000, 20, 96), 120); // chat -> dung toi thieu, cho tran
+    }
+
+    #[test]
+    fn hit_test_finds_tab_close_before_tab() {
+        // bam gan mep phai cua tab 0 = nut dong cua tab 0, khong phai chon tab 0
+        let w = tab_width(1000, 3, 96);
+        assert_eq!(hit_test(1000, 3, 96, w - 10, 17), Hit::TabClose(0));
+        assert_eq!(hit_test(1000, 3, 96, 20, 17), Hit::Tab(0));
+    }
+
+    #[test]
+    fn hit_test_finds_window_buttons_on_the_right() {
+        assert_eq!(hit_test(1000, 3, 96, 1000 - 20, 17), Hit::CloseGroup);
+        assert_eq!(hit_test(1000, 3, 96, 1000 - 66, 17), Hit::Maximize);
+        assert_eq!(hit_test(1000, 3, 96, 1000 - 112, 17), Hit::Minimize);
+    }
+
+    #[test]
+    fn hit_test_empty_area_is_caption_so_the_group_can_be_dragged() {
+        assert_eq!(hit_test(1000, 1, 96, 500, 17), Hit::Caption);
+    }
+
+    // Review Focus #4
+    #[test]
+    fn clamp_pulls_a_group_back_from_an_unplugged_monitor() {
+        let only = Rect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let orphaned = Rect {
+            left: 2400,
+            top: 100,
+            right: 3400,
+            bottom: 800,
+        };
+        let c = clamp_to_monitors(orphaned, &[only]);
+        assert!(c.left >= only.left && c.right <= only.right);
+        assert_eq!(c.width(), orphaned.width()); // giu nguyen kich thuoc, chi doi vi tri
+    }
+
+    #[test]
+    fn clamp_leaves_a_visible_group_alone() {
+        let m = Rect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let g = Rect {
+            left: 100,
+            top: 100,
+            right: 900,
+            bottom: 700,
+        };
+        assert_eq!(clamp_to_monitors(g, &[m]), g);
+    }
+
+    #[test]
+    fn nc_hit_finds_edges_and_corners() {
+        let f = Rect {
+            left: 0,
+            top: 0,
+            right: 1000,
+            bottom: 600,
+        };
+        assert_eq!(nc_hit(f, 2, 300, 96), NcZone::Left);
+        assert_eq!(nc_hit(f, 998, 300, 96), NcZone::Right);
+        assert_eq!(nc_hit(f, 500, 598, 96), NcZone::Bottom);
+        assert_eq!(nc_hit(f, 2, 2, 96), NcZone::TopLeft);
+        assert_eq!(nc_hit(f, 998, 598, 96), NcZone::BottomRight);
+    }
+
+    #[test]
+    fn nc_hit_inside_the_strip_is_caption_so_windows_handles_drag_and_snap() {
+        let f = Rect {
+            left: 0,
+            top: 0,
+            right: 1000,
+            bottom: 600,
+        };
+        assert_eq!(nc_hit(f, 500, 17, 96), NcZone::Caption);
+    }
+
+    #[test]
+    fn nc_hit_resize_edge_scales_with_dpi() {
+        let f = Rect {
+            left: 0,
+            top: 0,
+            right: 1000,
+            bottom: 600,
+        };
+        // o 192 dpi mep rong 16px, nen x=12 van la mep
+        assert_eq!(nc_hit(f, 12, 300, 192), NcZone::Left);
+        assert_eq!(nc_hit(f, 12, 300, 96), NcZone::Client);
+    }
+}
