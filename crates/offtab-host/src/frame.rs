@@ -974,7 +974,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_NCMOUSEMOVE => {
             let mut should_redraw = false;
             let mut need_track = false;
+            let mut hollow_body = false;
             if let Some(inner) = get_inner(hwnd) {
+                hollow_body = inner.hollow_body;
                 let (sx, sy) = lparam_xy(lparam);
                 let mut pt = POINT { x: sx, y: sy };
                 let _ = unsafe { ScreenToClient(hwnd, &mut pt) };
@@ -1001,7 +1003,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let _ = unsafe { TrackMouseEvent(&mut tme) };
             }
             if should_redraw {
-                let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+                invalidate_strip(hwnd, hollow_body);
             }
             // Forward to DefWindowProcW so Windows 11 Snap Layouts hover on HTMAXBUTTON works.
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -1009,7 +1011,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
         WM_NCMOUSELEAVE => {
             let mut should_redraw = false;
+            let mut hollow_body = false;
             if let Some(inner) = get_inner(hwnd) {
+                hollow_body = inner.hollow_body;
                 let mut view = inner.view.borrow_mut();
                 view.tracking_nc_leave = false;
                 if matches!(view.hover, Hit::Minimize | Hit::Maximize | Hit::CloseGroup) {
@@ -1018,7 +1022,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
             }
             if should_redraw {
-                let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+                invalidate_strip(hwnd, hollow_body);
             }
             LRESULT(0)
         }
@@ -1030,21 +1034,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             // SAFETY: balanced BeginPaint/EndPaint pair.
             let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
             if let Some(inner) = get_inner(hwnd) {
-                let (titles, detached, active, hover) = {
-                    let v = inner.view.borrow();
-                    (v.titles.clone(), v.detached.clone(), v.active, v.hover)
-                };
                 let size = client_size(hwnd);
                 let dpi = window_dpi(hwnd);
                 let maximized = unsafe { IsZoomed(hwnd).as_bool() };
                 let border_px = frame_border_px(hwnd, inner.hollow_body, dpi);
+                let v = inner.view.borrow();
                 if let Some(renderer) = inner.renderer.borrow_mut().as_mut() {
-                    renderer.set_hover(hover);
-                    renderer.set_detached(&detached);
+                    renderer.set_hover(v.hover);
                     renderer.draw(
                         hdc,
-                        &titles,
-                        active,
+                        &v.titles,
+                        &v.detached,
+                        v.active,
                         dpi,
                         size,
                         border_px,
@@ -1262,7 +1263,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_MOUSEMOVE => {
             let mut should_redraw = false;
             let mut need_track = false;
+            let mut hollow_body = false;
             if let Some(inner) = get_inner(hwnd) {
+                hollow_body = inner.hollow_body;
                 let (x, y) = lparam_xy(lparam);
                 let (w, _) = client_size(hwnd);
                 let dpi = window_dpi(hwnd);
@@ -1288,14 +1291,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let _ = unsafe { TrackMouseEvent(&mut tme) };
             }
             if should_redraw {
-                let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+                invalidate_strip(hwnd, hollow_body);
             }
             LRESULT(0)
         }
 
         WM_MOUSELEAVE => {
             let mut should_redraw = false;
+            let mut hollow_body = false;
             if let Some(inner) = get_inner(hwnd) {
+                hollow_body = inner.hollow_body;
                 let mut view = inner.view.borrow_mut();
                 view.tracking_leave = false;
                 if view.hover != Hit::Nothing {
@@ -1304,7 +1309,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
             }
             if should_redraw {
-                let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+                invalidate_strip(hwnd, hollow_body);
             }
             LRESULT(0)
         }

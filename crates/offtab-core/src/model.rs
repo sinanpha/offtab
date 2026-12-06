@@ -43,6 +43,10 @@ impl Model {
         Self::default()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.groups.is_empty()
+    }
+
     /// Adds a tab to the app's group. Does nothing if a tab with the same
     /// `hwnd` already exists in any group.
     pub fn add(&mut self, app: AppKind, tab: Tab) {
@@ -542,5 +546,15 @@ mod tests {
             m.display_titles(AppKind::Word),
             vec!["Document1", "Document2", "Document1"]
         );
+    }
+
+    #[test]
+    fn is_empty_tracks_group_presence() {
+        let mut m = Model::new();
+        assert!(m.is_empty());
+        m.add(AppKind::Word, tab(1, "Document1", None));
+        assert!(!m.is_empty());
+        m.remove(1);
+        assert!(m.is_empty());
     }
 }

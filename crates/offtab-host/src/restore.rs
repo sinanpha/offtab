@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+
 use offtab_core::app::AppKind;
 use offtab_core::state::PersistedState;
 use offtab_core::style::{default_restored, needs_restore};
@@ -35,7 +37,6 @@ pub fn restore_all() -> Outcome {
     };
     // Always report how many were seen, so "restored 0" can be told apart from "saw nothing".
     println!("tìm thấy {} cửa sổ Office", windows.len());
-    let taskbar = taskbar_list();
     let mut out = Outcome {
         restored: 0,
         failed: 0,
@@ -51,15 +52,13 @@ pub fn restore_all() -> Outcome {
             out.failed += 1;
             continue;
         }
-        if let Some(tb) = &taskbar {
-            // SAFETY: COM object created and initialized on this thread.
-            let _ = unsafe { tb.AddTab(hwnd) };
-        }
+        taskbar_set_tab(hwnd, true);
         // SAFETY: no pointers; the return value is the previous visibility, not an error.
         let _ = unsafe { ShowWindow(hwnd, SW_SHOW) };
         println!("đã khôi phục: {title}");
         out.restored += 1;
     }
+    clear_taskbar_cache();
     out
 }
 
@@ -76,7 +75,6 @@ pub fn restore_orphans(state: &mut PersistedState) -> Outcome {
         };
     }
 
-    let mut taskbar: Option<Option<ITaskbarList>> = None;
     let mut out = Outcome {
         restored: 0,
         failed: 0,
@@ -103,10 +101,7 @@ pub fn restore_orphans(state: &mut PersistedState) -> Outcome {
         }
 
         set_rect(hwnd, orphan.original_rect);
-        if let Some(tb) = taskbar.get_or_insert_with(taskbar_list).as_ref() {
-            // SAFETY: COM object created and initialized on this thread.
-            let _ = unsafe { tb.AddTab(hwnd) };
-        }
+        taskbar_set_tab(hwnd, true);
         // SAFETY: no pointers; return value is previous visibility, not an error.
         let _ = unsafe { ShowWindow(hwnd, SW_SHOW) };
         out.restored += 1;
@@ -115,7 +110,13 @@ pub fn restore_orphans(state: &mut PersistedState) -> Outcome {
     out
 }
 
-pub(crate) fn taskbar_list() -> Option<ITaskbarList> {
+thread_local! {
+    /// Cached UI-thread `ITaskbarList` proxy so tab switches do not pay `CoCreateInstance`
+    /// + `HrInit` RPC overhead on every call. Cleared deterministically via `clear_taskbar_cache`.
+    static TASKBAR_CACHE: RefCell<Option<ITaskbarList>> = const { RefCell::new(None) };
+}
+
+fn create_taskbar_list() -> Option<ITaskbarList> {
     // SAFETY: called once on this thread before any other COM use. S_FALSE/mode mismatch is fine.
     let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
     // SAFETY: COM is initialized above; the CLSID/interface pair is valid.
@@ -132,4 +133,45 @@ pub(crate) fn taskbar_list() -> Option<ITaskbarList> {
         return None;
     }
     Some(tb)
+}
+
+/// Calls `ITaskbarList::AddTab` or `DeleteTab` using the UI thread's cached COM proxy.
+/// If the call fails (e.g. `explorer.exe` restarted), recreates the proxy once and retries.
+pub(crate) fn taskbar_set_tab(hwnd: HWND, visible: bool) {
+    let apply = |tb: &ITaskbarList| -> windows::core::Result<()> {
+        // SAFETY: `tb` was created and initialized with `HrInit` on this thread.
+        unsafe {
+            if visible {
+                tb.AddTab(hwnd)
+            } else {
+                tb.DeleteTab(hwnd)
+            }
+        }
+    };
+
+    TASKBAR_CACHE.with(|slot| {
+        let mut cache = slot.borrow_mut();
+        if cache.is_none() {
+            *cache = create_taskbar_list();
+        }
+        let failed = match cache.as_ref() {
+            Some(tb) => apply(tb).is_err(),
+            None => return,
+        };
+        if failed {
+            *cache = create_taskbar_list();
+            if let Some(tb) = cache.as_ref() {
+                let _ = apply(tb);
+            }
+        }
+    });
+}
+
+/// Deterministically releases the cached `ITaskbarList` COM proxy before host exit.
+pub(crate) fn clear_taskbar_cache() {
+    TASKBAR_CACHE.with(|slot| {
+        if let Ok(mut cache) = slot.try_borrow_mut() {
+            *cache = None;
+        }
+    });
 }

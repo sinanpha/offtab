@@ -126,6 +126,17 @@ pub fn set_tracked_hwnds(hwnds: impl IntoIterator<Item = isize>) {
     });
 }
 
+fn eq_ascii_utf16(wide: &[u16], ascii: &str) -> bool {
+    wide.len() == ascii.len() && wide.iter().zip(ascii.bytes()).all(|(&w, b)| w == b as u16)
+}
+
+pub(crate) fn is_office_or_slideshow_class_w(wide: &[u16]) -> bool {
+    eq_ascii_utf16(wide, "OpusApp")
+        || eq_ascii_utf16(wide, "XLMAIN")
+        || eq_ascii_utf16(wide, "PPTFrameClass")
+        || eq_ascii_utf16(wide, "screenClass")
+}
+
 fn is_office_or_slideshow_class(hwnd: HWND) -> bool {
     let mut buf = [0u16; 64];
     // SAFETY: stack buffer of 64 UTF-16 code units; read-only class query.
@@ -133,11 +144,7 @@ fn is_office_or_slideshow_class(hwnd: HWND) -> bool {
     if len <= 0 {
         return false;
     }
-    let class = String::from_utf16_lossy(&buf[..len as usize]);
-    matches!(
-        class.as_str(),
-        "OpusApp" | "XLMAIN" | "PPTFrameClass" | "screenClass"
-    )
+    is_office_or_slideshow_class_w(&buf[..len as usize])
 }
 
 /// Clears the coalesced wake flag right before draining the `WatchEvent` channel.
@@ -274,5 +281,17 @@ mod tests {
             Some(WatchEvent::Moved(h))
         );
         assert_eq!(classify_event(EVENT_OBJECT_CREATE, h), None);
+    }
+
+    #[test]
+    fn utf16_office_class_matcher_handles_targets_and_rejects_others() {
+        let to_w = |s: &str| -> Vec<u16> { s.encode_utf16().collect() };
+        assert!(is_office_or_slideshow_class_w(&to_w("OpusApp")));
+        assert!(is_office_or_slideshow_class_w(&to_w("XLMAIN")));
+        assert!(is_office_or_slideshow_class_w(&to_w("PPTFrameClass")));
+        assert!(is_office_or_slideshow_class_w(&to_w("screenClass")));
+        assert!(!is_office_or_slideshow_class_w(&to_w("opusapp")));
+        assert!(!is_office_or_slideshow_class_w(&to_w("Chrome_WidgetWin_1")));
+        assert!(!is_office_or_slideshow_class_w(&[]));
     }
 }

@@ -6,3 +6,10 @@ members = [
     "crates/offtab-setup",
 ]
 resolver = "2"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

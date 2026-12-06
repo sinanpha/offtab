@@ -149,8 +149,9 @@ fn run_worker(
     let mut dwm_chrome = DwmChrome::new(app);
     dwm_chrome.sync();
 
+    let mut idle_ticks: u64 = 0;
     loop {
-        match rx.recv_timeout(Duration::from_millis(250)) {
+        match rx.recv_timeout(Duration::from_millis(500)) {
             Ok(WorkerCmd::Send(msg)) => {
                 if write_frame(&mut pipe, &msg).is_err() {
                     restore_current_process_windows(app);
@@ -168,7 +169,11 @@ fn run_worker(
                     restore_current_process_windows(app);
                     return;
                 }
-                dwm_chrome.sync();
+                idle_ticks = idle_ticks.saturating_add(1);
+                // Sync every 500ms during the first 4s startup window, then every 1000ms steady-state.
+                if idle_ticks <= 8 || idle_ticks % 2 == 0 {
+                    dwm_chrome.sync();
+                }
             }
         }
     }

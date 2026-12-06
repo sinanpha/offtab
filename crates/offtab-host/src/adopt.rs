@@ -10,7 +10,7 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{WS_MAXIMIZE, WS_VISIBLE};
 
 use crate::paths;
-use crate::restore::taskbar_list;
+use crate::restore::taskbar_set_tab;
 use crate::win::window::{
     get_rect, get_restore_rect, get_styles, hide_window_async, is_iconic, is_visible, is_window,
     is_zoomed, post_close, raise_and_position, set_ex_style_only, set_foreground, set_rect,
@@ -74,10 +74,7 @@ pub fn adopt(
 
     // 4. Ensure this newly adopted window is registered on the taskbar until `sync_group`
     //    assigns the single active taskbar entry for the group.
-    if let Some(tb) = taskbar_list() {
-        // SAFETY: COM object initialized on this thread.
-        let _ = unsafe { tb.AddTab(hwnd) };
-    }
+    taskbar_set_tab(hwnd, true);
 
     Ok(Tab {
         hwnd: raw_hwnd,
@@ -108,10 +105,7 @@ pub fn release(tab: &Tab, state: &mut PersistedState) {
             set_rect(hwnd, tab.original_rect);
             show_window(hwnd);
         }
-        if let Some(tb) = taskbar_list() {
-            // SAFETY: COM object initialized on this thread.
-            let _ = unsafe { tb.AddTab(hwnd) };
-        }
+        taskbar_set_tab(hwnd, true);
     }
 
     state.orphans.retain(|o| o.hwnd != tab.hwnd);
@@ -136,10 +130,7 @@ pub fn release_recycled(tab: &Tab, state: &mut PersistedState) {
         };
         set_styles(hwnd, clean);
         if current.style & WS_VISIBLE.0 != 0 {
-            if let Some(tb) = taskbar_list() {
-                // SAFETY: COM object initialized on this thread.
-                let _ = unsafe { tb.AddTab(hwnd) };
-            }
+            taskbar_set_tab(hwnd, true);
         }
     }
 
@@ -152,27 +143,22 @@ pub fn release_recycled(tab: &Tab, state: &mut PersistedState) {
     }
 }
 
-/// Toggles whether an adopted Office window represents its app group on Windows Taskbar,
-/// Alt+Tab, and third-party docks (e.g. `windock`). Only the active tab is visible on the
-/// taskbar so pinned Word/Excel/PowerPoint icons light up natively without duplicate buttons.
-pub fn set_taskbar_visible(hwnd: HWND, visible: bool) {
+/// Ensures an adopted Office window's taskbar/dock visibility matches `visible`.
+/// Only the active tab is visible on the taskbar so pinned Word/Excel/PowerPoint icons
+/// light up natively without duplicate buttons. When `known_matches` is `true`, skips both
+/// `SetWindowLongPtrW` and the `ITaskbarList` COM RPC if `GWL_EXSTYLE` still matches.
+pub fn sync_taskbar_visible(hwnd: HWND, visible: bool, known_matches: bool) {
     if !is_window(hwnd) {
         return;
     }
     let current = get_styles(hwnd);
     let desired = style::with_taskbar_entry(current, visible);
-    if desired.ex_style != current.ex_style {
+    let style_changed = desired.ex_style != current.ex_style;
+    if style_changed {
         set_ex_style_only(hwnd, desired.ex_style);
     }
-    if let Some(tb) = taskbar_list() {
-        // SAFETY: COM object initialized on this thread.
-        unsafe {
-            if visible {
-                let _ = tb.AddTab(hwnd);
-            } else {
-                let _ = tb.DeleteTab(hwnd);
-            }
-        }
+    if !known_matches || style_changed {
+        taskbar_set_tab(hwnd, visible);
     }
 }
 

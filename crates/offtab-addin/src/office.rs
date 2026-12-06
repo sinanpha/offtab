@@ -248,6 +248,10 @@ unsafe fn variant_to_dispatch(v: &VARIANT) -> Option<IDispatch> {
     }
 }
 
+fn eq_ascii_utf16(wide: &[u16], ascii: &str) -> bool {
+    wide.len() == ascii.len() && wide.iter().zip(ascii.bytes()).all(|(&w, b)| w == b as u16)
+}
+
 /// Lưới an toàn lớp 1 (thiết kế §10): khi pipe tới `offtab.exe` đứt bất thường,
 /// khôi phục ngay style gốc cho mọi cửa sổ top-level thuộc tiến trình Office hiện tại
 /// đang bị mất caption/viền.
@@ -271,8 +275,7 @@ pub fn restore_current_process_windows(app: AppKind) -> usize {
 
         let mut class_buf = [0u16; 128];
         let len = GetClassNameW(hwnd, &mut class_buf) as usize;
-        let class = String::from_utf16_lossy(&class_buf[..len]);
-        if class != ctx.class_name {
+        if !eq_ascii_utf16(&class_buf[..len], ctx.class_name) {
             return BOOL(1);
         }
 
@@ -322,6 +325,8 @@ fn _keep_pwstr_import(_: PWSTR) {}
 pub struct DwmChrome {
     app: AppKind,
     flattened: HashSet<isize>,
+    managed_scratch: Vec<isize>,
+    released_scratch: Vec<isize>,
 }
 
 const DWMWA_WINDOW_CORNER_PREFERENCE: i32 = 33;
@@ -348,19 +353,21 @@ impl DwmChrome {
         Self {
             app,
             flattened: HashSet::new(),
+            managed_scratch: Vec::new(),
+            released_scratch: Vec::new(),
         }
     }
 
-    /// Flattens newly managed windows and reverts released ones. Cheap enough for a 250ms tick.
+    /// Flattens newly managed windows and reverts released ones with zero steady-state allocations.
     pub fn sync(&mut self) {
-        struct Ctx {
+        struct Ctx<'a> {
             pid: u32,
             class_name: &'static str,
-            managed: Vec<isize>,
+            managed: &'a mut Vec<isize>,
         }
 
         unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-            let ctx = &mut *(lparam.0 as *mut Ctx);
+            let ctx = &mut *(lparam.0 as *mut Ctx<'_>);
             let mut win_pid = 0u32;
             GetWindowThreadProcessId(hwnd, Some(&mut win_pid));
             if win_pid != ctx.pid {
@@ -368,7 +375,7 @@ impl DwmChrome {
             }
             let mut class_buf = [0u16; 64];
             let len = GetClassNameW(hwnd, &mut class_buf) as usize;
-            if String::from_utf16_lossy(&class_buf[..len]) != ctx.class_name {
+            if !eq_ascii_utf16(&class_buf[..len], ctx.class_name) {
                 return BOOL(1);
             }
             let styles = WindowStyles {
@@ -381,29 +388,30 @@ impl DwmChrome {
             BOOL(1)
         }
 
+        self.managed_scratch.clear();
         let mut ctx = Ctx {
             pid: unsafe { GetCurrentProcessId() },
             class_name: self.app.window_class(),
-            managed: Vec::new(),
+            managed: &mut self.managed_scratch,
         };
         unsafe {
-            let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut Ctx as isize));
+            let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut Ctx<'_> as isize));
         }
 
-        for &raw in &ctx.managed {
+        for &raw in &self.managed_scratch {
             if self.flattened.insert(raw) {
                 let hwnd = HWND(raw as *mut c_void);
                 set_dwm_u32(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND);
                 set_dwm_u32(hwnd, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE);
             }
         }
-        let released: Vec<isize> = self
-            .flattened
-            .iter()
-            .copied()
-            .filter(|raw| !ctx.managed.contains(raw))
-            .collect();
-        for raw in released {
+        self.released_scratch.clear();
+        for &raw in &self.flattened {
+            if !self.managed_scratch.contains(&raw) {
+                self.released_scratch.push(raw);
+            }
+        }
+        for raw in self.released_scratch.drain(..) {
             self.flattened.remove(&raw);
             let hwnd = HWND(raw as *mut c_void);
             if unsafe { IsWindow(Some(hwnd)).as_bool() } {

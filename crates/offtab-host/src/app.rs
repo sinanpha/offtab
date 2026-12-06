@@ -44,6 +44,8 @@ pub struct App {
     ever_had_ipc_client: bool,
     last_moved_fix: BTreeMap<isize, (Rect, Instant)>,
     last_minimized: BTreeMap<AppKind, (isize, Instant)>,
+    taskbar_owner: BTreeMap<AppKind, isize>,
+    taskbar_hidden: BTreeSet<isize>,
 }
 
 impl App {
@@ -61,6 +63,15 @@ impl App {
             ever_had_ipc_client: false,
             last_moved_fix: BTreeMap::new(),
             last_minimized: BTreeMap::new(),
+            taskbar_owner: BTreeMap::new(),
+            taskbar_hidden: BTreeSet::new(),
+        }
+    }
+
+    fn clear_taskbar_tracking(&mut self, app: AppKind, raw: isize) {
+        self.taskbar_hidden.remove(&raw);
+        if self.taskbar_owner.get(&app) == Some(&raw) {
+            self.taskbar_owner.remove(&app);
         }
     }
 
@@ -154,6 +165,7 @@ impl App {
             for (hwnd, matched_path) in to_attach {
                 match adopt::adopt(hwnd, app, doc_rect, &mut self.persisted) {
                     Ok(mut tab) => {
+                        self.clear_taskbar_tracking(app, tab.hwnd);
                         tab.title = clean_tab_title(&tab.title, matched_path.as_deref(), app);
                         tab.path = matched_path;
                         self.model.add(app, tab);
@@ -329,6 +341,7 @@ impl App {
 
         match adopt::adopt(hwnd, app, doc_rect, &mut self.persisted) {
             Ok(mut tab) => {
+                self.clear_taskbar_tracking(app, raw);
                 tab.title = clean_tab_title(&tab.title, matched_path.as_deref(), app);
                 tab.path = matched_path;
                 self.model.add(app, tab);
@@ -388,6 +401,7 @@ impl App {
             return;
         };
         self.last_moved_fix.remove(&raw);
+        self.clear_taskbar_tracking(app, raw);
         if tab.state == TabState::Attached {
             adopt::release_recycled(&tab, &mut self.persisted);
         } else {
@@ -418,6 +432,7 @@ impl App {
         // Review Focus #1: never call set_styles on a destroyed handle.
         self.model.remove(raw);
         self.last_moved_fix.remove(&raw);
+        self.clear_taskbar_tracking(app, raw);
         self.update_watched_hwnds();
         let before = self.persisted.orphans.len();
         self.persisted.orphans.retain(|o| o.hwnd != raw);
@@ -751,7 +766,9 @@ impl App {
             frame.set_active_doc(None);
             frame.hide();
         }
+        self.taskbar_owner.remove(&AppKind::PowerPoint);
         for tab in &attached {
+            self.taskbar_hidden.remove(&tab.hwnd);
             adopt::release(tab, &mut self.persisted);
         }
     }
@@ -805,6 +822,7 @@ impl App {
             if let Ok(fresh) =
                 adopt::adopt(hwnd, AppKind::PowerPoint, doc_rect, &mut self.persisted)
             {
+                self.clear_taskbar_tracking(AppKind::PowerPoint, raw);
                 if let Some(group) = self.model.group_mut(AppKind::PowerPoint) {
                     if let Some(tab) = group.tabs.iter_mut().find(|t| t.hwnd == raw) {
                         tab.title =
@@ -905,6 +923,7 @@ impl App {
 
                 match adopt::adopt(hwnd, app, doc_rect, &mut self.persisted) {
                     Ok(mut tab) => {
+                        self.clear_taskbar_tracking(app, raw);
                         let cleaned = clean_tab_title(&title, path.as_deref(), app);
                         if !cleaned.is_empty() {
                             tab.title = cleaned;
@@ -995,28 +1014,26 @@ impl App {
     }
 
     pub fn has_active_work(&self) -> bool {
-        !self.frames.is_empty() || !self.model.apps().is_empty()
+        !self.frames.is_empty() || !self.model.is_empty()
     }
 
-    /// Drains queued `FrameMsg`s from every live frame, prunes any tabs whose Office
-    /// window has closed, and dispatches user actions. Returns `false` when no tracked
-    /// windows or frames remain.
+    /// Drains queued `FrameMsg`s from any live frame with pending user actions and dispatches
+    /// them. Zero-allocation fast path when no clicks are queued; periodic dead-tab pruning is
+    /// driven separately by `WM_TIMER` and WinEvent/IPC notifications.
     pub fn poll_frames(&mut self) -> bool {
-        self.prune_closed_tabs();
+        if !self.frames.values().any(Frame::has_pending_msgs) {
+            return self.has_active_work();
+        }
         let pending: Vec<(AppKind, Vec<FrameMsg>)> = self
             .frames
             .iter()
+            .filter(|(_, frame)| frame.has_pending_msgs())
             .map(|(&app, frame)| (app, frame.drain_msgs()))
             .collect();
-        let mut had_msgs = false;
         for (app, msgs) in pending {
             for msg in msgs {
-                had_msgs = true;
                 self.handle(app, msg);
             }
-        }
-        if had_msgs {
-            self.prune_closed_tabs();
         }
         self.has_active_work()
     }
@@ -1054,6 +1071,7 @@ impl App {
             for hwnd in dead {
                 self.model.remove(hwnd);
                 self.last_moved_fix.remove(&hwnd);
+                self.clear_taskbar_tracking(app, hwnd);
                 let before = self.persisted.orphans.len();
                 self.persisted.orphans.retain(|o| o.hwnd != hwnd);
                 if self.persisted.orphans.len() != before {
@@ -1063,6 +1081,7 @@ impl App {
             for hwnd in recycled {
                 if let Some(tab) = self.model.remove(hwnd) {
                     self.last_moved_fix.remove(&hwnd);
+                    self.clear_taskbar_tracking(app, hwnd);
                     adopt::release_recycled(&tab, &mut self.persisted);
                 }
             }
@@ -1259,6 +1278,7 @@ impl App {
             return;
         };
 
+        self.clear_taskbar_tracking(app, tab.hwnd);
         adopt::release(&tab, &mut self.persisted);
         self.model.detach(tab.hwnd);
 
@@ -1303,6 +1323,7 @@ impl App {
 
         match adopt::adopt(hwnd, app, doc_rect, &mut self.persisted) {
             Ok(fresh) => {
+                self.clear_taskbar_tracking(app, raw_hwnd);
                 // Capture the window's latest standalone style & rect before reattaching.
                 if let Some(group) = self.model.group_mut(app) {
                     if let Some(tab) = group.tabs.iter_mut().find(|t| t.hwnd == raw_hwnd) {
@@ -1406,10 +1427,18 @@ impl App {
         // Assign taskbar/dock ownership to the active tab FIRST, then remove inactive tabs from
         // the taskbar so the pinned Word/Excel/PowerPoint icon stays continuously lit.
         if let (Some(doc), Some(rect)) = (active_hwnd, doc_rect) {
-            adopt::set_taskbar_visible(doc, true);
+            let active_raw = doc.0 as isize;
+            let active_known = self.taskbar_owner.get(&app) == Some(&active_raw)
+                && !self.taskbar_hidden.contains(&active_raw);
+            adopt::sync_taskbar_visible(doc, true, active_known);
+            self.taskbar_owner.insert(app, active_raw);
+            self.taskbar_hidden.remove(&active_raw);
             for &other in &all_attached {
                 if other != doc {
-                    adopt::set_taskbar_visible(other, false);
+                    let other_raw = other.0 as isize;
+                    let hidden_known = self.taskbar_hidden.contains(&other_raw);
+                    adopt::sync_taskbar_visible(other, false, hidden_known);
+                    self.taskbar_hidden.insert(other_raw);
                     if win::window::is_iconic(other) {
                         win::window::hide_window_async(other);
                     }
@@ -1440,11 +1469,13 @@ impl App {
         for hwnd in hwnds {
             if let Some(tab) = self.model.remove(hwnd) {
                 self.last_moved_fix.remove(&hwnd);
+                self.clear_taskbar_tracking(app, hwnd);
                 if tab.state == TabState::Attached && !already_released_for_slideshow {
                     adopt::release(&tab, &mut self.persisted);
                 }
             }
         }
+        self.taskbar_owner.remove(&app);
         self.frames.remove(&app);
         self.last_minimized.remove(&app);
         self.update_watched_hwnds();

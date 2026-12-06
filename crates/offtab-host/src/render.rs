@@ -1,4 +1,6 @@
+use std::cell::RefCell;
 use std::ffi::c_void;
+use std::rc::{Rc, Weak};
 
 use offtab_core::app::AppKind;
 use offtab_core::layout::{self, Hit, BUTTON_W_DIP, STRIP_HEIGHT_DIP, TAB_CLOSE_W_DIP};
@@ -12,7 +14,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1PathGeometry, ID2D1SolidColorBrush,
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL,
     D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_RENDER_TARGET_USAGE_NONE,
     D2D1_ROUNDED_RECT, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
 };
 use windows::Win32::Graphics::DirectWrite::{
@@ -266,16 +268,46 @@ impl Drop for StripBackbuffer {
     }
 }
 
+struct SharedFactories {
+    d2d: ID2D1Factory,
+    dwrite: IDWriteFactory,
+}
+
+thread_local! {
+    /// Shares one Direct2D + DirectWrite factory across all active `Frame`s on the UI thread.
+    /// Stored as a `Weak` so COM objects are always released deterministically when the last
+    /// `TabStripRenderer` drops, never during CRT thread teardown.
+    static SHARED_FACTORIES: RefCell<Weak<SharedFactories>> = const { RefCell::new(Weak::new()) };
+}
+
+fn shared_factories() -> windows::core::Result<Rc<SharedFactories>> {
+    SHARED_FACTORIES.with(|slot| {
+        if let Some(existing) = slot.borrow().upgrade() {
+            return Ok(existing);
+        }
+        // SAFETY: creating single-threaded D2D factory + shared DirectWrite factory on UI thread.
+        let d2d: ID2D1Factory =
+            unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
+        // SAFETY: shared DirectWrite factory creation is thread-safe.
+        let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
+        let rc = Rc::new(SharedFactories { d2d, dwrite });
+        *slot.borrow_mut() = Rc::downgrade(&rc);
+        Ok(rc)
+    })
+}
+
+type ActiveGeoKey = (i32, i32, i32, u32, bool);
+
 /// Direct2D + DirectWrite renderer for one application's modern Chrome-style tab strip.
 ///
 /// Automatically follows Microsoft Office's UI Theme (Dark Gray, Black, or Light) and
-/// renders strictly into a strip-sized `(strip_w × strip_h)` memory DC via `ID2D1DCRenderTarget`.
+/// renders strictly into a strip-sized `(strip_w × strip_h)` memory DC via a software
+/// `ID2D1DCRenderTarget` (avoiding hardware D3D11/DXGI GPU driver initialization overhead).
 pub struct TabStripRenderer {
     app: AppKind,
     theme: ThemeMode,
     palette: Palette,
-    d2d: ID2D1Factory,
-    dwrite: IDWriteFactory,
+    factories: Rc<SharedFactories>,
     target: Option<ID2D1DCRenderTarget>,
     brushes: Option<Brushes>,
     backbuffer: Option<StripBackbuffer>,
@@ -286,18 +318,15 @@ pub struct TabStripRenderer {
     badge_format: Option<IDWriteTextFormat>,
     text_format_dpi: u32,
     hover: Hit,
-    detached: Vec<bool>,
+    active_geo_cache: Option<(ActiveGeoKey, ID2D1PathGeometry)>,
+    title_wide_buf: Vec<u16>,
 }
 
 impl TabStripRenderer {
     pub fn new(app: AppKind) -> windows::core::Result<Self> {
         let theme = detect_theme();
         let palette = Palette::for_theme(theme);
-        // SAFETY: creating independent COM factories on the UI thread.
-        let d2d: ID2D1Factory =
-            unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
-        // SAFETY: shared DirectWrite factory creation is thread-safe.
-        let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
+        let factories = shared_factories()?;
         // SAFETY: creating two small cached GDI solid brushes (BGR format).
         let gdi_border_brush = unsafe { CreateSolidBrush(COLORREF(palette.border_bgr)) };
         let gdi_demo_bg_brush = unsafe { CreateSolidBrush(COLORREF(palette.demo_body_bgr)) };
@@ -305,8 +334,7 @@ impl TabStripRenderer {
             app,
             theme,
             palette,
-            d2d,
-            dwrite,
+            factories,
             target: None,
             brushes: None,
             backbuffer: None,
@@ -317,7 +345,8 @@ impl TabStripRenderer {
             badge_format: None,
             text_format_dpi: 0,
             hover: Hit::Nothing,
-            detached: Vec::new(),
+            active_geo_cache: None,
+            title_wide_buf: Vec::new(),
         })
     }
 
@@ -346,16 +375,12 @@ impl TabStripRenderer {
         self.hover = hit;
     }
 
-    pub fn set_detached(&mut self, detached: &[bool]) {
-        self.detached.clear();
-        self.detached.extend_from_slice(detached);
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &mut self,
         hdc: HDC,
         titles: &[String],
+        detached: &[bool],
         active: Option<usize>,
         dpi: u32,
         size: (i32, i32),
@@ -381,19 +406,21 @@ impl TabStripRenderer {
             return;
         };
 
-        let Some(rt) = self.target.clone() else {
-            return;
-        };
-        let Some(brushes) = self.brushes.as_ref() else {
-            return;
-        };
-        let (Some(text_fmt), Some(active_fmt), Some(badge_fmt)) = (
-            self.text_format.clone(),
-            self.text_format_active.clone(),
-            self.badge_format.clone(),
-        ) else {
-            return;
-        };
+        // Pre-build/reuse the active tab's Chrome path geometry so hover/redraw frames
+        // allocate zero Direct2D path geometry COM objects.
+        let btn = layout::scale(BUTTON_W_DIP, dpi);
+        let tw = layout::tab_width(strip_w, titles.len(), dpi);
+        let n = i32::try_from(titles.len()).unwrap_or(i32::MAX);
+        let plus_left = tw.saturating_mul(n).min(strip_w - 4 * btn).max(0);
+        if let Some(active_idx) = active {
+            if active_idx < titles.len() {
+                let x0 = (active_idx as i32).saturating_mul(tw);
+                if x0 < plus_left {
+                    let x1 = x0.saturating_add(tw);
+                    self.ensure_active_geometry(x0, x1, strip_h, dpi, active_idx == 0);
+                }
+            }
+        }
 
         let bind_rect = RECT {
             left: 0,
@@ -401,24 +428,48 @@ impl TabStripRenderer {
             right: strip_w,
             bottom: strip_h,
         };
-        // SAFETY: binding DC render target to the valid strip-sized memory DC.
-        if unsafe { rt.BindDC(mem_dc, &bind_rect) }.is_err() {
-            return;
-        }
 
-        let result = self.paint_strip(
-            &rt,
-            brushes,
-            &text_fmt,
-            &active_fmt,
-            &badge_fmt,
-            titles,
-            active,
-            dpi,
-            strip_w,
-            strip_h,
-            maximized,
-        );
+        let result = {
+            let Some(rt) = self.target.as_ref() else {
+                return;
+            };
+            let Some(brushes) = self.brushes.as_ref() else {
+                return;
+            };
+            let (Some(text_fmt), Some(active_fmt), Some(badge_fmt)) = (
+                self.text_format.as_ref(),
+                self.text_format_active.as_ref(),
+                self.badge_format.as_ref(),
+            ) else {
+                return;
+            };
+            let active_geo = self.active_geo_cache.as_ref().map(|(_, g)| g);
+
+            // SAFETY: binding DC render target to the valid strip-sized memory DC.
+            if unsafe { rt.BindDC(mem_dc, &bind_rect) }.is_err() {
+                return;
+            }
+
+            paint_strip(
+                self.app,
+                &self.palette,
+                self.hover,
+                rt,
+                brushes,
+                text_fmt,
+                active_fmt,
+                badge_fmt,
+                active_geo,
+                &mut self.title_wide_buf,
+                titles,
+                detached,
+                active,
+                dpi,
+                strip_w,
+                strip_h,
+                maximized,
+            )
+        };
         match result {
             Ok(()) => {
                 // SAFETY: blitting the freshly rendered strip from memory DC to window paint DC.
@@ -427,6 +478,7 @@ impl TabStripRenderer {
             Err(e) if e.code() == D2DERR_RECREATE_TARGET => {
                 self.brushes = None;
                 self.target = None;
+                self.active_geo_cache = None;
             }
             Err(_) => {}
         }
@@ -475,7 +527,9 @@ impl TabStripRenderer {
     fn ensure_target(&mut self) -> windows::core::Result<()> {
         if self.target.is_none() {
             let props = D2D1_RENDER_TARGET_PROPERTIES {
-                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                // Software DC target rasterizes directly into the strip memory DC without
+                // initializing Direct3D 11 / DXGI / GPU driver DLLs or worker threads.
+                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
                 pixelFormat: D2D1_PIXEL_FORMAT {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
                     alphaMode: D2D1_ALPHA_MODE_IGNORE,
@@ -485,8 +539,8 @@ impl TabStripRenderer {
                 usage: D2D1_RENDER_TARGET_USAGE_NONE,
                 ..Default::default()
             };
-            // SAFETY: creating a lightweight DC render target on the UI thread.
-            let rt = unsafe { self.d2d.CreateDCRenderTarget(&props)? };
+            // SAFETY: creating a lightweight software DC render target on the UI thread.
+            let rt = unsafe { self.factories.d2d.CreateDCRenderTarget(&props)? };
             self.target = Some(rt);
             self.brushes = None;
         }
@@ -509,11 +563,12 @@ impl TabStripRenderer {
         let scale_f = dpi as f32 / 96.0;
         let font_px = 12.0_f32 * scale_f;
         let badge_px = 9.5_f32 * scale_f;
+        let dwrite = &self.factories.dwrite;
 
         let make_tab_fmt = |weight| -> windows::core::Result<IDWriteTextFormat> {
             // SAFETY: valid DirectWrite factory and static wide strings.
             let fmt = unsafe {
-                self.dwrite.CreateTextFormat(
+                dwrite.CreateTextFormat(
                     w!("Segoe UI"),
                     None,
                     weight,
@@ -528,7 +583,7 @@ impl TabStripRenderer {
                 fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
                 fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
                 fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-                let sign = self.dwrite.CreateEllipsisTrimmingSign(&fmt)?;
+                let sign = dwrite.CreateEllipsisTrimmingSign(&fmt)?;
                 let trimming = DWRITE_TRIMMING {
                     granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
                     delimiter: 0,
@@ -540,7 +595,7 @@ impl TabStripRenderer {
         };
 
         let badge = unsafe {
-            let fmt = self.dwrite.CreateTextFormat(
+            let fmt = dwrite.CreateTextFormat(
                 w!("Segoe UI"),
                 None,
                 DWRITE_FONT_WEIGHT_BOLD,
@@ -562,6 +617,33 @@ impl TabStripRenderer {
         Ok(())
     }
 
+    fn ensure_active_geometry(&mut self, x0: i32, x1: i32, strip_h: i32, dpi: u32, is_first: bool) {
+        let key: ActiveGeoKey = (x0, x1, strip_h, dpi, is_first);
+        if self
+            .active_geo_cache
+            .as_ref()
+            .is_some_and(|(k, _)| *k == key)
+        {
+            return;
+        }
+        let scale_f = (dpi as f32 / 96.0).max(1.0);
+        let top_margin = 4.0 * scale_f;
+        let tab_r_top = 8.0 * scale_f;
+        let tab_r_flare = 7.0 * scale_f;
+        let left_flare = if is_first { 0.0 } else { tab_r_flare };
+        if let Ok(geo) = self.build_chrome_tab_geometry(
+            x0 as f32,
+            x1 as f32,
+            top_margin,
+            strip_h as f32,
+            tab_r_top,
+            tab_r_flare,
+            left_flare,
+        ) {
+            self.active_geo_cache = Some((key, geo));
+        }
+    }
+
     fn build_chrome_tab_geometry(
         &self,
         x0: f32,
@@ -580,7 +662,7 @@ impl TabStripRenderer {
 
         // SAFETY: creating a single-pass closed path geometry on the UI thread's D2D factory.
         unsafe {
-            let geo = self.d2d.CreatePathGeometry()?;
+            let geo = self.factories.d2d.CreatePathGeometry()?;
             let sink = geo.Open()?;
 
             if rf_l > 0.5 {
@@ -643,351 +725,338 @@ impl TabStripRenderer {
             Ok(geo)
         }
     }
+}
 
-    #[allow(clippy::too_many_arguments)]
-    fn paint_strip(
-        &self,
-        rt: &ID2D1DCRenderTarget,
-        brushes: &Brushes,
-        text_format: &IDWriteTextFormat,
-        active_format: &IDWriteTextFormat,
-        badge_format: &IDWriteTextFormat,
-        titles: &[String],
-        active: Option<usize>,
-        dpi: u32,
-        strip_w: i32,
-        strip_h: i32,
-        maximized: bool,
-    ) -> windows::core::Result<()> {
-        let btn = layout::scale(BUTTON_W_DIP, dpi);
-        let tw = layout::tab_width(strip_w, titles.len(), dpi);
-        let close_w = layout::scale(TAB_CLOSE_W_DIP, dpi);
-        let n = i32::try_from(titles.len()).unwrap_or(i32::MAX);
-        let tabs_end = tw.saturating_mul(n);
-        let plus_left = tabs_end.min(strip_w - 4 * btn).max(0);
-        let scale_f = (dpi as f32 / 96.0).max(1.0);
-        let stroke = (1.15 * scale_f).max(1.0);
-        let strip_hf = strip_h as f32;
-        let top_margin = 4.0 * scale_f;
-        let tab_r_top = 8.0 * scale_f;
-        let tab_r_flare = 7.0 * scale_f;
-        let badge_letter: [u16; 1] = [match self.app {
-            AppKind::Word => b'W' as u16,
-            AppKind::Excel => b'X' as u16,
-            AppKind::PowerPoint => b'P' as u16,
-        }];
+#[allow(clippy::too_many_arguments)]
+fn paint_strip(
+    app: AppKind,
+    palette: &Palette,
+    hover: Hit,
+    rt: &ID2D1DCRenderTarget,
+    brushes: &Brushes,
+    text_format: &IDWriteTextFormat,
+    active_format: &IDWriteTextFormat,
+    badge_format: &IDWriteTextFormat,
+    active_geo: Option<&ID2D1PathGeometry>,
+    title_wide_buf: &mut Vec<u16>,
+    titles: &[String],
+    detached: &[bool],
+    active: Option<usize>,
+    dpi: u32,
+    strip_w: i32,
+    strip_h: i32,
+    maximized: bool,
+) -> windows::core::Result<()> {
+    let btn = layout::scale(BUTTON_W_DIP, dpi);
+    let tw = layout::tab_width(strip_w, titles.len(), dpi);
+    let close_w = layout::scale(TAB_CLOSE_W_DIP, dpi);
+    let n = i32::try_from(titles.len()).unwrap_or(i32::MAX);
+    let tabs_end = tw.saturating_mul(n);
+    let plus_left = tabs_end.min(strip_w - 4 * btn).max(0);
+    let scale_f = (dpi as f32 / 96.0).max(1.0);
+    let stroke = (1.15 * scale_f).max(1.0);
+    let strip_hf = strip_h as f32;
+    let top_margin = 4.0 * scale_f;
+    let tab_r_flare = 7.0 * scale_f;
+    let badge_letter: [u16; 1] = [match app {
+        AppKind::Word => b'W' as u16,
+        AppKind::Excel => b'X' as u16,
+        AppKind::PowerPoint => b'P' as u16,
+    }];
 
-        let mut active_span: Option<(f32, f32)> = None;
+    let mut active_span: Option<(f32, f32)> = None;
 
-        // SAFETY: balanced BeginDraw/EndDraw pair on `rt`.
-        unsafe {
-            rt.BeginDraw();
-            rt.Clear(Some(&self.palette.strip_bg));
+    // SAFETY: balanced BeginDraw/EndDraw pair on `rt`.
+    unsafe {
+        rt.BeginDraw();
+        rt.Clear(Some(&palette.strip_bg));
 
-            // Clip tabs cleanly before the `+` and window control buttons (allow right flare).
-            let clip_right = (plus_left as f32 + tab_r_flare).min((strip_w - 3 * btn) as f32);
-            let tab_clip = rect_f(0.0, 0.0, clip_right.max(0.0), strip_hf);
-            rt.PushAxisAlignedClip(&tab_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        // Clip tabs cleanly before the `+` and window control buttons (allow right flare).
+        let clip_right = (plus_left as f32 + tab_r_flare).min((strip_w - 3 * btn) as f32);
+        let tab_clip = rect_f(0.0, 0.0, clip_right.max(0.0), strip_hf);
+        rt.PushAxisAlignedClip(&tab_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
-            let badge_size = 15.0 * scale_f;
-            let badge_left_pad = 10.0 * scale_f;
-            let badge_gap = 7.0 * scale_f;
-            let close_half = 3.6 * scale_f;
-            let tab_cy = top_margin + (strip_hf - top_margin) * 0.5;
+        let badge_size = 15.0 * scale_f;
+        let badge_left_pad = 10.0 * scale_f;
+        let badge_gap = 7.0 * scale_f;
+        let close_half = 3.6 * scale_f;
+        let tab_cy = top_margin + (strip_hf - top_margin) * 0.5;
 
-            for (i, title) in titles.iter().enumerate() {
-                let x0 = (i as i32).saturating_mul(tw);
-                if x0 >= plus_left {
-                    break;
+        for (i, title) in titles.iter().enumerate() {
+            let x0 = (i as i32).saturating_mul(tw);
+            if x0 >= plus_left {
+                break;
+            }
+            let x1 = x0.saturating_add(tw);
+            let x0f = x0 as f32;
+            let x1f = x1 as f32;
+            let is_active = active == Some(i);
+            let is_detached = !is_active && detached.get(i).copied().unwrap_or(false);
+            let is_tab_hover = hover == Hit::Tab(i) || hover == Hit::TabClose(i);
+            let is_close_hover = hover == Hit::TabClose(i);
+
+            if is_active {
+                let left_flare = if i == 0 { 0.0 } else { tab_r_flare };
+                if let Some(geo) = active_geo {
+                    rt.FillGeometry(geo, &brushes.active_bg, None);
                 }
-                let x1 = x0.saturating_add(tw);
-                let x0f = x0 as f32;
-                let x1f = x1 as f32;
-                let is_active = active == Some(i);
-                let is_detached = !is_active && self.detached.get(i).copied().unwrap_or(false);
-                let is_tab_hover = self.hover == Hit::Tab(i) || self.hover == Hit::TabClose(i);
-                let is_close_hover = self.hover == Hit::TabClose(i);
+                active_span = Some(((x0f - left_flare).max(0.0), x1f + tab_r_flare));
+            } else if is_tab_hover {
+                let inset_x = 3.5 * scale_f;
+                let inset_y = 4.0 * scale_f;
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: rect_f(
+                        x0f + inset_x,
+                        inset_y,
+                        (x1f - inset_x).max(x0f + inset_x + 1.0),
+                        (strip_hf - inset_y).max(inset_y + 1.0),
+                    ),
+                    radiusX: 7.0 * scale_f,
+                    radiusY: 7.0 * scale_f,
+                };
+                rt.FillRoundedRectangle(&rr, &brushes.hover_pill);
+            } else if is_detached {
+                let inset_x = 3.5 * scale_f;
+                let inset_y = 4.0 * scale_f;
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: rect_f(
+                        x0f + inset_x,
+                        inset_y,
+                        (x1f - inset_x).max(x0f + inset_x + 1.0),
+                        (strip_hf - inset_y).max(inset_y + 1.0),
+                    ),
+                    radiusX: 7.0 * scale_f,
+                    radiusY: 7.0 * scale_f,
+                };
+                rt.FillRoundedRectangle(&rr, &brushes.detached_bg);
+            }
 
-                if is_active {
-                    let left_flare = if i == 0 { 0.0 } else { tab_r_flare };
-                    if let Ok(geo) = self.build_chrome_tab_geometry(
-                        x0f,
-                        x1f,
-                        top_margin,
-                        strip_hf,
-                        tab_r_top,
-                        tab_r_flare,
-                        left_flare,
-                    ) {
-                        rt.FillGeometry(&geo, &brushes.active_bg, None);
-                    }
-                    active_span = Some(((x0f - left_flare).max(0.0), x1f + tab_r_flare));
-                } else if is_tab_hover {
-                    let inset_x = 3.5 * scale_f;
-                    let inset_y = 4.0 * scale_f;
-                    let rr = D2D1_ROUNDED_RECT {
-                        rect: rect_f(
-                            x0f + inset_x,
-                            inset_y,
-                            (x1f - inset_x).max(x0f + inset_x + 1.0),
-                            (strip_hf - inset_y).max(inset_y + 1.0),
-                        ),
-                        radiusX: 7.0 * scale_f,
-                        radiusY: 7.0 * scale_f,
-                    };
-                    rt.FillRoundedRectangle(&rr, &brushes.hover_pill);
-                } else if is_detached {
-                    let inset_x = 3.5 * scale_f;
-                    let inset_y = 4.0 * scale_f;
-                    let rr = D2D1_ROUNDED_RECT {
-                        rect: rect_f(
-                            x0f + inset_x,
-                            inset_y,
-                            (x1f - inset_x).max(x0f + inset_x + 1.0),
-                            (strip_hf - inset_y).max(inset_y + 1.0),
-                        ),
-                        radiusX: 7.0 * scale_f,
-                        radiusY: 7.0 * scale_f,
-                    };
-                    rt.FillRoundedRectangle(&rr, &brushes.detached_bg);
-                }
+            // Subtle vertical divider between inactive, non-hovered adjacent tabs.
+            let next_hovered = hover == Hit::Tab(i + 1) || hover == Hit::TabClose(i + 1);
+            if !is_active && active != Some(i + 1) && !is_tab_hover && !next_hovered {
+                let div_x = x1f - 0.5;
+                let inset = 9.0 * scale_f;
+                rt.DrawLine(
+                    pt(div_x, inset),
+                    pt(div_x, (strip_hf - inset).max(inset)),
+                    &brushes.divider,
+                    1.0,
+                    None,
+                );
+            }
 
-                // Subtle vertical divider between inactive, non-hovered adjacent tabs.
-                let next_hovered =
-                    self.hover == Hit::Tab(i + 1) || self.hover == Hit::TabClose(i + 1);
-                if !is_active && active != Some(i + 1) && !is_tab_hover && !next_hovered {
-                    let div_x = x1f - 0.5;
-                    let inset = 9.0 * scale_f;
+            // App favicon badge (mini rounded square with W / X / P).
+            let badge_x0 = x0f + badge_left_pad;
+            let badge_y0 = tab_cy - badge_size * 0.5;
+            let badge_rect = rect_f(
+                badge_x0,
+                badge_y0,
+                badge_x0 + badge_size,
+                badge_y0 + badge_size,
+            );
+            let badge_brush = if is_detached {
+                &brushes.badge_detached
+            } else {
+                &brushes.accent
+            };
+            rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: badge_rect,
+                    radiusX: 3.5 * scale_f,
+                    radiusY: 3.5 * scale_f,
+                },
+                badge_brush,
+            );
+            rt.DrawText(
+                &badge_letter,
+                badge_format,
+                &badge_rect,
+                &brushes.glyph_bright,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+
+            // Title text, clipped cleanly before the tab close button.
+            let text_left = badge_x0 + badge_size + badge_gap;
+            let text_right = ((x1 - close_w) as f32).max(text_left);
+            title_wide_buf.clear();
+            title_wide_buf.extend(title.encode_utf16());
+            let (text_brush, fmt) = if is_active {
+                (&brushes.text_active, active_format)
+            } else if is_detached {
+                (&brushes.text_detached, text_format)
+            } else {
+                (&brushes.text_inactive, text_format)
+            };
+            rt.DrawText(
+                title_wide_buf,
+                fmt,
+                &rect_f(text_left, top_margin, text_right, strip_hf),
+                text_brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+
+            // Tab close `x` centered in `[x1 - close_w, x1]` with circular hover.
+            let cx = (x1 - close_w) as f32 + close_w as f32 * 0.5;
+            if is_close_hover {
+                let r = 8.5 * scale_f;
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: pt(cx, tab_cy),
+                        radiusX: r,
+                        radiusY: r,
+                    },
+                    &brushes.close_circle_hover,
+                );
+            }
+            let close_brush = if is_detached {
+                &brushes.text_detached
+            } else if is_close_hover || is_active {
+                &brushes.text_active
+            } else {
+                &brushes.glyph
+            };
+            draw_cross(rt, cx, tab_cy, close_half, close_brush, stroke);
+        }
+
+        rt.PopAxisAlignedClip();
+
+        // `+` button right after the last tab with Chrome circular hover highlight.
+        let plus_cx = plus_left as f32 + btn as f32 * 0.5;
+        let plus_cy = tab_cy;
+        if hover == Hit::NewTab {
+            let r = 11.5 * scale_f;
+            rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: pt(plus_cx, plus_cy),
+                    radiusX: r,
+                    radiusY: r,
+                },
+                &brushes.btn_hover,
+            );
+        }
+        let plus_half = 5.0 * scale_f;
+        let plus_brush = if hover == Hit::NewTab {
+            &brushes.text_active
+        } else {
+            &brushes.glyph
+        };
+        rt.DrawLine(
+            pt(plus_cx - plus_half, plus_cy),
+            pt(plus_cx + plus_half, plus_cy),
+            plus_brush,
+            stroke,
+            None,
+        );
+        rt.DrawLine(
+            pt(plus_cx, plus_cy - plus_half),
+            pt(plus_cx, plus_cy + plus_half),
+            plus_brush,
+            stroke,
+            None,
+        );
+
+        // Three window buttons on the right: Minimize, Maximize/Restore, CloseGroup.
+        let min_left = strip_w - 3 * btn;
+        let max_left = strip_w - 2 * btn;
+        let close_left = strip_w - btn;
+        let icon_half = 4.6 * scale_f;
+        let btn_cy = strip_hf * 0.5;
+
+        // Minimize
+        let min_rect = rect_f(min_left as f32, 0.0, max_left as f32, strip_hf);
+        let min_brush = if hover == Hit::Minimize {
+            rt.FillRectangle(&min_rect, &brushes.btn_hover);
+            &brushes.text_active
+        } else {
+            &brushes.glyph
+        };
+        let min_cx = min_left as f32 + btn as f32 * 0.5;
+        rt.DrawLine(
+            pt(min_cx - icon_half, btn_cy),
+            pt(min_cx + icon_half, btn_cy),
+            min_brush,
+            stroke,
+            None,
+        );
+
+        // Maximize / Restore
+        let max_rect = rect_f(max_left as f32, 0.0, close_left as f32, strip_hf);
+        let max_brush = if hover == Hit::Maximize {
+            rt.FillRectangle(&max_rect, &brushes.btn_hover);
+            &brushes.text_active
+        } else {
+            &brushes.glyph
+        };
+        let max_cx = max_left as f32 + btn as f32 * 0.5;
+        if maximized {
+            let s = icon_half * 0.85;
+            let off = 2.0 * scale_f;
+            // Back square (top-right offset, only top & right edges visible)
+            rt.DrawLine(
+                pt(max_cx - s + off, btn_cy - s - off),
+                pt(max_cx + s + off, btn_cy - s - off),
+                max_brush,
+                stroke,
+                None,
+            );
+            rt.DrawLine(
+                pt(max_cx + s + off, btn_cy - s - off),
+                pt(max_cx + s + off, btn_cy + s - off),
+                max_brush,
+                stroke,
+                None,
+            );
+            // Front square
+            rt.DrawRectangle(
+                &rect_f(max_cx - s, btn_cy - s, max_cx + s, btn_cy + s),
+                max_brush,
+                stroke,
+                None,
+            );
+        } else {
+            rt.DrawRectangle(
+                &rect_f(
+                    max_cx - icon_half,
+                    btn_cy - icon_half,
+                    max_cx + icon_half,
+                    btn_cy + icon_half,
+                ),
+                max_brush,
+                stroke,
+                None,
+            );
+        }
+
+        // CloseGroup
+        let close_rect = rect_f(close_left as f32, 0.0, strip_w as f32, strip_hf);
+        let close_glyph_brush = if hover == Hit::CloseGroup {
+            rt.FillRectangle(&close_rect, &brushes.close_group_red);
+            &brushes.glyph_bright
+        } else {
+            &brushes.glyph
+        };
+        let close_cx = close_left as f32 + btn as f32 * 0.5;
+        draw_cross(rt, close_cx, btn_cy, icon_half, close_glyph_brush, stroke);
+
+        // Subtle bottom hairline ONLY outside the active tab so the active tab merges
+        // seamlessly into Word/Excel/PowerPoint's header bar below.
+        let sep_y = strip_hf - 0.5;
+        match active_span {
+            Some((ax0, ax1)) => {
+                if ax0 > 0.5 {
                     rt.DrawLine(
-                        pt(div_x, inset),
-                        pt(div_x, (strip_hf - inset).max(inset)),
-                        &brushes.divider,
+                        pt(0.0, sep_y),
+                        pt(ax0, sep_y),
+                        &brushes.bottom_hairline,
                         1.0,
                         None,
                     );
                 }
-
-                // App favicon badge (mini rounded square with W / X / P).
-                let badge_x0 = x0f + badge_left_pad;
-                let badge_y0 = tab_cy - badge_size * 0.5;
-                let badge_rect = rect_f(
-                    badge_x0,
-                    badge_y0,
-                    badge_x0 + badge_size,
-                    badge_y0 + badge_size,
-                );
-                let badge_brush = if is_detached {
-                    &brushes.badge_detached
-                } else {
-                    &brushes.accent
-                };
-                rt.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: badge_rect,
-                        radiusX: 3.5 * scale_f,
-                        radiusY: 3.5 * scale_f,
-                    },
-                    badge_brush,
-                );
-                rt.DrawText(
-                    &badge_letter,
-                    badge_format,
-                    &badge_rect,
-                    &brushes.glyph_bright,
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                    DWRITE_MEASURING_MODE_NATURAL,
-                );
-
-                // Title text, clipped cleanly before the tab close button.
-                let text_left = badge_x0 + badge_size + badge_gap;
-                let text_right = ((x1 - close_w) as f32).max(text_left);
-                let wide: Vec<u16> = title.encode_utf16().collect();
-                let (text_brush, fmt) = if is_active {
-                    (&brushes.text_active, active_format)
-                } else if is_detached {
-                    (&brushes.text_detached, text_format)
-                } else {
-                    (&brushes.text_inactive, text_format)
-                };
-                rt.DrawText(
-                    &wide,
-                    fmt,
-                    &rect_f(text_left, top_margin, text_right, strip_hf),
-                    text_brush,
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                    DWRITE_MEASURING_MODE_NATURAL,
-                );
-
-                // Tab close `x` centered in `[x1 - close_w, x1]` with circular hover.
-                let cx = (x1 - close_w) as f32 + close_w as f32 * 0.5;
-                if is_close_hover {
-                    let r = 8.5 * scale_f;
-                    rt.FillEllipse(
-                        &D2D1_ELLIPSE {
-                            point: pt(cx, tab_cy),
-                            radiusX: r,
-                            radiusY: r,
-                        },
-                        &brushes.close_circle_hover,
-                    );
-                }
-                let close_brush = if is_detached {
-                    &brushes.text_detached
-                } else if is_close_hover || is_active {
-                    &brushes.text_active
-                } else {
-                    &brushes.glyph
-                };
-                draw_cross(rt, cx, tab_cy, close_half, close_brush, stroke);
-            }
-
-            rt.PopAxisAlignedClip();
-
-            // `+` button right after the last tab with Chrome circular hover highlight.
-            let plus_cx = plus_left as f32 + btn as f32 * 0.5;
-            let plus_cy = tab_cy;
-            if self.hover == Hit::NewTab {
-                let r = 11.5 * scale_f;
-                rt.FillEllipse(
-                    &D2D1_ELLIPSE {
-                        point: pt(plus_cx, plus_cy),
-                        radiusX: r,
-                        radiusY: r,
-                    },
-                    &brushes.btn_hover,
-                );
-            }
-            let plus_half = 5.0 * scale_f;
-            let plus_brush = if self.hover == Hit::NewTab {
-                &brushes.text_active
-            } else {
-                &brushes.glyph
-            };
-            rt.DrawLine(
-                pt(plus_cx - plus_half, plus_cy),
-                pt(plus_cx + plus_half, plus_cy),
-                plus_brush,
-                stroke,
-                None,
-            );
-            rt.DrawLine(
-                pt(plus_cx, plus_cy - plus_half),
-                pt(plus_cx, plus_cy + plus_half),
-                plus_brush,
-                stroke,
-                None,
-            );
-
-            // Three window buttons on the right: Minimize, Maximize/Restore, CloseGroup.
-            let min_left = strip_w - 3 * btn;
-            let max_left = strip_w - 2 * btn;
-            let close_left = strip_w - btn;
-            let icon_half = 4.6 * scale_f;
-            let btn_cy = strip_hf * 0.5;
-
-            // Minimize
-            let min_rect = rect_f(min_left as f32, 0.0, max_left as f32, strip_hf);
-            let min_brush = if self.hover == Hit::Minimize {
-                rt.FillRectangle(&min_rect, &brushes.btn_hover);
-                &brushes.text_active
-            } else {
-                &brushes.glyph
-            };
-            let min_cx = min_left as f32 + btn as f32 * 0.5;
-            rt.DrawLine(
-                pt(min_cx - icon_half, btn_cy),
-                pt(min_cx + icon_half, btn_cy),
-                min_brush,
-                stroke,
-                None,
-            );
-
-            // Maximize / Restore
-            let max_rect = rect_f(max_left as f32, 0.0, close_left as f32, strip_hf);
-            let max_brush = if self.hover == Hit::Maximize {
-                rt.FillRectangle(&max_rect, &brushes.btn_hover);
-                &brushes.text_active
-            } else {
-                &brushes.glyph
-            };
-            let max_cx = max_left as f32 + btn as f32 * 0.5;
-            if maximized {
-                let s = icon_half * 0.85;
-                let off = 2.0 * scale_f;
-                // Back square (top-right offset, only top & right edges visible)
-                rt.DrawLine(
-                    pt(max_cx - s + off, btn_cy - s - off),
-                    pt(max_cx + s + off, btn_cy - s - off),
-                    max_brush,
-                    stroke,
-                    None,
-                );
-                rt.DrawLine(
-                    pt(max_cx + s + off, btn_cy - s - off),
-                    pt(max_cx + s + off, btn_cy + s - off),
-                    max_brush,
-                    stroke,
-                    None,
-                );
-                // Front square
-                rt.DrawRectangle(
-                    &rect_f(max_cx - s, btn_cy - s, max_cx + s, btn_cy + s),
-                    max_brush,
-                    stroke,
-                    None,
-                );
-            } else {
-                rt.DrawRectangle(
-                    &rect_f(
-                        max_cx - icon_half,
-                        btn_cy - icon_half,
-                        max_cx + icon_half,
-                        btn_cy + icon_half,
-                    ),
-                    max_brush,
-                    stroke,
-                    None,
-                );
-            }
-
-            // CloseGroup
-            let close_rect = rect_f(close_left as f32, 0.0, strip_w as f32, strip_hf);
-            let close_glyph_brush = if self.hover == Hit::CloseGroup {
-                rt.FillRectangle(&close_rect, &brushes.close_group_red);
-                &brushes.glyph_bright
-            } else {
-                &brushes.glyph
-            };
-            let close_cx = close_left as f32 + btn as f32 * 0.5;
-            draw_cross(rt, close_cx, btn_cy, icon_half, close_glyph_brush, stroke);
-
-            // Subtle bottom hairline ONLY outside the active tab so the active tab merges
-            // seamlessly into Word/Excel/PowerPoint's header bar below.
-            let sep_y = strip_hf - 0.5;
-            match active_span {
-                Some((ax0, ax1)) => {
-                    if ax0 > 0.5 {
-                        rt.DrawLine(
-                            pt(0.0, sep_y),
-                            pt(ax0, sep_y),
-                            &brushes.bottom_hairline,
-                            1.0,
-                            None,
-                        );
-                    }
-                    if ax1 < strip_w as f32 - 0.5 {
-                        rt.DrawLine(
-                            pt(ax1, sep_y),
-                            pt(strip_w as f32, sep_y),
-                            &brushes.bottom_hairline,
-                            1.0,
-                            None,
-                        );
-                    }
-                }
-                None => {
+                if ax1 < strip_w as f32 - 0.5 {
                     rt.DrawLine(
-                        pt(0.0, sep_y),
+                        pt(ax1, sep_y),
                         pt(strip_w as f32, sep_y),
                         &brushes.bottom_hairline,
                         1.0,
@@ -995,9 +1064,18 @@ impl TabStripRenderer {
                     );
                 }
             }
-
-            rt.EndDraw(None, None)
+            None => {
+                rt.DrawLine(
+                    pt(0.0, sep_y),
+                    pt(strip_w as f32, sep_y),
+                    &brushes.bottom_hairline,
+                    1.0,
+                    None,
+                );
+            }
         }
+
+        rt.EndDraw(None, None)
     }
 }
 
@@ -1118,5 +1196,16 @@ mod tests {
             ThemeMode::DarkGray
         );
         assert_eq!(theme_from_registry_values(None, Some(1)), ThemeMode::Light);
+    }
+
+    #[test]
+    fn shared_factories_are_reused_across_renderers_and_released_on_drop() {
+        let r1 = TabStripRenderer::new(AppKind::Word).expect("word renderer");
+        let r2 = TabStripRenderer::new(AppKind::Excel).expect("excel renderer");
+        assert!(Rc::ptr_eq(&r1.factories, &r2.factories));
+        drop(r1);
+        assert!(SHARED_FACTORIES.with(|slot| slot.borrow().upgrade().is_some()));
+        drop(r2);
+        assert!(SHARED_FACTORIES.with(|slot| slot.borrow().upgrade().is_none()));
     }
 }

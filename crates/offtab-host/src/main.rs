@@ -165,20 +165,19 @@ fn run_host(
 
     // In `--from-addin` mode, allow up to 15s for the launching add-in to connect on the pipe
     // so a stray invocation can never linger in the background (spec §4: 0 byte RAM).
+    // The 1s timer also serves as the periodic safety net for `prune_closed_tabs()` so high-rate
+    // UI messages (WM_MOUSEMOVE / WM_NCHITTEST / WM_PAINT) never scan Office windows.
     let startup_deadline = Instant::now() + Duration::from_secs(15);
-    let idle_timer_id = if from_addin {
-        // SAFETY: thread-owned timer (hwnd = None) delivering WM_TIMER every 1s.
-        unsafe { SetTimer(None, 0, 1000, None) }
-    } else {
-        0
-    };
+    // SAFETY: thread-owned timer (hwnd = None) delivering WM_TIMER every 1s.
+    let idle_timer_id = unsafe { SetTimer(None, 0, 1000, None) };
 
     let mut msg = MSG::default();
     // SAFETY: standard Win32 message loop for the host UI thread.
     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+        let is_timer = msg.message == WM_TIMER;
         if msg.message != watch::WM_APP_WATCH_WAKE
             && msg.message != ipc::WM_APP_IPC_WAKE
-            && msg.message != WM_TIMER
+            && !is_timer
         {
             unsafe {
                 let _ = TranslateMessage(&msg);
@@ -191,6 +190,9 @@ fn run_host(
         }
         for ev in ipc_rx.try_iter() {
             app.handle_ipc_event(ev);
+        }
+        if is_timer {
+            app.prune_closed_tabs();
         }
         let still_active = app.poll_frames();
         if from_addin {
@@ -212,6 +214,7 @@ fn run_host(
     // Release every adopted Office window cleanly before closing the pipe so add-in watchdogs
     // see healthy windows and do not trigger crash-recovery.
     app.release_all();
+    restore::clear_taskbar_cache();
     drop(ipc_server);
     Ok(())
 }
