@@ -2,11 +2,11 @@ use offtab_core::layout::Rect;
 use offtab_core::style::WindowStyles;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextW,
-    IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HWND_TOP,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE,
-    SW_SHOW, SW_SHOWNORMAL, WINDOWPLACEMENT, WM_CLOSE,
+    GetAncestor, GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
+    GetWindowTextW, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, GA_ROOTOWNER, GWL_EXSTYLE,
+    GWL_STYLE, GW_OWNER, HWND_TOP, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_SHOW, SW_SHOWNORMAL, WINDOWPLACEMENT, WM_CLOSE,
 };
 
 pub fn is_window(hwnd: HWND) -> bool {
@@ -47,11 +47,41 @@ pub fn is_zoomed(hwnd: HWND) -> bool {
 }
 
 pub fn owner_is_null(hwnd: HWND) -> bool {
+    owner_window(hwnd).is_none()
+}
+
+pub fn owner_window(hwnd: HWND) -> Option<HWND> {
     // SAFETY: read-only owner query; Err or null handle means no owner window.
     match unsafe { GetWindow(hwnd, GW_OWNER) } {
-        Ok(owner) => owner.0.is_null(),
-        Err(_) => true,
+        Ok(owner) if !owner.0.is_null() => Some(owner),
+        _ => None,
     }
+}
+
+pub fn root_owner(hwnd: HWND) -> Option<HWND> {
+    // SAFETY: read-only ancestor query on a window handle.
+    let root = unsafe { GetAncestor(hwnd, GA_ROOTOWNER) };
+    if root.0.is_null() || root == hwnd {
+        None
+    } else {
+        Some(root)
+    }
+}
+
+/// Places `hwnd` immediately behind `after` in Z-order without moving, resizing, or activating.
+pub fn place_behind(hwnd: HWND, after: HWND) {
+    // SAFETY: pure Z-order adjustment on live handles; never changes parent/owner.
+    let _ = unsafe {
+        SetWindowPos(
+            hwnd,
+            Some(after),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+    };
 }
 
 pub fn get_rect(hwnd: HWND) -> Option<Rect> {

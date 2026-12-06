@@ -5,6 +5,7 @@ mod nonclient;
 mod paths;
 mod render;
 mod restore;
+mod watch;
 mod win;
 
 use offtab_core::app::AppKind;
@@ -84,6 +85,9 @@ fn main() {
 }
 
 fn run_host(sandbox_only: bool, persisted: PersistedState) -> windows::core::Result<()> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let watch_handle = watch::install(tx)?;
+
     let mut app = App::new(sandbox_only, persisted);
     let adopted = app.adopt_existing()?;
     if adopted == 0 || !app.has_frames() {
@@ -94,15 +98,23 @@ fn run_host(sandbox_only: bool, persisted: PersistedState) -> windows::core::Res
     let mut msg = MSG::default();
     // SAFETY: standard Win32 message loop for the host UI thread.
     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
-        unsafe {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+        if msg.message != watch::WM_APP_WATCH_WAKE {
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        watch::clear_wake_flag();
+        for ev in rx.try_iter() {
+            app.handle_watch_event(ev);
         }
         if !app.poll_frames() {
             break;
         }
     }
 
+    // Unhook before releasing windows on exit so release changes do not feed back into hooks.
+    drop(watch_handle);
     // Release every adopted Office window cleanly before exiting so none are left headless.
     app.release_all();
     Ok(())

@@ -16,6 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::adopt;
 use crate::frame::{Frame, FrameMsg};
 use crate::paths;
+use crate::watch::WatchEvent;
 use crate::win;
 
 /// Connects `offtab_core::model::Model` with live `Frame` windows and Office document windows.
@@ -65,26 +66,13 @@ impl App {
 
         let mut adopted_total = 0usize;
         for (app, windows) in by_app {
-            let frame = Frame::create(app)?;
-            let dpi = frame.dpi();
-
-            let raw_rect = self
-                .persisted
-                .groups
-                .get(&app)
-                .map(|g| g.rect)
-                .unwrap_or_else(|| win::window::get_restore_rect(windows[0].0));
-            let mut group_rect = layout::clamp_to_monitors(raw_rect, &monitors);
-            let min_w = layout::scale(480, dpi);
-            let min_h = layout::scale(STRIP_HEIGHT_DIP + 240, dpi);
-            if group_rect.width() < min_w {
-                group_rect.right = group_rect.left + min_w;
+            if self.ensure_frame(app, windows[0].0, &monitors).is_err() {
+                continue;
             }
-            if group_rect.height() < min_h {
-                group_rect.bottom = group_rect.top + min_h;
-            }
-            group_rect = layout::clamp_to_monitors(group_rect, &monitors);
-            frame.set_geometry(group_rect);
+            let (group_rect, dpi) = match self.frames.get(&app) {
+                Some(f) => (f.rect().unwrap_or_default(), f.dpi()),
+                None => continue,
+            };
 
             let mut adopted_in_app = 0usize;
             for (hwnd, matched_path) in windows {
@@ -101,14 +89,324 @@ impl App {
             }
 
             if adopted_in_app > 0 {
-                frame.show();
-                self.frames.insert(app, frame);
+                if let Some(frame) = self.frames.get(&app) {
+                    frame.show();
+                }
                 self.sync_group(app);
                 adopted_total += adopted_in_app;
+            } else {
+                self.frames.remove(&app);
             }
         }
 
         Ok(adopted_total)
+    }
+
+    fn ensure_frame(
+        &mut self,
+        app: AppKind,
+        seed_hwnd: HWND,
+        monitors: &[layout::Rect],
+    ) -> windows::core::Result<()> {
+        if self.frames.contains_key(&app) {
+            return Ok(());
+        }
+        let frame = Frame::create(app)?;
+        let dpi = frame.dpi();
+
+        let raw_rect = self
+            .persisted
+            .groups
+            .get(&app)
+            .map(|g| g.rect)
+            .unwrap_or_else(|| win::window::get_restore_rect(seed_hwnd));
+        let mut group_rect = layout::clamp_to_monitors(raw_rect, monitors);
+        let min_w = layout::scale(480, dpi);
+        let min_h = layout::scale(STRIP_HEIGHT_DIP + 240, dpi);
+        if group_rect.width() < min_w {
+            group_rect.right = group_rect.left + min_w;
+        }
+        if group_rect.height() < min_h {
+            group_rect.bottom = group_rect.top + min_h;
+        }
+        group_rect = layout::clamp_to_monitors(group_rect, monitors);
+        frame.set_geometry(group_rect);
+        self.frames.insert(app, frame);
+        Ok(())
+    }
+
+    /// Handles a `WatchEvent` delivered by `watch::install` on the UI thread.
+    pub fn handle_watch_event(&mut self, ev: WatchEvent) {
+        match ev {
+            WatchEvent::Appeared(hwnd) => self.on_window_appeared(hwnd),
+            WatchEvent::Destroyed(hwnd) => self.remove_dead_hwnd(hwnd.0 as isize),
+            WatchEvent::Foreground(hwnd) => self.on_foreground(hwnd),
+            WatchEvent::Minimized(hwnd) => self.on_minimized(hwnd),
+            WatchEvent::Restored(hwnd) => self.on_restored(hwnd),
+            WatchEvent::Moved(hwnd) => self.on_moved(hwnd),
+        }
+    }
+
+    fn on_window_appeared(&mut self, hwnd: HWND) {
+        let raw = hwnd.0 as isize;
+        // Already tracked: refresh title (e.g. Save As rename) without duplicating (R18).
+        if let Some(app) = self.model.app_of(raw) {
+            if !win::window::is_window(hwnd) {
+                return;
+            }
+            let new_title = win::window::window_text(hwnd);
+            if !new_title.trim().is_empty() {
+                let mut changed = false;
+                if let Some(group) = self.model.group_mut(app) {
+                    if let Some(tab) = group.tabs.iter_mut().find(|t| t.hwnd == raw) {
+                        if tab.title != new_title {
+                            tab.title = new_title;
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    if let Some(frame) = self.frames.get(&app) {
+                        let active = self.model.group(app).and_then(|g| g.active);
+                        frame.set_tabs(self.model.display_titles(app), active);
+                        frame.redraw();
+                    }
+                }
+            }
+            return;
+        }
+
+        let Some(class) = win::window::window_class(hwnd) else {
+            return;
+        };
+        let Some(app) = AppKind::from_window_class(&class) else {
+            return;
+        };
+        let facts = win::discover::window_facts(hwnd);
+        if !filter::is_document_window(&facts) {
+            return;
+        }
+        let matched_path = if self.sandbox_only {
+            let sandbox_dir = paths::sandbox_dir().to_string_lossy().into_owned();
+            let sandbox_files = paths::sandbox_files();
+            let Some(path) =
+                filter::match_sandbox_path(&facts.title, app, &sandbox_files, &sandbox_dir)
+            else {
+                return;
+            };
+            Some(path)
+        } else {
+            None
+        };
+
+        let monitors = win::discover::display_monitors();
+        let created_new = !self.frames.contains_key(&app);
+        if self.ensure_frame(app, hwnd, &monitors).is_err() {
+            return;
+        }
+        let (group_rect, dpi) = match self.frames.get(&app) {
+            Some(f) => (f.rect().unwrap_or_default(), f.dpi()),
+            None => return,
+        };
+
+        match adopt::adopt(hwnd, app, group_rect, dpi, &mut self.persisted) {
+            Ok(mut tab) => {
+                tab.path = matched_path;
+                self.model.add(app, tab);
+                // Spec §7.2: newly opened document becomes the active tab.
+                self.model.activate(raw);
+                if created_new {
+                    if let Some(frame) = self.frames.get(&app) {
+                        frame.show();
+                    }
+                }
+                self.sync_group(app);
+            }
+            Err(e) => {
+                eprintln!("không nhận được cửa sổ mới HWND 0x{:X} ({e})", raw);
+                if created_new && self.model.group(app).is_none() {
+                    self.frames.remove(&app);
+                }
+            }
+        }
+    }
+
+    fn remove_dead_hwnd(&mut self, raw: isize) {
+        let Some(app) = self.model.app_of(raw) else {
+            return;
+        };
+        // Review Focus #1: never call set_styles on a destroyed handle.
+        self.model.remove(raw);
+        let before = self.persisted.orphans.len();
+        self.persisted.orphans.retain(|o| o.hwnd != raw);
+        if self.persisted.orphans.len() != before {
+            if let Err(e) = state::save(&paths::state_file(), &self.persisted) {
+                eprintln!("không lưu được trạng thái sau khi gỡ cửa sổ đã đóng ({e})");
+            }
+        }
+        if self.model.group(app).is_none() {
+            self.frames.remove(&app);
+        } else {
+            self.sync_group(app);
+        }
+    }
+
+    fn on_foreground(&mut self, hwnd: HWND) {
+        if self.frames.values().any(|f| f.hwnd() == hwnd) {
+            return;
+        }
+        if let Some((app, owner_hwnd)) = self.find_managed_owner(hwnd) {
+            let needs_switch = self
+                .model
+                .group(app)
+                .and_then(|g| g.active.and_then(|i| g.tabs.get(i)))
+                .map(|t| t.hwnd != owner_hwnd.0 as isize)
+                .unwrap_or(true);
+            if needs_switch && self.model.activate(owner_hwnd.0 as isize) {
+                self.sync_group(app);
+            }
+            if let Some(frame) = self.frames.get(&app) {
+                if !win::window::is_iconic(frame.hwnd()) {
+                    // Lift the tab strip right behind Word (above Chrome, below Word and its dialogs).
+                    win::window::place_behind(frame.hwnd(), owner_hwnd);
+                }
+            }
+            return;
+        }
+
+        // Foreground moved to another app (e.g. Chrome) or a Detached window: keep every frame
+        // tucked behind its own active doc so it never floats over Chrome, while preserving
+        // its taskbar button.
+        for (&app, frame) in &self.frames {
+            if win::window::is_iconic(frame.hwnd()) {
+                continue;
+            }
+            let active_doc = self
+                .model
+                .group(app)
+                .and_then(|g| g.active.and_then(|i| g.tabs.get(i)))
+                .filter(|t| t.state == TabState::Attached)
+                .map(|t| HWND(t.hwnd as *mut c_void));
+            if let Some(doc) = active_doc {
+                if win::window::is_window(doc) {
+                    win::window::place_behind(frame.hwnd(), doc);
+                }
+            }
+        }
+    }
+
+    fn on_minimized(&mut self, hwnd: HWND) {
+        let raw = hwnd.0 as isize;
+        let Some(app) = self.model.app_of(raw) else {
+            return;
+        };
+        let is_active_attached = self
+            .model
+            .group(app)
+            .and_then(|g| g.active.and_then(|i| g.tabs.get(i)))
+            .map(|t| t.hwnd == raw && t.state == TabState::Attached)
+            .unwrap_or(false);
+        if !is_active_attached {
+            return;
+        }
+        if let Some(frame) = self.frames.get(&app) {
+            if !win::window::is_iconic(frame.hwnd()) {
+                // SAFETY: live frame handle.
+                let _ = unsafe { ShowWindow(frame.hwnd(), SW_MINIMIZE) };
+            }
+        }
+    }
+
+    fn on_restored(&mut self, hwnd: HWND) {
+        let raw = hwnd.0 as isize;
+        let Some(app) = self.model.app_of(raw) else {
+            return;
+        };
+        let is_attached = self
+            .model
+            .tab(raw)
+            .map(|t| t.state == TabState::Attached)
+            .unwrap_or(false);
+        if !is_attached {
+            return;
+        }
+        if let Some(frame) = self.frames.get(&app) {
+            if win::window::is_iconic(frame.hwnd()) {
+                // SAFETY: live frame handle.
+                let _ = unsafe { ShowWindow(frame.hwnd(), SW_RESTORE) };
+            }
+        }
+        self.sync_group(app);
+    }
+
+    fn on_moved(&mut self, hwnd: HWND) {
+        let raw = hwnd.0 as isize;
+        let Some(app) = self.model.app_of(raw) else {
+            return;
+        };
+        let is_active_attached = self
+            .model
+            .group(app)
+            .and_then(|g| g.active.and_then(|i| g.tabs.get(i)))
+            .map(|t| t.hwnd == raw && t.state == TabState::Attached)
+            .unwrap_or(false);
+        if !is_active_attached {
+            return;
+        }
+        let Some(frame) = self.frames.get(&app) else {
+            return;
+        };
+        if win::window::is_iconic(frame.hwnd()) || win::window::is_iconic(hwnd) {
+            return;
+        }
+        let Some(frame_rect) = frame.rect() else {
+            return;
+        };
+        let expected = layout::document_rect(frame_rect, frame.dpi());
+        // Only reposition if Office actually drifted away from `expected` (avoids feedback loop).
+        if win::window::get_rect(hwnd) != Some(expected) {
+            win::window::set_rect_top(hwnd, expected);
+        }
+    }
+
+    /// Resolves whether `hwnd` is a managed `Attached` tab or a dialog owned by one.
+    fn find_managed_owner(&self, hwnd: HWND) -> Option<(AppKind, HWND)> {
+        let mut cur = hwnd;
+        for _ in 0..8 {
+            let raw = cur.0 as isize;
+            if let Some(app) = self.model.app_of(raw) {
+                if self
+                    .model
+                    .tab(raw)
+                    .map(|t| t.state == TabState::Attached)
+                    .unwrap_or(false)
+                {
+                    return Some((app, cur));
+                }
+            }
+            if let Some(owner) = win::window::owner_window(cur) {
+                if owner == cur {
+                    break;
+                }
+                cur = owner;
+            } else {
+                break;
+            }
+        }
+        if let Some(root) = win::window::root_owner(hwnd) {
+            let raw = root.0 as isize;
+            if let Some(app) = self.model.app_of(raw) {
+                if self
+                    .model
+                    .tab(raw)
+                    .map(|t| t.state == TabState::Attached)
+                    .unwrap_or(false)
+                {
+                    return Some((app, root));
+                }
+            }
+        }
+        None
     }
 
     pub fn has_frames(&self) -> bool {
@@ -436,5 +734,48 @@ mod tests {
         // Once the window is gone (!IsWindow), prune_closed_tabs drops the tab and group.
         app.prune_closed_tabs();
         assert!(app.model.group(AppKind::Word).is_none());
+    }
+
+    #[test]
+    fn destroyed_event_removes_tab_and_orphan_without_touching_dead_handle() {
+        let mut persisted = PersistedState::default();
+        persisted.orphans.push(state::Orphan {
+            hwnd: 123_456_789,
+            original: WindowStyles::default(),
+            original_rect: Rect::default(),
+        });
+        let mut app = App::new(true, persisted);
+        app.model.add(
+            AppKind::Word,
+            Tab {
+                hwnd: 123_456_789,
+                title: "Gone.docx - Word".into(),
+                path: None,
+                original: WindowStyles::default(),
+                original_rect: Rect::default(),
+                state: TabState::Attached,
+            },
+        );
+        app.handle_watch_event(WatchEvent::Destroyed(HWND(123_456_789 as *mut c_void)));
+        assert!(app.model.group(AppKind::Word).is_none());
+        assert!(app.persisted.orphans.is_empty());
+    }
+
+    #[test]
+    fn appeared_event_does_not_duplicate_existing_tab() {
+        let mut app = App::new(true, PersistedState::default());
+        app.model.add(
+            AppKind::Word,
+            Tab {
+                hwnd: 123_456_789,
+                title: "Existing.docx - Word".into(),
+                path: None,
+                original: WindowStyles::default(),
+                original_rect: Rect::default(),
+                state: TabState::Attached,
+            },
+        );
+        app.handle_watch_event(WatchEvent::Appeared(HWND(123_456_789 as *mut c_void)));
+        assert_eq!(app.model.group(AppKind::Word).unwrap().tabs.len(), 1);
     }
 }
