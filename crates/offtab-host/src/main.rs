@@ -1,6 +1,7 @@
 mod adopt;
 mod app;
 mod frame;
+mod nonclient;
 mod paths;
 mod render;
 mod restore;

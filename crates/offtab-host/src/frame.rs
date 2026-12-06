@@ -9,24 +9,27 @@ use offtab_core::layout::{self, Hit, Rect};
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromWindow, ScreenToClient,
-    HBRUSH, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
+    BeginPaint, ClientToScreen, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromWindow,
+    ScreenToClient, HBRUSH, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    TrackMouseEvent, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT,
+};
 use windows::Win32::UI::Shell::ExtractIconExW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, GetClientRect, GetWindowLongPtrW,
-    GetWindowRect, IsIconic, IsWindow, IsZoomed, LoadCursorW, LoadIconW, RegisterClassExW,
-    SendMessageW, SetWindowLongPtrW, SetWindowPos, ShowWindow, CREATESTRUCTW, CS_DBLCLKS,
-    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HICON, HTCAPTION, HTCLIENT, HWND_TOP, ICON_BIG,
-    ICON_SMALL, IDC_ARROW, IDI_APPLICATION, NCCALCSIZE_PARAMS, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY,
-    WM_NCHITTEST, WM_PAINT, WM_SETICON, WM_SIZE, WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_CLIPCHILDREN,
-    WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
+    IsIconic, IsWindow, IsZoomed, LoadCursorW, LoadIconW, RegisterClassExW, SendMessageW,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW,
+    GWLP_USERDATA, HICON, HTCLOSE, HTMAXBUTTON, HTMINBUTTON, HWND_TOP, ICON_BIG, ICON_SMALL,
+    IDC_ARROW, IDI_APPLICATION, NCCALCSIZE_PARAMS, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW,
+    WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
+    WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN,
+    WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_PAINT, WM_SETICON, WM_SIZE, WM_WINDOWPOSCHANGED,
+    WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
 };
 
 use crate::render::TabStripRenderer;
@@ -51,6 +54,8 @@ struct ViewState {
     active_doc: Option<HWND>,
     hover: Hit,
     tracking_leave: bool,
+    tracking_nc_leave: bool,
+    was_minimized: bool,
 }
 
 struct FrameInner {
@@ -77,6 +82,8 @@ impl Frame {
                 active_doc: None,
                 hover: Hit::Nothing,
                 tracking_leave: false,
+                tracking_nc_leave: false,
+                was_minimized: false,
             }),
             renderer: RefCell::new(None),
             queue: RefCell::new(VecDeque::new()),
@@ -154,15 +161,7 @@ impl Frame {
     }
 
     pub fn rect(&self) -> Option<Rect> {
-        let mut rc = RECT::default();
-        // SAFETY: valid out-pointer for this live frame window.
-        unsafe { GetWindowRect(self.hwnd, &mut rc) }.ok()?;
-        Some(Rect {
-            left: rc.left,
-            top: rc.top,
-            right: rc.right,
-            bottom: rc.bottom,
-        })
+        client_rect_screen(self.hwnd)
     }
 
     pub fn set_geometry(&self, r: Rect) {
@@ -196,7 +195,7 @@ impl Frame {
     }
 
     pub fn sync_active_doc(&self) {
-        sync_active_doc_for(self.hwnd, &self.inner);
+        sync_active_doc_for(self.hwnd, &self.inner, None);
     }
 
     pub fn show(&self) {
@@ -429,7 +428,36 @@ fn client_size(hwnd: HWND) -> (i32, i32) {
     }
 }
 
-fn sync_active_doc_for(frame_hwnd: HWND, inner: &FrameInner) {
+/// Screen-space bounds of the frame's client area. Because `WM_NCCALCSIZE` makes the
+/// client area cover the entire window when normal and `mi.rcWork` when maximized, this
+/// is exact in both states (avoiding Windows' 8px hidden maximized border inflation).
+pub(crate) fn client_rect_screen(hwnd: HWND) -> Option<Rect> {
+    let mut rc = RECT::default();
+    // SAFETY: valid out-pointer for this live frame handle.
+    unsafe { GetClientRect(hwnd, &mut rc) }.ok()?;
+    let mut tl = POINT {
+        x: rc.left,
+        y: rc.top,
+    };
+    let mut br = POINT {
+        x: rc.right,
+        y: rc.bottom,
+    };
+    // SAFETY: converts client-space corners to screen coordinates.
+    if !unsafe { ClientToScreen(hwnd, &mut tl).as_bool() }
+        || !unsafe { ClientToScreen(hwnd, &mut br).as_bool() }
+    {
+        return None;
+    }
+    Some(Rect {
+        left: tl.x,
+        top: tl.y,
+        right: br.x,
+        bottom: br.y,
+    })
+}
+
+fn sync_active_doc_for(frame_hwnd: HWND, inner: &FrameInner, dpi_override: Option<u32>) {
     // SAFETY: skip positioning when the frame is minimized (rect is off-screen).
     if unsafe { IsIconic(frame_hwnd).as_bool() } {
         return;
@@ -442,18 +470,10 @@ fn sync_active_doc_for(frame_hwnd: HWND, inner: &FrameInner) {
     if !unsafe { IsWindow(Some(doc)).as_bool() } {
         return;
     }
-    let mut rc = RECT::default();
-    // SAFETY: valid out-pointer.
-    if unsafe { GetWindowRect(frame_hwnd, &mut rc) }.is_err() {
+    let Some(frame_rect) = client_rect_screen(frame_hwnd) else {
         return;
-    }
-    let frame_rect = Rect {
-        left: rc.left,
-        top: rc.top,
-        right: rc.right,
-        bottom: rc.bottom,
     };
-    let dpi = window_dpi(frame_hwnd);
+    let dpi = dpi_override.unwrap_or_else(|| window_dpi(frame_hwnd));
     let doc_rect = layout::document_rect(frame_rect, dpi);
     // Placing `doc` at HWND_TOP with SWP_NOACTIVATE (and without SWP_NOOWNERZORDER) keeps
     // Word visible above the frame body while leaving any modal dialogs owned by Word on top.
@@ -523,20 +543,83 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
 
         WM_NCHITTEST => {
+            let tab_count = get_inner(hwnd)
+                .map(|inner| inner.view.borrow().titles.len())
+                .unwrap_or(0);
+            let (sx, sy) = lparam_xy(lparam);
+            let dpi = window_dpi(hwnd);
+            crate::nonclient::hit_test_nc(hwnd, POINT { x: sx, y: sy }, dpi, tab_count)
+        }
+
+        WM_NCLBUTTONDOWN => {
+            let ht = wparam.0 as u32;
+            let fmsg = match ht {
+                HTMINBUTTON => Some(FrameMsg::Minimize),
+                HTMAXBUTTON => Some(FrameMsg::ToggleMaximize),
+                HTCLOSE => Some(FrameMsg::CloseGroup),
+                _ => None,
+            };
+            if let Some(fmsg) = fmsg {
+                if let Some(inner) = get_inner(hwnd) {
+                    inner.queue.borrow_mut().push_back(fmsg);
+                }
+                // Do not forward HT*BUTTON clicks to DefWindowProcW, which would paint classic
+                // Win95/Aero ghost buttons over the Direct2D strip.
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        WM_NCMOUSEMOVE => {
+            let mut should_redraw = false;
+            let mut need_track = false;
             if let Some(inner) = get_inner(hwnd) {
                 let (sx, sy) = lparam_xy(lparam);
                 let mut pt = POINT { x: sx, y: sy };
-                // SAFETY: converts screen coordinates to client coordinates for `layout::hit_test`.
                 let _ = unsafe { ScreenToClient(hwnd, &mut pt) };
                 let (w, _) = client_size(hwnd);
                 let dpi = window_dpi(hwnd);
-                let tab_count = inner.view.borrow().titles.len();
-                let hit = layout::hit_test(w, tab_count, dpi, pt.x, pt.y);
-                if hit == Hit::Caption {
-                    return LRESULT(HTCAPTION as isize);
+                let mut view = inner.view.borrow_mut();
+                let hit = layout::hit_test(w, view.titles.len(), dpi, pt.x, pt.y);
+                if view.hover != hit {
+                    view.hover = hit;
+                    should_redraw = true;
+                }
+                if !view.tracking_nc_leave {
+                    view.tracking_nc_leave = true;
+                    need_track = true;
                 }
             }
-            LRESULT(HTCLIENT as isize)
+            if need_track {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE | TME_NONCLIENT,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                let _ = unsafe { TrackMouseEvent(&mut tme) };
+            }
+            if should_redraw {
+                let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+            }
+            // Forward to DefWindowProcW so Windows 11 Snap Layouts hover on HTMAXBUTTON works.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        WM_NCMOUSELEAVE => {
+            let mut should_redraw = false;
+            if let Some(inner) = get_inner(hwnd) {
+                let mut view = inner.view.borrow_mut();
+                view.tracking_nc_leave = false;
+                if matches!(view.hover, Hit::Minimize | Hit::Maximize | Hit::CloseGroup) {
+                    view.hover = Hit::Nothing;
+                    should_redraw = true;
+                }
+            }
+            if should_redraw {
+                let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+            }
+            LRESULT(0)
         }
 
         WM_ERASEBKGND => LRESULT(1),
@@ -562,18 +645,50 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
 
         WM_SIZE => {
+            let kind = wparam.0 as u32;
+            if let Some(inner) = get_inner(hwnd) {
+                if kind == SIZE_MINIMIZED {
+                    let doc = {
+                        let mut v = inner.view.borrow_mut();
+                        v.was_minimized = true;
+                        v.active_doc
+                    };
+                    if let Some(doc) = doc {
+                        if unsafe { IsWindow(Some(doc)).as_bool() } {
+                            let _ = unsafe { ShowWindow(doc, SW_HIDE) };
+                        }
+                    }
+                } else if kind == SIZE_RESTORED || kind == SIZE_MAXIMIZED {
+                    let doc_to_show = {
+                        let mut v = inner.view.borrow_mut();
+                        if v.was_minimized {
+                            v.was_minimized = false;
+                            v.active_doc
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(doc) = doc_to_show {
+                        if unsafe { IsWindow(Some(doc)).as_bool() } {
+                            let _ = unsafe { ShowWindow(doc, SW_SHOW) };
+                            sync_active_doc_for(hwnd, inner, None);
+                        }
+                    }
+                }
+            }
             let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
             LRESULT(0)
         }
 
         WM_WINDOWPOSCHANGED => {
             if let Some(inner) = get_inner(hwnd) {
-                sync_active_doc_for(hwnd, inner);
+                sync_active_doc_for(hwnd, inner, None);
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
 
         WM_DPICHANGED => {
+            let new_dpi = (wparam.0 & 0xFFFF) as u32;
             // SAFETY: lparam points to Windows' suggested RECT for the new monitor DPI.
             let suggested = unsafe { *(lparam.0 as *const RECT) };
             let _ = unsafe {
@@ -587,8 +702,62 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 )
             };
+            if let Some(inner) = get_inner(hwnd) {
+                sync_active_doc_for(hwnd, inner, Some(new_dpi.max(1)));
+            }
             let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
             LRESULT(0)
+        }
+
+        WM_DISPLAYCHANGE => {
+            if !unsafe { IsIconic(hwnd).as_bool() } {
+                if unsafe { IsZoomed(hwnd).as_bool() } {
+                    let _ = unsafe {
+                        SetWindowPos(
+                            hwnd,
+                            None,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE
+                                | SWP_NOSIZE
+                                | SWP_NOZORDER
+                                | SWP_NOACTIVATE
+                                | SWP_FRAMECHANGED,
+                        )
+                    };
+                    if let Some(inner) = get_inner(hwnd) {
+                        sync_active_doc_for(hwnd, inner, None);
+                    }
+                    let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+                } else {
+                    let monitors = crate::win::discover::display_monitors();
+                    if !monitors.is_empty() {
+                        if let Some(cur) = client_rect_screen(hwnd) {
+                            let clamped = layout::clamp_to_monitors(cur, &monitors);
+                            if clamped != cur {
+                                let _ = unsafe {
+                                    SetWindowPos(
+                                        hwnd,
+                                        None,
+                                        clamped.left,
+                                        clamped.top,
+                                        clamped.width().max(1),
+                                        clamped.height().max(1),
+                                        SWP_NOZORDER | SWP_NOACTIVATE,
+                                    )
+                                };
+                                if let Some(inner) = get_inner(hwnd) {
+                                    sync_active_doc_for(hwnd, inner, None);
+                                }
+                                let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+                            }
+                        }
+                    }
+                }
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
 
         WM_MOUSEMOVE => {

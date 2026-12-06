@@ -5,7 +5,7 @@ use offtab_core::app::AppKind;
 use offtab_core::filter;
 use offtab_core::layout::{self, STRIP_HEIGHT_DIP};
 use offtab_core::model::{Model, TabState};
-use offtab_core::state::PersistedState;
+use offtab_core::state::{self, PersistedState};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Shell::ShellExecuteW;
@@ -115,9 +115,10 @@ impl App {
         !self.frames.is_empty()
     }
 
-    /// Drains queued `FrameMsg`s from every live frame and dispatches them.
-    /// Returns `false` when no frames remain open.
+    /// Drains queued `FrameMsg`s from every live frame, prunes any tabs whose Office
+    /// window has closed, and dispatches user actions. Returns `false` when no frames remain.
     pub fn poll_frames(&mut self) -> bool {
+        self.prune_closed_tabs();
         let pending: Vec<(AppKind, Vec<FrameMsg>)> = self
             .frames
             .iter()
@@ -128,7 +129,55 @@ impl App {
                 self.handle(app, msg);
             }
         }
+        self.prune_closed_tabs();
         self.has_frames()
+    }
+
+    /// Removes tabs whose Office `HWND` is no longer a valid window, clears their orphan
+    /// records from `state.json`, and drops any app frame whose group became empty.
+    pub fn prune_closed_tabs(&mut self) {
+        let mut orphans_changed = false;
+        let mut modified_apps = Vec::new();
+
+        for app in self.model.apps() {
+            let dead: Vec<isize> = self
+                .model
+                .group(app)
+                .map(|g| {
+                    g.tabs
+                        .iter()
+                        .filter(|t| !win::window::is_window(HWND(t.hwnd as *mut c_void)))
+                        .map(|t| t.hwnd)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if dead.is_empty() {
+                continue;
+            }
+            for hwnd in dead {
+                self.model.remove(hwnd);
+                let before = self.persisted.orphans.len();
+                self.persisted.orphans.retain(|o| o.hwnd != hwnd);
+                if self.persisted.orphans.len() != before {
+                    orphans_changed = true;
+                }
+            }
+            modified_apps.push(app);
+        }
+
+        if orphans_changed {
+            if let Err(e) = state::save(&paths::state_file(), &self.persisted) {
+                eprintln!("không lưu được trạng thái sau khi dọn tab đã đóng ({e})");
+            }
+        }
+
+        for app in modified_apps {
+            if self.model.group(app).is_none() {
+                self.frames.remove(&app);
+            } else {
+                self.sync_group(app);
+            }
+        }
     }
 
     /// Handles a user interaction from one app's tab strip frame.
@@ -183,7 +232,29 @@ impl App {
                 }
             }
             FrameMsg::CloseGroup => {
-                self.release_group(app);
+                // Ask every tab in the group to close politely via WM_CLOSE in order.
+                // Never forcibly destroy the frame while documents remain open (e.g. if the
+                // user clicks Cancel on "Save changes?"). Once all tabs close, the group
+                // empties and its frame is removed.
+                let tabs: Vec<(isize, TabState)> = self
+                    .model
+                    .group(app)
+                    .map(|g| g.tabs.iter().map(|t| (t.hwnd, t.state)).collect())
+                    .unwrap_or_default();
+                if tabs.is_empty() {
+                    self.frames.remove(&app);
+                    return;
+                }
+                for (raw_hwnd, state) in tabs {
+                    let hwnd = HWND(raw_hwnd as *mut c_void);
+                    if !win::window::is_window(hwnd) {
+                        continue;
+                    }
+                    if state == TabState::Attached {
+                        win::window::show_window(hwnd);
+                    }
+                    adopt::request_close(hwnd);
+                }
             }
         }
     }
@@ -343,5 +414,27 @@ mod tests {
         assert_eq!(app.model.group(AppKind::Word).unwrap().active, Some(0));
         app.handle(AppKind::Word, FrameMsg::SelectTab(1));
         assert_eq!(app.model.group(AppKind::Word).unwrap().active, Some(1));
+    }
+
+    #[test]
+    fn close_group_does_not_drop_tabs_until_windows_actually_close_and_prune_clears_dead() {
+        let mut app = App::new(true, PersistedState::default());
+        app.model.add(
+            AppKind::Word,
+            Tab {
+                hwnd: 123_456_789, // odd fake handle -> IsWindow is false
+                title: "Dirty.docx - Word".into(),
+                path: None,
+                original: WindowStyles::default(),
+                original_rect: Rect::default(),
+                state: TabState::Attached,
+            },
+        );
+        app.handle(AppKind::Word, FrameMsg::CloseGroup);
+        // CloseGroup only posts WM_CLOSE; it does not immediately strip the model.
+        assert_eq!(app.model.group(AppKind::Word).unwrap().tabs.len(), 1);
+        // Once the window is gone (!IsWindow), prune_closed_tabs drops the tab and group.
+        app.prune_closed_tabs();
+        assert!(app.model.group(AppKind::Word).is_none());
     }
 }
