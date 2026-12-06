@@ -1076,13 +1076,28 @@ impl App {
             }
             FrameMsg::ToggleMaximize => {
                 if let Some(frame) = self.frames.get(&app) {
+                    let frame_hwnd = frame.hwnd();
                     // SAFETY: live frame handle.
-                    let cmd = if unsafe { IsZoomed(frame.hwnd()).as_bool() } {
+                    let cmd = if unsafe { IsZoomed(frame_hwnd).as_bool() } {
                         SW_RESTORE
                     } else {
                         SW_MAXIMIZE
                     };
-                    let _ = unsafe { ShowWindow(frame.hwnd(), cmd) };
+                    let _ = unsafe { ShowWindow(frame_hwnd, cmd) };
+                    // Return keyboard focus right back to the active Office document so the
+                    // user can keep typing immediately after maximizing or restoring.
+                    let active_doc = self
+                        .model
+                        .group(app)
+                        .and_then(|g| g.active.and_then(|i| g.tabs.get(i)))
+                        .filter(|t| t.state == TabState::Attached)
+                        .map(|t| HWND(t.hwnd as *mut c_void));
+                    if let Some(doc) = active_doc {
+                        if win::window::is_window(doc) {
+                            win::window::set_foreground(doc);
+                            win::window::place_behind(frame_hwnd, doc);
+                        }
+                    }
                 }
             }
             FrameMsg::CloseGroup => {

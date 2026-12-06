@@ -7,7 +7,7 @@ use offtab_core::model::{Tab, TabState};
 use offtab_core::state::{self, Orphan, PersistedState};
 use offtab_core::style::{self, WindowStyles};
 use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::WindowsAndMessaging::WS_MAXIMIZE;
+use windows::Win32::UI::WindowsAndMessaging::{WS_MAXIMIZE, WS_VISIBLE};
 
 use crate::paths;
 use crate::restore::taskbar_list;
@@ -114,14 +114,20 @@ pub fn release(tab: &Tab, state: &mut PersistedState) {
 pub fn release_recycled(tab: &Tab, state: &mut PersistedState) {
     let hwnd = HWND(tab.hwnd as *mut c_void);
     if is_window(hwnd) {
+        // Preserve the window's live WS_VISIBLE bit so we NEVER resurrect Word's hidden
+        // recycled pool window into a visible zombie window that blocks process exit.
+        let current = get_styles(hwnd);
         let clean = WindowStyles {
-            style: tab.original.style & !WS_MAXIMIZE.0,
+            style: (tab.original.style & !(WS_MAXIMIZE.0 | WS_VISIBLE.0))
+                | (current.style & WS_VISIBLE.0),
             ex_style: tab.original.ex_style,
         };
         set_styles(hwnd, clean);
-        if let Some(tb) = taskbar_list() {
-            // SAFETY: COM object initialized on this thread.
-            let _ = unsafe { tb.AddTab(hwnd) };
+        if current.style & WS_VISIBLE.0 != 0 {
+            if let Some(tb) = taskbar_list() {
+                // SAFETY: COM object initialized on this thread.
+                let _ = unsafe { tb.AddTab(hwnd) };
+            }
         }
     }
 

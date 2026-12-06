@@ -1199,6 +1199,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         if let Some(fmsg) = hit_to_msg(hit, false) {
                             inner.queue.borrow_mut().push_back(fmsg);
                         }
+                        inner.view.borrow_mut().hover = Hit::Nothing;
+                        invalidate_strip(hwnd, inner.hollow_body);
                     }
                 }
             }
@@ -1207,7 +1209,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
         WM_CAPTURECHANGED => {
             if let Some(inner) = get_inner(hwnd) {
-                inner.view.borrow_mut().pressed_hit = None;
+                let mut v = inner.view.borrow_mut();
+                v.pressed_hit = None;
+                if v.hover != Hit::Nothing {
+                    v.hover = Hit::Nothing;
+                    drop(v);
+                    invalidate_strip(hwnd, inner.hollow_body);
+                }
             }
             LRESULT(0)
         }
