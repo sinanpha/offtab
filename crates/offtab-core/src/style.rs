@@ -41,6 +41,12 @@ pub fn default_restored(current: WindowStyles) -> WindowStyles {
     }
 }
 
+/// True when a window has lost its caption or its resize frame, i.e. it looks
+/// like a window OffTab stripped. `--restore-all` only touches such windows.
+pub fn needs_restore(s: WindowStyles) -> bool {
+    s.style & WS_CAPTION == 0 || s.style & WS_THICKFRAME == 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -129,5 +135,13 @@ mod tests {
         ] {
             assert_ne!(r.style & bit, 0);
         }
+    }
+
+    #[test]
+    fn needs_restore_detects_a_stripped_window() {
+        let normal = typical_word_window();
+        let stripped = managed(normal);
+        assert!(!needs_restore(normal));
+        assert!(needs_restore(stripped));
     }
 }

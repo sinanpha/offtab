@@ -1,3 +1,3 @@
 [workspace]
-members = ["crates/offtab-core"]
+members = ["crates/offtab-core", "crates/offtab-host"]
 resolver = "2"
