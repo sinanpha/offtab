@@ -5,9 +5,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetAncestor, GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
     GetWindowTextW, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW,
     SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync,
-    GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HWND_TOP, SHOW_WINDOW_CMD, SWP_ASYNCWINDOWPOS,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WINDOWPLACEMENT, WM_CLOSE,
+    GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT, GW_OWNER, HWND_TOP, SHOW_WINDOW_CMD,
+    SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WINDOWPLACEMENT,
+    WM_CLOSE,
 };
 
 pub fn is_window(hwnd: HWND) -> bool {
@@ -70,7 +71,12 @@ pub fn root_owner(hwnd: HWND) -> Option<HWND> {
 }
 
 /// Places `hwnd` immediately behind `after` in Z-order without moving, resizing, or activating.
+/// Skips `SetWindowPos` entirely when `hwnd` is already directly behind `after`.
 pub fn place_behind(hwnd: HWND, after: HWND) {
+    // SAFETY: read-only Z-order neighbor check.
+    if unsafe { GetWindow(after, GW_HWNDNEXT) }.ok() == Some(hwnd) {
+        return;
+    }
     // SAFETY: pure Z-order adjustment on live handles; never changes parent/owner.
     let _ = unsafe {
         SetWindowPos(
@@ -165,10 +171,10 @@ pub fn hide_window_async(hwnd: HWND) {
 }
 
 /// Raises a live Office document window to the top of Z-order. When it is already visible
-/// at `r`, skips move/resize so Word/Excel never re-layouts or tears down its GPU surface.
+/// at `r`, uses asynchronous pure Z-order raise so switching never stalls on Office's UI thread.
 pub fn raise_and_position(hwnd: HWND, r: Rect, already_visible: bool, already_positioned: bool) {
     if already_visible && already_positioned {
-        // SAFETY: pure Z-order raise on a live handle; 0ms instant switch.
+        // SAFETY: async pure Z-order raise on a live handle; 0ms instant switch.
         let _ = unsafe {
             SetWindowPos(
                 hwnd,
@@ -177,7 +183,7 @@ pub fn raise_and_position(hwnd: HWND, r: Rect, already_visible: bool, already_po
                 0,
                 0,
                 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
             )
         };
         return;

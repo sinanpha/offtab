@@ -538,12 +538,11 @@ pub(crate) fn client_rect_screen(hwnd: HWND) -> Option<Rect> {
     })
 }
 
-fn frame_border_px(hwnd: HWND, hollow_body: bool, dpi: u32) -> i32 {
-    if !hollow_body || unsafe { IsZoomed(hwnd).as_bool() } {
-        0
-    } else {
-        layout::scale(layout::FRAME_BORDER_DIP, dpi)
-    }
+/// The document always spans the full width of the tab strip (no side/bottom inset) so the
+/// left and right edges of the strip and the Office window line up exactly, both maximized
+/// and restored. Resizing a restored group is done from the strip's edges and corners.
+fn frame_border_px(_hwnd: HWND, _hollow_body: bool, _dpi: u32) -> i32 {
+    0
 }
 
 fn invalidate_strip(hwnd: HWND, hollow_body: bool) {

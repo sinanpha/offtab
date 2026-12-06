@@ -108,6 +108,32 @@ pub fn release(tab: &Tab, state: &mut PersistedState) {
     }
 }
 
+/// Restores original frame styles on a hidden/recycled Office window WITHOUT showing it
+/// (`ShowWindow(SW_SHOW)` is intentionally omitted because Office closed the document and
+/// returned the `OpusApp` window to its internal hidden pool).
+pub fn release_recycled(tab: &Tab, state: &mut PersistedState) {
+    let hwnd = HWND(tab.hwnd as *mut c_void);
+    if is_window(hwnd) {
+        let clean = WindowStyles {
+            style: tab.original.style & !WS_MAXIMIZE.0,
+            ex_style: tab.original.ex_style,
+        };
+        set_styles(hwnd, clean);
+        if let Some(tb) = taskbar_list() {
+            // SAFETY: COM object initialized on this thread.
+            let _ = unsafe { tb.AddTab(hwnd) };
+        }
+    }
+
+    let before = state.orphans.len();
+    state.orphans.retain(|o| o.hwnd != tab.hwnd);
+    if state.orphans.len() != before {
+        if let Err(e) = state::save(&paths::state_file(), state) {
+            eprintln!("không lưu được trạng thái sau khi dọn cửa sổ tái sử dụng ({e})");
+        }
+    }
+}
+
 /// Shows, positions, and brings an adopted tab's Office window to the foreground.
 /// Unminimizes iconic windows (`SW_RESTORE`) and skips move/resize when already visible at
 /// `doc_rect` for instant 0ms tab switching. Never calls `SetFocus` / `AttachThreadInput`.

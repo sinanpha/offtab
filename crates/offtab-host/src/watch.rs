@@ -6,10 +6,10 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, PostThreadMessageW, EVENT_OBJECT_DESTROY, EVENT_OBJECT_LOCATIONCHANGE,
-    EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
-    EVENT_SYSTEM_MINIMIZESTART, OBJID_WINDOW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
-    WM_APP,
+    GetClassNameW, PostThreadMessageW, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
+    EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW,
+    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, OBJID_WINDOW,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
 };
 
 /// Posted to the host UI thread whenever a WinEvent is queued so `GetMessageW` returns
@@ -19,6 +19,7 @@ pub const WM_APP_WATCH_WAKE: u32 = WM_APP + 1;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum WatchEvent {
     Appeared(HWND),
+    Hidden(HWND),
     Destroyed(HWND),
     Foreground(HWND),
     Minimized(HWND),
@@ -86,7 +87,7 @@ pub fn install(tx: Sender<WatchEvent>) -> windows::core::Result<WatchHandle> {
         ),
         (
             EVENT_OBJECT_DESTROY,
-            EVENT_OBJECT_SHOW,
+            EVENT_OBJECT_HIDE,
             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
         ),
         (
@@ -157,6 +158,7 @@ pub(crate) fn should_accept_object(hwnd: HWND, id_object: i32, id_child: i32) ->
 pub(crate) fn classify_event(event: u32, hwnd: HWND) -> Option<WatchEvent> {
     match event {
         EVENT_OBJECT_SHOW | EVENT_OBJECT_NAMECHANGE => Some(WatchEvent::Appeared(hwnd)),
+        EVENT_OBJECT_HIDE => Some(WatchEvent::Hidden(hwnd)),
         EVENT_OBJECT_DESTROY => Some(WatchEvent::Destroyed(hwnd)),
         EVENT_SYSTEM_FOREGROUND => Some(WatchEvent::Foreground(hwnd)),
         EVENT_SYSTEM_MINIMIZESTART => Some(WatchEvent::Minimized(hwnd)),
@@ -189,6 +191,7 @@ unsafe extern "system" fn win_event_proc(
                 let accept = match event {
                     EVENT_SYSTEM_FOREGROUND => true,
                     EVENT_OBJECT_LOCATIONCHANGE
+                    | EVENT_OBJECT_HIDE
                     | EVENT_OBJECT_DESTROY
                     | EVENT_SYSTEM_MINIMIZESTART
                     | EVENT_SYSTEM_MINIMIZEEND => sink.tracked.contains(&raw),
@@ -245,6 +248,10 @@ mod tests {
         assert_eq!(
             classify_event(EVENT_OBJECT_NAMECHANGE, h),
             Some(WatchEvent::Appeared(h))
+        );
+        assert_eq!(
+            classify_event(EVENT_OBJECT_HIDE, h),
+            Some(WatchEvent::Hidden(h))
         );
         assert_eq!(
             classify_event(EVENT_OBJECT_DESTROY, h),

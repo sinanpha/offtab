@@ -202,13 +202,13 @@ impl App {
         let frame = Frame::create(app)?;
         let dpi = frame.dpi();
 
-        let (raw_rect, start_maximized) = match self.persisted.groups.get(&app) {
-            Some(g) => (g.rect, g.maximized),
-            None => (
-                win::window::get_restore_rect(seed_hwnd),
-                win::window::is_zoomed(seed_hwnd),
-            ),
+        // Default: the tab group always opens maximized (full work area). The remembered or
+        // seed rect is only used as the restore geometry and to pick the monitor.
+        let raw_rect = match self.persisted.groups.get(&app) {
+            Some(g) => g.rect,
+            None => win::window::get_restore_rect(seed_hwnd),
         };
+        let start_maximized = true;
         let mut group_rect = layout::clamp_to_monitors(raw_rect, monitors);
         let min_w = layout::scale(480, dpi);
         let min_h = layout::scale(STRIP_HEIGHT_DIP + 240, dpi);
@@ -233,6 +233,7 @@ impl App {
     pub fn handle_watch_event(&mut self, ev: WatchEvent) {
         match ev {
             WatchEvent::Appeared(hwnd) => self.on_window_appeared(hwnd),
+            WatchEvent::Hidden(hwnd) => self.on_window_hidden(hwnd),
             WatchEvent::Destroyed(hwnd) => self.remove_dead_hwnd(hwnd.0 as isize),
             WatchEvent::Foreground(hwnd) => self.on_foreground(hwnd),
             WatchEvent::Minimized(hwnd) => self.on_minimized(hwnd),
@@ -247,25 +248,29 @@ impl App {
         }
         let raw = hwnd.0 as isize;
         // Already tracked: refresh title ONLY (never steal focus or call SetWindowPos!).
+        // If Office renamed the window to bare "Word"/"Excel"/"PowerPoint" or empty, it just
+        // closed the document and recycled the window into its hidden pool -> remove tab immediately.
         if let Some(app) = self.model.app_of(raw) {
             if !win::window::is_window(hwnd) {
                 return;
             }
             let raw_title = win::window::window_text(hwnd);
-            if !raw_title.trim().is_empty() {
-                let mut changed = false;
-                if let Some(group) = self.model.group_mut(app) {
-                    if let Some(tab) = group.tabs.iter_mut().find(|t| t.hwnd == raw) {
-                        let cleaned = clean_tab_title(&raw_title, tab.path.as_deref(), app);
-                        if !cleaned.is_empty() && tab.title != cleaned {
-                            tab.title = cleaned;
-                            changed = true;
-                        }
+            if filter::is_bare_app_title(&raw_title) {
+                self.remove_recycled_hwnd(raw);
+                return;
+            }
+            let mut changed = false;
+            if let Some(group) = self.model.group_mut(app) {
+                if let Some(tab) = group.tabs.iter_mut().find(|t| t.hwnd == raw) {
+                    let cleaned = clean_tab_title(&raw_title, tab.path.as_deref(), app);
+                    if !cleaned.is_empty() && tab.title != cleaned {
+                        tab.title = cleaned;
+                        changed = true;
                     }
                 }
-                if changed {
-                    self.refresh_strip(app);
-                }
+            }
+            if changed {
+                self.refresh_strip(app);
             }
             return;
         }
@@ -333,6 +338,63 @@ impl App {
                     self.frames.remove(&app);
                 }
             }
+        }
+    }
+
+    fn on_window_hidden(&mut self, hwnd: HWND) {
+        let raw = hwnd.0 as isize;
+        if self.ppt_slideshow_windows.remove(&raw) {
+            self.reconcile_ppt_slideshow();
+            return;
+        }
+        let Some(app) = self.model.app_of(raw) else {
+            return;
+        };
+        // OffTab never hides the active document unless the Frame itself is minimized.
+        // If Office hides the active document (or any tab whose title became bare "Word"),
+        // Office closed that document and recycled the window into its internal pool.
+        let frame_open = self
+            .frames
+            .get(&app)
+            .is_some_and(|f| !win::window::is_iconic(f.hwnd()));
+        if !frame_open {
+            return;
+        }
+        let is_active_attached = self
+            .model
+            .group(app)
+            .and_then(|g| g.active.and_then(|i| g.tabs.get(i)))
+            .is_some_and(|t| t.hwnd == raw && t.state == TabState::Attached);
+        let title_is_bare = win::window::is_window(hwnd)
+            && filter::is_bare_app_title(&win::window::window_text(hwnd));
+        if is_active_attached || title_is_bare {
+            self.remove_recycled_hwnd(raw);
+        }
+    }
+
+    fn remove_recycled_hwnd(&mut self, raw: isize) {
+        let Some(app) = self.model.app_of(raw) else {
+            return;
+        };
+        let Some(tab) = self.model.remove(raw) else {
+            return;
+        };
+        self.last_moved_fix.remove(&raw);
+        if tab.state == TabState::Attached {
+            adopt::release_recycled(&tab, &mut self.persisted);
+        } else {
+            let before = self.persisted.orphans.len();
+            self.persisted.orphans.retain(|o| o.hwnd != raw);
+            if self.persisted.orphans.len() != before {
+                let _ = state::save(&paths::state_file(), &self.persisted);
+            }
+        }
+        self.update_watched_hwnds();
+        if self.model.group(app).is_none() || self.model.attached(app).next().is_none() {
+            self.persist_group_geometry(app);
+            self.frames.remove(&app);
+        } else {
+            self.sync_group(app);
         }
     }
 
@@ -719,6 +781,11 @@ impl App {
                 {
                     return;
                 }
+                if filter::is_bare_app_title(&title)
+                    && filter::is_bare_app_title(&win::window::window_text(hwnd))
+                {
+                    return;
+                }
                 if self.sandbox_only {
                     let sandbox_dir = paths::sandbox_dir().to_string_lossy().into_owned();
                     let ok = path
@@ -793,6 +860,10 @@ impl App {
                 title,
                 path,
             }) => {
+                if path.is_none() && filter::is_bare_app_title(&title) {
+                    self.remove_recycled_hwnd(raw);
+                    return;
+                }
                 if let Some(app) = self.model.app_of(raw) {
                     let mut changed = false;
                     if let Some(group) = self.model.group_mut(app) {
@@ -876,29 +947,48 @@ impl App {
         let mut modified_apps = Vec::new();
 
         for app in self.model.apps() {
-            let dead: Vec<isize> = self
+            let (dead, recycled): (Vec<isize>, Vec<isize>) = self
                 .model
                 .group(app)
                 .map(|g| {
-                    g.tabs
-                        .iter()
-                        .filter(|t| !win::window::is_window(HWND(t.hwnd as *mut c_void)))
-                        .map(|t| t.hwnd)
-                        .collect()
+                    let mut dead = Vec::new();
+                    let mut recycled = Vec::new();
+                    for t in &g.tabs {
+                        let h = HWND(t.hwnd as *mut c_void);
+                        if !win::window::is_window(h) {
+                            dead.push(t.hwnd);
+                        } else if t.state == TabState::Attached
+                            && filter::is_bare_app_title(&win::window::window_text(h))
+                        {
+                            recycled.push(t.hwnd);
+                        }
+                    }
+                    (dead, recycled)
                 })
                 .unwrap_or_default();
-            if dead.is_empty() {
+            if dead.is_empty() && recycled.is_empty() {
                 continue;
             }
             for hwnd in dead {
                 self.model.remove(hwnd);
+                self.last_moved_fix.remove(&hwnd);
                 let before = self.persisted.orphans.len();
                 self.persisted.orphans.retain(|o| o.hwnd != hwnd);
                 if self.persisted.orphans.len() != before {
                     orphans_changed = true;
                 }
             }
+            for hwnd in recycled {
+                if let Some(tab) = self.model.remove(hwnd) {
+                    self.last_moved_fix.remove(&hwnd);
+                    adopt::release_recycled(&tab, &mut self.persisted);
+                }
+            }
             modified_apps.push(app);
+        }
+
+        if !modified_apps.is_empty() {
+            self.update_watched_hwnds();
         }
 
         if orphans_changed {
@@ -1608,5 +1698,46 @@ mod tests {
         let tab = app.model.tab(123_456_789).unwrap();
         assert_eq!(tab.title, "Final.docx");
         assert_eq!(tab.path.as_deref(), Some(r"C:\Work\Final.docx"));
+    }
+
+    #[test]
+    fn ipc_bare_app_title_removes_recycled_ghost_tab() {
+        let mut app = App::new(false, PersistedState::default());
+        app.model.add(
+            AppKind::Word,
+            Tab {
+                hwnd: 1001,
+                title: "CV_giam_gia_Dong_Da".into(),
+                path: None,
+                original: WindowStyles::default(),
+                original_rect: Rect::default(),
+                state: TabState::Attached,
+            },
+        );
+        app.model.add(
+            AppKind::Word,
+            Tab {
+                hwnd: 1002,
+                title: "SPIKE_A".into(),
+                path: None,
+                original: WindowStyles::default(),
+                original_rect: Rect::default(),
+                state: TabState::Attached,
+            },
+        );
+        app.model.activate(1002);
+
+        // Word closes SPIKE_A and renames the recycled OpusApp window to bare "Word".
+        app.handle_ipc_event(IpcEvent::Client(ClientMsg::WindowTitleChanged {
+            hwnd: 1002,
+            title: "Word".into(),
+            path: None,
+        }));
+
+        assert!(app.model.tab(1002).is_none());
+        let g = app.model.group(AppKind::Word).unwrap();
+        assert_eq!(g.tabs.len(), 1);
+        assert_eq!(g.active, Some(0));
+        assert_eq!(g.tabs[0].hwnd, 1001);
     }
 }

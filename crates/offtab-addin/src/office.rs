@@ -2,6 +2,7 @@
 //! và Lưới an toàn lớp 1 (tự khôi phục style cửa sổ Office trong cùng tiến trình
 //! khi `offtab.exe` chết bất thường).
 
+use std::collections::HashSet;
 use std::ffi::{c_void, OsString};
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
@@ -10,6 +11,7 @@ use offtab_core::app::AppKind;
 use offtab_core::style::{default_restored, needs_restore, WindowStyles};
 use windows::core::{BOOL, BSTR, GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, MAX_PATH};
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
 use windows::Win32::System::Com::{IDispatch, DISPATCH_PROPERTYGET, DISPPARAMS};
 
 const LOCALE_USER_DEFAULT: u32 = 0x0400;
@@ -312,6 +314,117 @@ pub fn restore_current_process_windows(app: AppKind) -> usize {
 
 #[allow(dead_code)]
 fn _keep_pwstr_import(_: PWSTR) {}
+
+/// Removes Windows 11's rounded corners and 1px DWM border from Office document windows of
+/// this process while OffTab manages them (caption stripped), so their left/right edges sit
+/// flush and square under the tab strip. Reverts both attributes when a window is released.
+/// Must run inside the Office process: DWM only accepts these attributes from the owner process.
+pub struct DwmChrome {
+    app: AppKind,
+    flattened: HashSet<isize>,
+}
+
+const DWMWA_WINDOW_CORNER_PREFERENCE: i32 = 33;
+const DWMWA_BORDER_COLOR: i32 = 34;
+const DWMWCP_DEFAULT: u32 = 0;
+const DWMWCP_DONOTROUND: u32 = 1;
+const DWMWA_COLOR_DEFAULT: u32 = 0xFFFF_FFFF;
+const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
+
+fn set_dwm_u32(hwnd: HWND, attr: i32, value: u32) {
+    // SAFETY: `value` lives for the call; DWM copies the 4-byte attribute value.
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWINDOWATTRIBUTE(attr),
+            &value as *const u32 as *const c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
+}
+
+impl DwmChrome {
+    pub fn new(app: AppKind) -> Self {
+        Self {
+            app,
+            flattened: HashSet::new(),
+        }
+    }
+
+    /// Flattens newly managed windows and reverts released ones. Cheap enough for a 250ms tick.
+    pub fn sync(&mut self) {
+        struct Ctx {
+            pid: u32,
+            class_name: &'static str,
+            managed: Vec<isize>,
+        }
+
+        unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let ctx = &mut *(lparam.0 as *mut Ctx);
+            let mut win_pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut win_pid));
+            if win_pid != ctx.pid {
+                return BOOL(1);
+            }
+            let mut class_buf = [0u16; 64];
+            let len = GetClassNameW(hwnd, &mut class_buf) as usize;
+            if String::from_utf16_lossy(&class_buf[..len]) != ctx.class_name {
+                return BOOL(1);
+            }
+            let styles = WindowStyles {
+                style: GetWindowLongPtrW(hwnd, GWL_STYLE) as u32,
+                ex_style: GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32,
+            };
+            if needs_restore(styles) {
+                ctx.managed.push(hwnd.0 as isize);
+            }
+            BOOL(1)
+        }
+
+        let mut ctx = Ctx {
+            pid: unsafe { GetCurrentProcessId() },
+            class_name: self.app.window_class(),
+            managed: Vec::new(),
+        };
+        unsafe {
+            let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut Ctx as isize));
+        }
+
+        for &raw in &ctx.managed {
+            if self.flattened.insert(raw) {
+                let hwnd = HWND(raw as *mut c_void);
+                set_dwm_u32(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND);
+                set_dwm_u32(hwnd, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE);
+            }
+        }
+        let released: Vec<isize> = self
+            .flattened
+            .iter()
+            .copied()
+            .filter(|raw| !ctx.managed.contains(raw))
+            .collect();
+        for raw in released {
+            self.flattened.remove(&raw);
+            let hwnd = HWND(raw as *mut c_void);
+            if unsafe { IsWindow(Some(hwnd)).as_bool() } {
+                set_dwm_u32(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT);
+                set_dwm_u32(hwnd, DWMWA_BORDER_COLOR, DWMWA_COLOR_DEFAULT);
+            }
+        }
+    }
+}
+
+impl Drop for DwmChrome {
+    fn drop(&mut self) {
+        for raw in self.flattened.drain() {
+            let hwnd = HWND(raw as *mut c_void);
+            if unsafe { IsWindow(Some(hwnd)).as_bool() } {
+                set_dwm_u32(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT);
+                set_dwm_u32(hwnd, DWMWA_BORDER_COLOR, DWMWA_COLOR_DEFAULT);
+            }
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

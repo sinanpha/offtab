@@ -15,17 +15,27 @@ pub struct WindowFacts {
     pub low_integrity: bool,
 }
 
+/// Returns `true` when `title` is empty or just a bare Office application name
+/// (e.g. `"Word"`, `"Microsoft Word"`). Word sets this title when it closes a document
+/// and recycles the `OpusApp` window into its hidden internal pool.
+pub fn is_bare_app_title(title: &str) -> bool {
+    let t = title.trim();
+    if t.is_empty() {
+        return true;
+    }
+    AppKind::ALL.iter().any(|app| {
+        let name = app.display_name();
+        t.eq_ignore_ascii_case(name) || t.eq_ignore_ascii_case(&format!("Microsoft {name}"))
+    })
+}
+
 /// Returns `true` when the window looks like a real, editable Office document window
 /// (not a hidden internal frame, zero-sized helper, dialog, or Protected View sandbox).
 pub fn is_document_window(f: &WindowFacts) -> bool {
     if !f.visible || f.width <= 0 || f.height <= 0 || !f.owner_is_null || f.low_integrity {
         return false;
     }
-    let title = f.title.trim();
-    if title.is_empty() {
-        return false;
-    }
-    !AppKind::ALL.iter().any(|app| app.display_name() == title)
+    !is_bare_app_title(&f.title)
 }
 
 /// Extracts the document name (filename or stem) from an Office window title, stripping
@@ -212,13 +222,24 @@ mod tests {
 
     #[test]
     fn bare_app_name_title_is_rejected() {
-        for title in ["Word", "Excel", "PowerPoint", "   "] {
+        for title in [
+            "Word",
+            "Microsoft Word",
+            "Excel",
+            "Microsoft Excel",
+            "PowerPoint",
+            "Microsoft PowerPoint",
+            "   ",
+            "",
+        ] {
+            assert!(is_bare_app_title(title), "{title:?} must be bare");
             let f = WindowFacts {
                 title: title.into(),
                 ..real_doc()
             };
             assert!(!is_document_window(&f), "title {title:?} must be rejected");
         }
+        assert!(!is_bare_app_title("CV_giam_gia_Dong_Da - Word"));
     }
 
     #[test]

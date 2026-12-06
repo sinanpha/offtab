@@ -27,7 +27,7 @@ use windows::Win32::System::Threading::{
     CreateProcessW, GetCurrentProcessId, CREATE_NO_WINDOW, PROCESS_INFORMATION, STARTUPINFOW,
 };
 
-use crate::office::{restore_current_process_windows, OfficeWindowInfo};
+use crate::office::{restore_current_process_windows, DwmChrome, OfficeWindowInfo};
 
 enum WorkerCmd {
     Send(ClientMsg),
@@ -146,6 +146,9 @@ fn run_worker(
         }
     }
 
+    let mut dwm_chrome = DwmChrome::new(app);
+    dwm_chrome.sync();
+
     loop {
         match rx.recv_timeout(Duration::from_millis(250)) {
             Ok(WorkerCmd::Send(msg)) => {
@@ -153,6 +156,7 @@ fn run_worker(
                     restore_current_process_windows(app);
                     return;
                 }
+                dwm_chrome.sync();
             }
             Ok(WorkerCmd::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
                 let _ = write_frame(&mut pipe, &ClientMsg::Bye { pid });
@@ -164,6 +168,7 @@ fn run_worker(
                     restore_current_process_windows(app);
                     return;
                 }
+                dwm_chrome.sync();
             }
         }
     }
