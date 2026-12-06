@@ -218,6 +218,11 @@ impl Frame {
         self.redraw();
     }
 
+    pub fn hide(&self) {
+        // SAFETY: live window handle; hides the strip temporarily (e.g. PowerPoint slideshow).
+        let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+    }
+
     pub fn redraw(&self) {
         // SAFETY: live window handle; triggers WM_PAINT without GDI erase flash.
         let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
@@ -498,7 +503,7 @@ fn sync_active_doc_for(frame_hwnd: HWND, inner: &FrameInner, dpi_override: Optio
     let dpi = dpi_override.unwrap_or_else(|| window_dpi(frame_hwnd));
     let doc_rect = layout::document_rect(frame_rect, dpi);
     // Placing `doc` at HWND_TOP with SWP_NOACTIVATE (and without SWP_NOOWNERZORDER) keeps
-    // Word visible above the frame body while leaving any modal dialogs owned by Word on top.
+    // the Office window visible above the frame body while leaving owned modal dialogs on top.
     // SAFETY: live Office window handle; no SetParent/owner/AttachThreadInput.
     let _ = unsafe {
         SetWindowPos(

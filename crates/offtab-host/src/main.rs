@@ -22,7 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::app::App;
 use crate::frame::{Frame, FrameMsg};
 
-const USAGE: &str = "usage: offtab [--sandbox-only | --restore-all | --demo]";
+const USAGE: &str = "usage: offtab [--sandbox-only | --restore-all | --demo[=word|excel|ppt]]";
 
 fn main() {
     // SAFETY: plain process-wide setting, no pointers; must run before any window exists.
@@ -60,7 +60,25 @@ fn main() {
             }
         }
         [flag] if flag == "--demo" => {
-            if let Err(e) = run_demo() {
+            if let Err(e) = run_demo(AppKind::Word) {
+                eprintln!("lỗi chạy --demo ({e})");
+                std::process::exit(1);
+            }
+        }
+        [flag] if flag == "--demo=word" => {
+            if let Err(e) = run_demo(AppKind::Word) {
+                eprintln!("lỗi chạy --demo ({e})");
+                std::process::exit(1);
+            }
+        }
+        [flag] if flag == "--demo=excel" => {
+            if let Err(e) = run_demo(AppKind::Excel) {
+                eprintln!("lỗi chạy --demo ({e})");
+                std::process::exit(1);
+            }
+        }
+        [flag] if flag == "--demo=ppt" => {
+            if let Err(e) = run_demo(AppKind::PowerPoint) {
                 eprintln!("lỗi chạy --demo ({e})");
                 std::process::exit(1);
             }
@@ -120,8 +138,8 @@ fn run_host(sandbox_only: bool, persisted: PersistedState) -> windows::core::Res
     Ok(())
 }
 
-fn run_demo() -> windows::core::Result<()> {
-    let frame = Frame::create(AppKind::Word)?;
+fn run_demo(app: AppKind) -> windows::core::Result<()> {
+    let frame = Frame::create(app)?;
     let dpi = {
         // SAFETY: read-only DPI query on the live demo frame.
         let d = unsafe { GetDpiForWindow(frame.hwnd()) };
@@ -132,12 +150,33 @@ fn run_demo() -> windows::core::Result<()> {
         }
     };
 
-    let mut titles = vec![
-        "Bao cao.docx".to_string(),
-        "Hop dong.docx".to_string(),
-        "Phu luc.docx".to_string(),
-    ];
-    let mut detached = vec![false, false, false];
+    let (ext, mut titles) = match app {
+        AppKind::Word => (
+            "docx",
+            vec![
+                "Bao cao.docx".to_string(),
+                "Hop dong.docx".to_string(),
+                "Phu luc.docx".to_string(),
+            ],
+        ),
+        AppKind::Excel => (
+            "xlsx",
+            vec![
+                "DoanhThu.xlsx".to_string(),
+                "KPI.xlsx".to_string(),
+                "KeHoach.xlsx".to_string(),
+            ],
+        ),
+        AppKind::PowerPoint => (
+            "pptx",
+            vec![
+                "GioiThieu.pptx".to_string(),
+                "BaoCaoQuy.pptx".to_string(),
+                "TongKet.pptx".to_string(),
+            ],
+        ),
+    };
+    let mut detached = vec![false; titles.len()];
     let mut active: Option<usize> = Some(0);
     let mut next_doc = 1usize;
 
@@ -181,7 +220,7 @@ fn run_demo() -> windows::core::Result<()> {
                     }
                 }
                 FrameMsg::NewTab => {
-                    titles.push(format!("Tai lieu {next_doc}.docx"));
+                    titles.push(format!("Tai lieu {next_doc}.{ext}"));
                     detached.push(false);
                     next_doc += 1;
                     active = Some(titles.len() - 1);

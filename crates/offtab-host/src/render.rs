@@ -452,3 +452,18 @@ fn rect_f(left: f32, top: f32, right: f32, bottom: f32) -> D2D_RECT_F {
 fn pt(x: f32, y: f32) -> Vector2 {
     Vector2 { X: x, Y: y }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_office_app_has_a_distinct_accent_color() {
+        let w = accent_color(AppKind::Word);
+        let e = accent_color(AppKind::Excel);
+        let p = accent_color(AppKind::PowerPoint);
+        assert_ne!(w, e);
+        assert_ne!(e, p);
+        assert_ne!(w, p);
+    }
+}

@@ -19,12 +19,23 @@ use crate::paths;
 use crate::watch::WatchEvent;
 use crate::win;
 
+/// Win32 window class created by PowerPoint when running a full-screen Slide Show.
+pub(crate) const PPT_SLIDESHOW_CLASS: &str = "screenClass";
+
+pub(crate) fn is_ppt_slideshow_class(class: &str) -> bool {
+    class == PPT_SLIDESHOW_CLASS
+}
+
 /// Connects `offtab_core::model::Model` with live `Frame` windows and Office document windows.
 pub struct App {
     model: Model,
     frames: BTreeMap<AppKind, Frame>,
     persisted: PersistedState,
     sandbox_only: bool,
+    ppt_slideshow_windows: BTreeSet<isize>,
+    ppt_slideshow_suspended: bool,
+    ppt_suspended_hwnds: Vec<isize>,
+    ppt_suspended_active: Option<isize>,
 }
 
 impl App {
@@ -34,6 +45,10 @@ impl App {
             frames: BTreeMap::new(),
             persisted,
             sandbox_only,
+            ppt_slideshow_windows: BTreeSet::new(),
+            ppt_slideshow_suspended: false,
+            ppt_suspended_hwnds: Vec::new(),
+            ppt_suspended_active: None,
         }
     }
 
@@ -182,6 +197,9 @@ impl App {
     }
 
     fn on_window_appeared(&mut self, hwnd: HWND) {
+        if self.note_possible_slideshow_window(hwnd) {
+            return;
+        }
         let raw = hwnd.0 as isize;
         // Already tracked: refresh title (e.g. Save As rename) without duplicating (R18).
         if let Some(app) = self.model.app_of(raw) {
@@ -212,6 +230,9 @@ impl App {
         let Some(app) = AppKind::from_window_class(&class) else {
             return;
         };
+        if app == AppKind::PowerPoint && self.ppt_slideshow_suspended {
+            return;
+        }
         let facts = win::discover::window_facts(hwnd);
         if !filter::is_document_window(&facts) {
             return;
@@ -274,6 +295,10 @@ impl App {
     }
 
     fn remove_dead_hwnd(&mut self, raw: isize) {
+        if self.ppt_slideshow_windows.remove(&raw) {
+            self.reconcile_ppt_slideshow();
+            return;
+        }
         let Some(app) = self.model.app_of(raw) else {
             return;
         };
@@ -294,10 +319,18 @@ impl App {
     }
 
     fn on_foreground(&mut self, hwnd: HWND) {
+        if self.note_possible_slideshow_window(hwnd) {
+            return;
+        }
+        self.reconcile_ppt_slideshow();
+
         if self.frames.values().any(|f| f.hwnd() == hwnd) {
             return;
         }
         if let Some((app, owner_hwnd)) = self.find_managed_owner(hwnd) {
+            if app == AppKind::PowerPoint && self.ppt_slideshow_suspended {
+                return;
+            }
             let needs_switch = self
                 .model
                 .group(app)
@@ -309,7 +342,7 @@ impl App {
             }
             if let Some(frame) = self.frames.get(&app) {
                 if !win::window::is_iconic(frame.hwnd()) {
-                    // Lift the tab strip right behind Word (above Chrome, below Word and its dialogs).
+                    // Lift the tab strip right behind the Office window (and behind its dialogs).
                     win::window::place_behind(frame.hwnd(), owner_hwnd);
                 }
             }
@@ -317,9 +350,12 @@ impl App {
         }
 
         // Foreground moved to another app (e.g. Chrome) or a Detached window: keep every frame
-        // tucked behind its own active doc so it never floats over Chrome, while preserving
+        // tucked behind its own active doc so it never floats over other apps, while preserving
         // its taskbar button.
         for (&app, frame) in &self.frames {
+            if app == AppKind::PowerPoint && self.ppt_slideshow_suspended {
+                continue;
+            }
             if win::window::is_iconic(frame.hwnd()) {
                 continue;
             }
@@ -386,6 +422,9 @@ impl App {
         let Some(app) = self.model.app_of(raw) else {
             return;
         };
+        if app == AppKind::PowerPoint && self.ppt_slideshow_suspended {
+            return;
+        }
         let is_active_attached = self
             .model
             .group(app)
@@ -451,6 +490,127 @@ impl App {
         None
     }
 
+    fn note_possible_slideshow_window(&mut self, hwnd: HWND) -> bool {
+        if win::window::window_class(hwnd)
+            .as_deref()
+            .is_some_and(is_ppt_slideshow_class)
+            && win::window::is_visible(hwnd)
+        {
+            self.ppt_slideshow_windows.insert(hwnd.0 as isize);
+            self.suspend_powerpoint_for_slideshow();
+            return true;
+        }
+        false
+    }
+
+    fn reconcile_ppt_slideshow(&mut self) {
+        self.ppt_slideshow_windows.retain(|&raw| {
+            let h = HWND(raw as *mut c_void);
+            win::window::is_window(h) && win::window::is_visible(h)
+        });
+        if self.ppt_slideshow_windows.is_empty() && self.ppt_slideshow_suspended {
+            self.resume_powerpoint_after_slideshow();
+        }
+    }
+
+    /// Spec §9 / Task 13 Step 3: temporarily releases PowerPoint windows and hides the
+    /// PowerPoint tab strip during full-screen slide show, leaving Word and Excel untouched.
+    pub(crate) fn suspend_powerpoint_for_slideshow(&mut self) {
+        if self.ppt_slideshow_suspended {
+            return;
+        }
+        let attached: Vec<Tab> = self.model.attached(AppKind::PowerPoint).cloned().collect();
+        if attached.is_empty() {
+            return;
+        }
+        let prev_active = self
+            .model
+            .group(AppKind::PowerPoint)
+            .and_then(|g| g.active.and_then(|i| g.tabs.get(i)))
+            .map(|t| t.hwnd);
+
+        self.ppt_slideshow_suspended = true;
+        self.ppt_suspended_hwnds = attached.iter().map(|t| t.hwnd).collect();
+        self.ppt_suspended_active = prev_active;
+
+        if let Some(frame) = self.frames.get(&AppKind::PowerPoint) {
+            frame.set_active_doc(None);
+            frame.hide();
+        }
+        for tab in &attached {
+            adopt::release(tab, &mut self.persisted);
+        }
+    }
+
+    /// Re-adopts previously suspended PowerPoint windows and restores the PowerPoint tab strip
+    /// once full-screen slide show exits.
+    pub(crate) fn resume_powerpoint_after_slideshow(&mut self) {
+        if !self.ppt_slideshow_suspended {
+            return;
+        }
+        self.ppt_slideshow_suspended = false;
+        let suspended = std::mem::take(&mut self.ppt_suspended_hwnds);
+        let prev_active = self.ppt_suspended_active.take();
+
+        let live: Vec<HWND> = suspended
+            .into_iter()
+            .filter(|&raw| {
+                self.model
+                    .tab(raw)
+                    .map(|t| t.state == TabState::Attached)
+                    .unwrap_or(false)
+            })
+            .map(|raw| HWND(raw as *mut c_void))
+            .filter(|&h| win::window::is_window(h))
+            .collect();
+
+        if live.is_empty() {
+            if self.model.attached(AppKind::PowerPoint).next().is_none() {
+                self.frames.remove(&AppKind::PowerPoint);
+            }
+            return;
+        }
+
+        let monitors = win::discover::display_monitors();
+        if self
+            .ensure_frame(AppKind::PowerPoint, live[0], &monitors)
+            .is_err()
+        {
+            return;
+        }
+        let (group_rect, dpi) = match self.frames.get(&AppKind::PowerPoint) {
+            Some(f) => (f.rect().unwrap_or_default(), f.dpi()),
+            None => return,
+        };
+
+        for hwnd in live {
+            let raw = hwnd.0 as isize;
+            if let Ok(fresh) = adopt::adopt(
+                hwnd,
+                AppKind::PowerPoint,
+                group_rect,
+                dpi,
+                &mut self.persisted,
+            ) {
+                if let Some(group) = self.model.group_mut(AppKind::PowerPoint) {
+                    if let Some(tab) = group.tabs.iter_mut().find(|t| t.hwnd == raw) {
+                        tab.title = fresh.title;
+                        tab.original = fresh.original;
+                        tab.original_rect = fresh.original_rect;
+                    }
+                }
+            }
+        }
+
+        if let Some(active_hwnd) = prev_active {
+            self.model.activate(active_hwnd);
+        }
+        if let Some(frame) = self.frames.get(&AppKind::PowerPoint) {
+            frame.show();
+        }
+        self.sync_group(AppKind::PowerPoint);
+    }
+
     pub fn has_active_work(&self) -> bool {
         !self.frames.is_empty() || !self.model.apps().is_empty()
     }
@@ -477,6 +637,7 @@ impl App {
     /// Removes tabs whose Office `HWND` is no longer a valid window, clears their orphan
     /// records from `state.json`, and drops any app frame whose group became empty.
     pub fn prune_closed_tabs(&mut self) {
+        self.reconcile_ppt_slideshow();
         let mut orphans_changed = false;
         let mut modified_apps = Vec::new();
 
@@ -746,6 +907,14 @@ impl App {
 
     /// Releases every adopted Office window in `app`'s group and destroys its frame.
     pub fn release_group(&mut self, app: AppKind) {
+        let already_released_for_slideshow =
+            app == AppKind::PowerPoint && self.ppt_slideshow_suspended;
+        if already_released_for_slideshow {
+            self.ppt_slideshow_suspended = false;
+            self.ppt_suspended_hwnds.clear();
+            self.ppt_suspended_active = None;
+            self.ppt_slideshow_windows.clear();
+        }
         let hwnds: Vec<isize> = self
             .model
             .group(app)
@@ -753,7 +922,7 @@ impl App {
             .unwrap_or_default();
         for hwnd in hwnds {
             if let Some(tab) = self.model.remove(hwnd) {
-                if tab.state == TabState::Attached {
+                if tab.state == TabState::Attached && !already_released_for_slideshow {
                     adopt::release(&tab, &mut self.persisted);
                 }
             }
@@ -1023,5 +1192,85 @@ mod tests {
         let tab = app.model.tab(123_456_789).unwrap();
         assert_eq!(tab.state, TabState::Detached);
         assert!(app.persisted.orphans.is_empty());
+    }
+
+    #[test]
+    fn is_ppt_slideshow_class_matches_screen_class() {
+        assert!(is_ppt_slideshow_class("screenClass"));
+        assert!(!is_ppt_slideshow_class("PPTFrameClass"));
+        assert!(!is_ppt_slideshow_class(""));
+    }
+
+    #[test]
+    fn multi_app_groups_stay_isolated_across_word_excel_and_powerpoint() {
+        let mut app = App::new(true, PersistedState::default());
+        for (kind, hwnd, title) in [
+            (AppKind::Word, 101, "W1.docx - Word"),
+            (AppKind::Word, 103, "W2.docx - Word"),
+            (AppKind::Excel, 201, "E1.xlsx - Excel"),
+            (AppKind::Excel, 203, "E2.xlsx - Excel"),
+            (AppKind::PowerPoint, 301, "P1.pptx - PowerPoint"),
+        ] {
+            app.model.add(
+                kind,
+                Tab {
+                    hwnd,
+                    title: title.into(),
+                    path: None,
+                    original: WindowStyles::default(),
+                    original_rect: Rect::default(),
+                    state: TabState::Attached,
+                },
+            );
+        }
+
+        // Switching and detaching in Word must not disturb Excel or PowerPoint.
+        app.handle(AppKind::Word, FrameMsg::SelectTab(1));
+        assert_eq!(app.model.group(AppKind::Word).unwrap().active, Some(1));
+        assert_eq!(app.model.group(AppKind::Excel).unwrap().active, Some(0));
+        assert_eq!(
+            app.model.group(AppKind::PowerPoint).unwrap().active,
+            Some(0)
+        );
+        assert_eq!(
+            app.model.apps(),
+            vec![AppKind::Word, AppKind::Excel, AppKind::PowerPoint]
+        );
+    }
+
+    #[test]
+    fn ppt_slideshow_suspend_and_resume_preserves_other_apps() {
+        let mut app = App::new(true, PersistedState::default());
+        for (kind, hwnd, title) in [
+            (AppKind::Word, 101, "W1.docx - Word"),
+            (AppKind::Excel, 201, "E1.xlsx - Excel"),
+            (AppKind::PowerPoint, 301, "P1.pptx - PowerPoint"),
+        ] {
+            app.model.add(
+                kind,
+                Tab {
+                    hwnd,
+                    title: title.into(),
+                    path: None,
+                    original: WindowStyles::default(),
+                    original_rect: Rect::default(),
+                    state: TabState::Attached,
+                },
+            );
+        }
+
+        app.suspend_powerpoint_for_slideshow();
+        assert!(app.ppt_slideshow_suspended);
+        assert_eq!(app.ppt_suspended_hwnds, vec![301]);
+        assert_eq!(app.ppt_suspended_active, Some(301));
+        // Word and Excel groups stay completely untouched.
+        assert_eq!(app.model.group(AppKind::Word).unwrap().active, Some(0));
+        assert_eq!(app.model.group(AppKind::Excel).unwrap().active, Some(0));
+
+        app.resume_powerpoint_after_slideshow();
+        assert!(!app.ppt_slideshow_suspended);
+        assert!(app.ppt_suspended_hwnds.is_empty());
+        assert_eq!(app.model.group(AppKind::Word).unwrap().active, Some(0));
+        assert_eq!(app.model.group(AppKind::Excel).unwrap().active, Some(0));
     }
 }
