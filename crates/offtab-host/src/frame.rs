@@ -17,24 +17,25 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    TrackMouseEvent, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT,
+    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::Shell::ExtractIconExW;
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-    DestroyWindow, GetClientRect, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindow,
-    IsWindowVisible, IsZoomed, LoadCursorW, LoadIconW, RegisterClassExW, SendMessageW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync,
-    TrackPopupMenu, CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HICON,
-    HTCLOSE, HTMAXBUTTON, HTMINBUTTON, HWND_TOP, ICON_BIG, ICON_SMALL, IDC_ARROW, IDI_APPLICATION,
-    MF_STRING, NCCALCSIZE_PARAMS, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED,
-    SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, TPM_NONOTIFY, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, WINDOWPOS, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENTERSIZEMOVE,
-    WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_NCCALCSIZE,
-    WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE,
-    WM_PAINT, WM_RBUTTONUP, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WM_WINDOWPOSCHANGED,
-    WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
+    DestroyWindow, GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW,
+    GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+    LoadCursorW, LoadIconW, RegisterClassExW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, ShowWindowAsync, TrackPopupMenu, CREATESTRUCTW, CS_DBLCLKS,
+    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HICON, HTCLOSE, HTMAXBUTTON, HTMINBUTTON, HWND_TOP,
+    ICON_BIG, ICON_SMALL, IDC_ARROW, IDI_APPLICATION, MA_ACTIVATE, MA_NOACTIVATE, MF_STRING,
+    NCCALCSIZE_PARAMS, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED, SWP_ASYNCWINDOWPOS,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    WINDOWPOS, WM_CAPTURECHANGED, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENTERSIZEMOVE,
+    WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEACTIVATE,
+    WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN,
+    WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE,
+    WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
 };
 
 use crate::render::TabStripRenderer;
@@ -64,6 +65,7 @@ struct ViewState {
     active_doc: Option<HWND>,
     attached_docs: Vec<HWND>,
     hover: Hit,
+    pressed_hit: Option<Hit>,
     tracking_leave: bool,
     tracking_nc_leave: bool,
     was_minimized: bool,
@@ -103,6 +105,7 @@ impl Frame {
                 active_doc: None,
                 attached_docs: Vec::new(),
                 hover: Hit::Nothing,
+                pressed_hit: None,
                 tracking_leave: false,
                 tracking_nc_leave: false,
                 was_minimized: false,
@@ -282,6 +285,10 @@ impl Frame {
         invalidate_strip(self.hwnd, self.inner.hollow_body);
     }
 
+    pub fn has_pending_msgs(&self) -> bool {
+        !self.inner.queue.borrow().is_empty()
+    }
+
     pub fn drain_msgs(&self) -> Vec<FrameMsg> {
         self.inner.queue.borrow_mut().drain(..).collect()
     }
@@ -315,6 +322,28 @@ pub(crate) fn menu_cmd_to_msg(cmd: u32, index: usize) -> Option<FrameMsg> {
         CMD_REATTACH => Some(FrameMsg::Reattach(index)),
         _ => None,
     }
+}
+
+pub(crate) fn should_no_activate_on_click(hit: Hit, active_tab: Option<usize>) -> bool {
+    match hit {
+        Hit::TabClose(i) | Hit::Tab(i) => active_tab == Some(i),
+        Hit::NewTab | Hit::Minimize | Hit::Maximize | Hit::CloseGroup => true,
+        Hit::Caption | Hit::Nothing => false,
+    }
+}
+
+fn same_process(a: HWND, b: HWND) -> bool {
+    if a.0.is_null() || b.0.is_null() {
+        return false;
+    }
+    let mut pa = 0u32;
+    let mut pb = 0u32;
+    // SAFETY: read-only PID lookups on window handles.
+    unsafe {
+        GetWindowThreadProcessId(a, Some(&mut pa));
+        GetWindowThreadProcessId(b, Some(&mut pb));
+    }
+    pa != 0 && pa == pb
 }
 
 pub(crate) fn hit_to_msg(hit: Hit, middle_button: bool) -> Option<FrameMsg> {
@@ -1096,14 +1125,101 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
 
-        WM_LBUTTONDOWN | WM_MBUTTONDOWN => {
+        WM_MOUSEACTIVATE => {
+            // When Office ALREADY owns the foreground, avoid activating `Frame` on clicks to
+            // strip buttons (`×`, `+`, `—`, `□`) or the already-active tab. That prevents Word's
+            // title bar from flashing and lets modal dialogs ("Save your changes?") surface
+            // immediately with zero foreground bounce.
+            if let Some(inner) = get_inner(hwnd) {
+                let (active_doc, active_tab, tab_count) = {
+                    let v = inner.view.borrow();
+                    (v.active_doc, v.active, v.titles.len())
+                };
+                // SAFETY: read-only foreground window & cursor position queries.
+                let fg = unsafe { GetForegroundWindow() };
+                if active_doc.is_some_and(|doc| same_process(fg, doc)) {
+                    let mut pt = POINT::default();
+                    if unsafe { GetCursorPos(&mut pt).is_ok() }
+                        && unsafe { ScreenToClient(hwnd, &mut pt).as_bool() }
+                    {
+                        let (w, _) = client_size(hwnd);
+                        let dpi = window_dpi(hwnd);
+                        let hit = layout::hit_test(w, tab_count, dpi, pt.x, pt.y);
+                        if should_no_activate_on_click(hit, active_tab) {
+                            return LRESULT(MA_NOACTIVATE as isize);
+                        }
+                    }
+                }
+            }
+            LRESULT(MA_ACTIVATE as isize)
+        }
+
+        WM_LBUTTONDOWN => {
             if let Some(inner) = get_inner(hwnd) {
                 let (x, y) = lparam_xy(lparam);
                 let (w, _) = client_size(hwnd);
                 let dpi = window_dpi(hwnd);
                 let tab_count = inner.view.borrow().titles.len();
                 let hit = layout::hit_test(w, tab_count, dpi, x, y);
-                if let Some(fmsg) = hit_to_msg(hit, msg == WM_MBUTTONDOWN) {
+                match hit {
+                    Hit::Tab(i) => {
+                        inner.queue.borrow_mut().push_back(FrameMsg::SelectTab(i));
+                    }
+                    Hit::TabClose(_) | Hit::NewTab => {
+                        // Fire CloseTab / NewTab on mouse-up so releasing the mouse button
+                        // cannot steal focus from Word's "Save your changes?" modal dialog.
+                        inner.view.borrow_mut().pressed_hit = Some(hit);
+                        // SAFETY: capturing mouse on this live window until WM_LBUTTONUP.
+                        unsafe {
+                            SetCapture(hwnd);
+                        }
+                    }
+                    _ => {
+                        if let Some(fmsg) = hit_to_msg(hit, false) {
+                            inner.queue.borrow_mut().push_back(fmsg);
+                        }
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+
+        WM_LBUTTONUP => {
+            if let Some(inner) = get_inner(hwnd) {
+                let pressed = inner.view.borrow_mut().pressed_hit.take();
+                if let Some(pressed_hit) = pressed {
+                    // SAFETY: balanced ReleaseCapture after SetCapture in WM_LBUTTONDOWN.
+                    let _ = unsafe { ReleaseCapture() };
+                    let (x, y) = lparam_xy(lparam);
+                    let (w, _) = client_size(hwnd);
+                    let dpi = window_dpi(hwnd);
+                    let tab_count = inner.view.borrow().titles.len();
+                    let hit = layout::hit_test(w, tab_count, dpi, x, y);
+                    if hit == pressed_hit {
+                        if let Some(fmsg) = hit_to_msg(hit, false) {
+                            inner.queue.borrow_mut().push_back(fmsg);
+                        }
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+
+        WM_CAPTURECHANGED => {
+            if let Some(inner) = get_inner(hwnd) {
+                inner.view.borrow_mut().pressed_hit = None;
+            }
+            LRESULT(0)
+        }
+
+        WM_MBUTTONDOWN => {
+            if let Some(inner) = get_inner(hwnd) {
+                let (x, y) = lparam_xy(lparam);
+                let (w, _) = client_size(hwnd);
+                let dpi = window_dpi(hwnd);
+                let tab_count = inner.view.borrow().titles.len();
+                let hit = layout::hit_test(w, tab_count, dpi, x, y);
+                if let Some(fmsg) = hit_to_msg(hit, true) {
                     inner.queue.borrow_mut().push_back(fmsg);
                 }
             }
@@ -1242,5 +1358,19 @@ mod tests {
         );
         assert_eq!(menu_cmd_to_msg(0, 0), None);
         assert_eq!(menu_cmd_to_msg(99, 0), None);
+    }
+
+    #[test]
+    fn no_activate_applies_to_active_tab_and_buttons_but_not_inactive_tabs_or_caption() {
+        assert!(should_no_activate_on_click(Hit::TabClose(1), Some(1)));
+        assert!(should_no_activate_on_click(Hit::Tab(1), Some(1)));
+        assert!(should_no_activate_on_click(Hit::NewTab, Some(1)));
+        assert!(should_no_activate_on_click(Hit::Minimize, Some(1)));
+        assert!(should_no_activate_on_click(Hit::Maximize, Some(1)));
+        assert!(should_no_activate_on_click(Hit::CloseGroup, Some(1)));
+        assert!(!should_no_activate_on_click(Hit::Tab(0), Some(1)));
+        assert!(!should_no_activate_on_click(Hit::TabClose(0), Some(1)));
+        assert!(!should_no_activate_on_click(Hit::Caption, Some(1)));
+        assert!(!should_no_activate_on_click(Hit::Nothing, Some(1)));
     }
 }

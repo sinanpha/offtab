@@ -432,10 +432,13 @@ impl App {
         self.reconcile_ppt_slideshow();
 
         // When our Frame becomes foreground (e.g. clicking the Word/Excel/PPT taskbar button
-        // or clicking the tab strip), lift its active Office document immediately behind Frame
+        // or dragging the strip), lift its active Office document immediately behind Frame
         // so both rise together above other apps (Frame is hollow below the strip!).
+        // Skip when the frame already has a queued click (`SelectTab`/`CloseTab`), so we do
+        // not race with `poll_frames()` activating or closing the document.
         if let Some((&app, frame)) = self.frames.iter().find(|(_, f)| f.hwnd() == hwnd) {
-            if !(app == AppKind::PowerPoint && self.ppt_slideshow_suspended)
+            if !frame.has_pending_msgs()
+                && !(app == AppKind::PowerPoint && self.ppt_slideshow_suspended)
                 && !win::window::is_iconic(frame.hwnd())
             {
                 let active_doc = self
@@ -930,12 +933,16 @@ impl App {
             .iter()
             .map(|(&app, frame)| (app, frame.drain_msgs()))
             .collect();
+        let mut had_msgs = false;
         for (app, msgs) in pending {
             for msg in msgs {
+                had_msgs = true;
                 self.handle(app, msg);
             }
         }
-        self.prune_closed_tabs();
+        if had_msgs {
+            self.prune_closed_tabs();
+        }
         self.has_active_work()
     }
 
@@ -1034,18 +1041,28 @@ impl App {
             }
             FrameMsg::CloseTab(visual_index) => {
                 // Never remove the tab from `Model` here: Office may show "Save changes?"
-                // and the user may click Cancel. Removal happens on EVENT_OBJECT_DESTROY.
+                // and the user may click Cancel. Removal happens on HIDE/NAMECHANGE/DESTROY.
                 let active_idx = self.model.group(app).and_then(|g| g.active);
                 let target = self
                     .tab_at_visual_index(app, visual_index)
                     .map(|(model_idx, tab)| (tab.hwnd, tab.state, active_idx != Some(model_idx)));
                 if let Some((raw_hwnd, state, is_inactive)) = target {
-                    if state == TabState::Attached && is_inactive && self.model.activate(raw_hwnd) {
-                        // Make an inactive tab visible before WM_CLOSE so any save prompt
-                        // is visibly anchored to the right document.
-                        self.sync_group(app);
+                    let hwnd = HWND(raw_hwnd as *mut c_void);
+                    if state == TabState::Attached {
+                        if is_inactive && self.model.activate(raw_hwnd) {
+                            // Make an inactive tab visible and foreground before WM_CLOSE.
+                            self.sync_group(app);
+                        } else if win::window::is_window(hwnd) {
+                            // Always ensure Office owns foreground before WM_CLOSE so its
+                            // modal "Save your changes?" dialog pops up immediately instead
+                            // of flashing Word's title bar.
+                            if win::window::is_iconic(hwnd) {
+                                win::window::show_restore(hwnd);
+                            }
+                            win::window::set_foreground(hwnd);
+                        }
                     }
-                    adopt::request_close(HWND(raw_hwnd as *mut c_void));
+                    adopt::request_close(hwnd);
                 }
             }
             FrameMsg::NewTab => {
@@ -1082,12 +1099,31 @@ impl App {
                     self.frames.remove(&app);
                     return;
                 }
+                // Give foreground back to the active Office tab first so any modal
+                // "Save your changes?" dialog surfaces cleanly without title-bar flashing.
+                let active_hwnd = self
+                    .model
+                    .group(app)
+                    .and_then(|g| g.active.and_then(|i| g.tabs.get(i)))
+                    .filter(|t| t.state == TabState::Attached)
+                    .map(|t| HWND(t.hwnd as *mut c_void));
+                if let Some(active) = active_hwnd {
+                    if win::window::is_window(active) {
+                        if win::window::is_iconic(active) {
+                            win::window::show_restore(active);
+                        }
+                        if !win::window::is_visible(active) {
+                            win::window::show_window(active);
+                        }
+                        win::window::set_foreground(active);
+                    }
+                }
                 for (raw_hwnd, state) in tabs {
                     let hwnd = HWND(raw_hwnd as *mut c_void);
                     if !win::window::is_window(hwnd) {
                         continue;
                     }
-                    if state == TabState::Attached {
+                    if state == TabState::Attached && !win::window::is_visible(hwnd) {
                         win::window::show_window(hwnd);
                     }
                     adopt::request_close(hwnd);
