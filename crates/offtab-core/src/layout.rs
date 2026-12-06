@@ -355,9 +355,15 @@ mod tests {
     }
 
     #[test]
-    fn hit_test_with_zero_dpi_does_not_panic() {
-        // dpi 0 duoc coi nhu 1, nen ket qua giong dpi 1
-        assert_eq!(hit_test(1000, 3, 0, 20, 0), hit_test(1000, 3, 1, 20, 0));
+    fn scale_never_collapses_a_positive_dip_to_zero() {
+        // truoc khi sua: 120 * 0 / 96 = 0
+        assert_eq!(scale(TAB_MIN_W_DIP, 0), 1);
+    }
+
+    #[test]
+    fn tab_width_is_never_zero_so_hit_test_cannot_divide_by_zero() {
+        // truoc khi sua: tab_width tra ve 0 o dpi 0
+        assert!(tab_width(1000, 3, 0) >= 1);
     }
 
     #[test]
