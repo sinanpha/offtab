@@ -1,0 +1,105 @@
+use std::ffi::c_void;
+
+use offtab_core::app::AppKind;
+use offtab_core::layout::{self, Rect};
+use offtab_core::model::{Tab, TabState};
+use offtab_core::state::{self, Orphan, PersistedState};
+use offtab_core::style::{self, WindowStyles};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::WindowsAndMessaging::WS_MAXIMIZE;
+
+use crate::paths;
+use crate::restore::taskbar_list;
+use crate::win::window::{
+    get_restore_rect, get_styles, is_iconic, is_window, is_zoomed, set_rect, set_styles,
+    show_maximize, show_normal, show_window, window_text,
+};
+
+/// Adopts a top-level Office document window under the tab strip.
+///
+/// Order is a safety invariant (Review Focus #2): original styles and rect are persisted
+/// as an `Orphan` in `state.json` **before** any style or geometry change is applied, so a
+/// crash at any point still leaves a recoverable record. Never calls `SetParent`, never
+/// changes owner, and never calls `AttachThreadInput`.
+pub fn adopt(
+    hwnd: HWND,
+    _app: AppKind,
+    group_rect: Rect,
+    dpi: u32,
+    state: &mut PersistedState,
+) -> std::io::Result<Tab> {
+    let raw_hwnd = hwnd.0 as isize;
+    let original = get_styles(hwnd);
+    let original_rect = get_restore_rect(hwnd);
+    let title = window_text(hwnd);
+
+    // 1. Persist orphan record FIRST, before touching the window.
+    state.orphans.retain(|o| o.hwnd != raw_hwnd);
+    state.orphans.push(Orphan {
+        hwnd: raw_hwnd,
+        original,
+        original_rect,
+    });
+    state::save(&paths::state_file(), state)?;
+
+    // 2. If maximized or minimized, restore to normal state first so Windows releases
+    //    maximized bounds before we strip frame bits and position into `document_rect`.
+    if is_zoomed(hwnd) || is_iconic(hwnd) {
+        show_normal(hwnd);
+    }
+
+    // 3. Re-read current styles (without WS_MAXIMIZE/WS_MINIMIZE) before applying managed
+    //    styles so we never re-inject WS_MAXIMIZE into the restored window.
+    let current = get_styles(hwnd);
+    set_styles(hwnd, style::managed(current));
+
+    // 4. Position snugly below the tab strip.
+    let doc_rect = layout::document_rect(group_rect, dpi);
+    set_rect(hwnd, doc_rect);
+
+    // 5. Remove the Office window's own taskbar button (the frame owns the taskbar entry).
+    if let Some(tb) = taskbar_list() {
+        // SAFETY: COM object initialized on this thread.
+        let _ = unsafe { tb.DeleteTab(hwnd) };
+    }
+
+    Ok(Tab {
+        hwnd: raw_hwnd,
+        title,
+        path: None,
+        original,
+        original_rect,
+        state: TabState::Attached,
+    })
+}
+
+/// Releases a previously adopted Office document window back to a normal top-level window
+/// and removes its orphan record from `state.json` after restoration.
+pub fn release(tab: &Tab, state: &mut PersistedState) {
+    let hwnd = HWND(tab.hwnd as *mut c_void);
+    if is_window(hwnd) {
+        let was_maximized = tab.original.style & WS_MAXIMIZE.0 != 0;
+        if was_maximized {
+            let unmax = WindowStyles {
+                style: tab.original.style & !WS_MAXIMIZE.0,
+                ex_style: tab.original.ex_style,
+            };
+            set_styles(hwnd, unmax);
+            set_rect(hwnd, tab.original_rect);
+            show_maximize(hwnd);
+        } else {
+            set_styles(hwnd, tab.original);
+            set_rect(hwnd, tab.original_rect);
+            show_window(hwnd);
+        }
+        if let Some(tb) = taskbar_list() {
+            // SAFETY: COM object initialized on this thread.
+            let _ = unsafe { tb.AddTab(hwnd) };
+        }
+    }
+
+    state.orphans.retain(|o| o.hwnd != tab.hwnd);
+    if let Err(e) = state::save(&paths::state_file(), state) {
+        eprintln!("không lưu được trạng thái sau khi nhả cửa sổ ({e})");
+    }
+}

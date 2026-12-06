@@ -1,9 +1,11 @@
 use offtab_core::layout::Rect;
 use offtab_core::style::WindowStyles;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetWindowLongPtrW, IsWindow, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE,
-    GWL_STYLE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextW,
+    IsIconic, IsWindow, IsWindowVisible, IsZoomed, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    GWL_EXSTYLE, GWL_STYLE, GW_OWNER, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_SHOW, SW_SHOWNORMAL, WINDOWPLACEMENT,
 };
 
 pub fn is_window(hwnd: HWND) -> bool {
@@ -19,6 +21,90 @@ pub fn window_class(hwnd: HWND) -> Option<String> {
         return None;
     }
     Some(String::from_utf16_lossy(&buf[..n as usize]))
+}
+
+pub fn window_text(hwnd: HWND) -> String {
+    let mut buf = [0u16; 512];
+    // SAFETY: buffer is valid for its length; returns chars copied (0 if none).
+    let n = unsafe { GetWindowTextW(hwnd, &mut buf) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+pub fn is_visible(hwnd: HWND) -> bool {
+    // SAFETY: read-only visibility query.
+    unsafe { IsWindowVisible(hwnd).as_bool() }
+}
+
+pub fn is_iconic(hwnd: HWND) -> bool {
+    // SAFETY: read-only minimized state query.
+    unsafe { IsIconic(hwnd).as_bool() }
+}
+
+pub fn is_zoomed(hwnd: HWND) -> bool {
+    // SAFETY: read-only maximized state query.
+    unsafe { IsZoomed(hwnd).as_bool() }
+}
+
+pub fn owner_is_null(hwnd: HWND) -> bool {
+    // SAFETY: read-only owner query; Err or null handle means no owner window.
+    match unsafe { GetWindow(hwnd, GW_OWNER) } {
+        Ok(owner) => owner.0.is_null(),
+        Err(_) => true,
+    }
+}
+
+pub fn get_rect(hwnd: HWND) -> Option<Rect> {
+    let mut rc = RECT::default();
+    // SAFETY: valid out-pointer.
+    unsafe { GetWindowRect(hwnd, &mut rc) }.ok()?;
+    Some(Rect {
+        left: rc.left,
+        top: rc.top,
+        right: rc.right,
+        bottom: rc.bottom,
+    })
+}
+
+/// Returns the window's normal (restored) rect when minimized or maximized, or its
+/// current screen rect otherwise. Avoids recording `-32000,-32000` for minimized windows.
+pub fn get_restore_rect(hwnd: HWND) -> Rect {
+    if is_iconic(hwnd) || is_zoomed(hwnd) {
+        let mut wp = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: valid WINDOWPLACEMENT out-pointer with `length` initialized.
+        if unsafe { GetWindowPlacement(hwnd, &mut wp) }.is_ok() {
+            let r = wp.rcNormalPosition;
+            return Rect {
+                left: r.left,
+                top: r.top,
+                right: r.right,
+                bottom: r.bottom,
+            };
+        }
+    }
+    get_rect(hwnd).unwrap_or_default()
+}
+
+pub fn show_normal(hwnd: HWND) {
+    // SAFETY: standard window state change on a live handle.
+    let _ = unsafe { ShowWindow(hwnd, SW_SHOWNORMAL) };
+}
+
+pub fn show_maximize(hwnd: HWND) {
+    // SAFETY: standard window state change on a live handle.
+    let _ = unsafe { ShowWindow(hwnd, SW_MAXIMIZE) };
+}
+
+pub fn show_window(hwnd: HWND) {
+    // SAFETY: standard window state change on a live handle.
+    let _ = unsafe { ShowWindow(hwnd, SW_SHOW) };
+}
+
+pub fn hide_window(hwnd: HWND) {
+    // SAFETY: standard window state change on a live handle.
+    let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
 }
 
 pub fn get_styles(hwnd: HWND) -> WindowStyles {

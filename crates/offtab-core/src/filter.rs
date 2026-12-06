@@ -1,0 +1,296 @@
+//! Pure window-filtering logic: decides which Office top-level windows are real
+//! documents eligible for tabbing (Review Focus #5) and enforces `--sandbox-only`.
+//! No Win32 calls here so every rule is unit-tested.
+
+use crate::app::AppKind;
+
+/// Facts gathered from a top-level Office window before deciding whether to adopt it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct WindowFacts {
+    pub visible: bool,
+    pub width: i32,
+    pub height: i32,
+    pub title: String,
+    pub owner_is_null: bool,
+    pub low_integrity: bool,
+}
+
+/// Returns `true` when the window looks like a real, editable Office document window
+/// (not a hidden internal frame, zero-sized helper, dialog, or Protected View sandbox).
+pub fn is_document_window(f: &WindowFacts) -> bool {
+    if !f.visible || f.width <= 0 || f.height <= 0 || !f.owner_is_null || f.low_integrity {
+        return false;
+    }
+    let title = f.title.trim();
+    if title.is_empty() {
+        return false;
+    }
+    !AppKind::ALL.iter().any(|app| app.display_name() == title)
+}
+
+/// Extracts the document name (filename or stem) from an Office window title, stripping
+/// the trailing app name, Office status suffixes (Compatibility Mode, Read-Only, etc.),
+/// and multi-window `:N` suffixes.
+pub fn extract_document_name(title: &str, app: AppKind) -> Option<&str> {
+    let mut s = title.trim();
+    if s.is_empty() || AppKind::ALL.iter().any(|a| a.display_name() == s) {
+        return None;
+    }
+
+    // Strip trailing app name (e.g. " - Word", " - Microsoft Word").
+    let app_name = app.display_name();
+    if let Some(rest) = strip_dash_suffix(s, app_name) {
+        s = rest;
+    } else {
+        let ms_name = format!("Microsoft {app_name}");
+        if let Some(rest) = strip_dash_suffix(s, &ms_name) {
+            s = rest;
+        }
+    }
+
+    // Repeatedly strip known Office status suffixes.
+    const STATUS_SUFFIXES: [&str; 4] =
+        ["Compatibility Mode", "Read-Only", "Saved", "Protected View"];
+    loop {
+        let mut stripped = false;
+        for suffix in STATUS_SUFFIXES {
+            if let Some(rest) = strip_dash_suffix(s, suffix) {
+                s = rest;
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+
+    // Strip multi-window suffix like ":2" when Office opens a second view of one file.
+    if let Some((before, after)) = s.rsplit_once(':') {
+        if !after.is_empty() && after.bytes().all(|b| b.is_ascii_digit()) {
+            s = before.trim_end();
+        }
+    }
+
+    let s = s.trim();
+    if s.is_empty() || AppKind::ALL.iter().any(|a| a.display_name() == s) {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+fn strip_dash_suffix<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    let before_suffix = s.strip_suffix(suffix)?;
+    let before_spaces = before_suffix.trim_end();
+    let before_dash = before_spaces.strip_suffix('-')?;
+    Some(before_dash.trim_end())
+}
+
+/// Returns `true` when `path` is strictly inside `sandbox_dir` (case-insensitive on
+/// Windows, enforcing a directory boundary and rejecting `..` traversal).
+pub fn is_path_in_sandbox(path: &str, sandbox_dir: &str) -> bool {
+    let norm_path = path.replace('/', "\\");
+    let norm_dir = sandbox_dir.replace('/', "\\");
+    let norm_dir = norm_dir.trim_end_matches('\\');
+    if norm_path.is_empty() || norm_dir.is_empty() {
+        return false;
+    }
+    if norm_path.split('\\').any(|seg| seg == "..") {
+        return false;
+    }
+
+    let path_lc = norm_path.to_lowercase();
+    let dir_lc = norm_dir.to_lowercase();
+    if !path_lc.starts_with(&dir_lc) {
+        return false;
+    }
+    let rest = &path_lc[dir_lc.len()..];
+    match rest.strip_prefix('\\') {
+        Some(child) => !child.trim_matches('\\').is_empty(),
+        None => false,
+    }
+}
+
+/// Matches a window's title against the list of regular files currently inside
+/// `sandbox_dir`, returning the matched full path if found.
+pub fn match_sandbox_path(
+    title: &str,
+    app: AppKind,
+    sandbox_files: &[String],
+    sandbox_dir: &str,
+) -> Option<String> {
+    let doc_name = extract_document_name(title, app)?;
+    let doc_lc = doc_name.to_lowercase();
+
+    for full in sandbox_files {
+        if !is_path_in_sandbox(full, sandbox_dir) {
+            continue;
+        }
+        let file_name = full
+            .rsplit(|c| c == '\\' || c == '/')
+            .next()
+            .unwrap_or(full.as_str());
+        let file_lc = file_name.to_lowercase();
+        if file_lc == doc_lc {
+            return Some(full.clone());
+        }
+        if let Some((stem, _ext)) = file_lc.rsplit_once('.') {
+            if stem == doc_lc {
+                return Some(full.clone());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn real_doc() -> WindowFacts {
+        WindowFacts {
+            visible: true,
+            width: 1200,
+            height: 800,
+            title: "Bao cao.docx - Word".into(),
+            owner_is_null: true,
+            low_integrity: false,
+        }
+    }
+
+    #[test]
+    fn a_real_document_window_is_accepted() {
+        assert!(is_document_window(&real_doc()));
+    }
+
+    #[test]
+    fn words_hidden_internal_window_is_rejected() {
+        let f = WindowFacts {
+            visible: false,
+            ..real_doc()
+        };
+        assert!(!is_document_window(&f));
+    }
+
+    #[test]
+    fn a_zero_sized_window_is_rejected() {
+        let f = WindowFacts {
+            width: 0,
+            height: 0,
+            ..real_doc()
+        };
+        assert!(!is_document_window(&f));
+    }
+
+    #[test]
+    fn an_untitled_window_is_rejected() {
+        let f = WindowFacts {
+            title: String::new(),
+            ..real_doc()
+        };
+        assert!(!is_document_window(&f));
+    }
+
+    #[test]
+    fn an_owned_window_is_rejected_because_it_is_a_dialog() {
+        let f = WindowFacts {
+            owner_is_null: false,
+            ..real_doc()
+        };
+        assert!(!is_document_window(&f));
+    }
+
+    #[test]
+    fn a_protected_view_window_is_rejected() {
+        let f = WindowFacts {
+            low_integrity: true,
+            ..real_doc()
+        };
+        assert!(!is_document_window(&f));
+    }
+
+    #[test]
+    fn bare_app_name_title_is_rejected() {
+        for title in ["Word", "Excel", "PowerPoint", "   "] {
+            let f = WindowFacts {
+                title: title.into(),
+                ..real_doc()
+            };
+            assert!(!is_document_window(&f), "title {title:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn extract_document_name_handles_office_suffixes_and_window_numbers() {
+        assert_eq!(
+            extract_document_name("OFFTAB_SANDBOX_1.docx - Word", AppKind::Word),
+            Some("OFFTAB_SANDBOX_1.docx")
+        );
+        assert_eq!(
+            extract_document_name(
+                "OFFTAB_SANDBOX_1  -  Compatibility Mode - Word",
+                AppKind::Word
+            ),
+            Some("OFFTAB_SANDBOX_1")
+        );
+        assert_eq!(
+            extract_document_name("Budget.xlsx:2 - Read-Only - Excel", AppKind::Excel),
+            Some("Budget.xlsx")
+        );
+        assert_eq!(
+            extract_document_name("Deck - Saved - PowerPoint", AppKind::PowerPoint),
+            Some("Deck")
+        );
+        assert_eq!(extract_document_name("Word", AppKind::Word), None);
+        assert_eq!(extract_document_name("", AppKind::Word), None);
+    }
+
+    #[test]
+    fn is_path_in_sandbox_enforces_directory_boundary_and_rejects_traversal() {
+        let dir = r"C:\Users\N5\AppData\Local\OffTab\sandbox";
+        assert!(is_path_in_sandbox(
+            r"c:\users\n5\appdata\local\offtab\sandbox\OFFTAB_SANDBOX_1.docx",
+            dir
+        ));
+        assert!(is_path_in_sandbox(
+            "C:/Users/N5/AppData/Local/OffTab/sandbox/sub/a.docx",
+            dir
+        ));
+        assert!(!is_path_in_sandbox(
+            r"C:\Users\N5\AppData\Local\OffTab\sandbox2\a.docx",
+            dir
+        ));
+        assert!(!is_path_in_sandbox(
+            r"C:\Users\N5\AppData\Local\OffTab\sandbox\..\secret.docx",
+            dir
+        ));
+        assert!(!is_path_in_sandbox(dir, dir));
+    }
+
+    #[test]
+    fn match_sandbox_path_matches_stem_or_filename_and_ignores_real_docs() {
+        let dir = r"C:\Users\N5\AppData\Local\OffTab\sandbox";
+        let files = vec![
+            format!(r"{dir}\OFFTAB_SANDBOX_1.docx"),
+            format!(r"{dir}\OFFTAB_SANDBOX_2.docx"),
+        ];
+        assert_eq!(
+            match_sandbox_path(
+                "OFFTAB_SANDBOX_1 - Compatibility Mode - Word",
+                AppKind::Word,
+                &files,
+                dir
+            ),
+            Some(format!(r"{dir}\OFFTAB_SANDBOX_1.docx"))
+        );
+        assert_eq!(
+            match_sandbox_path("offtab_sandbox_2.docx - Word", AppKind::Word, &files, dir),
+            Some(format!(r"{dir}\OFFTAB_SANDBOX_2.docx"))
+        );
+        assert_eq!(
+            match_sandbox_path("CV_giam_gia_Dong_Da - Word", AppKind::Word, &files, dir),
+            None
+        );
+    }
+}

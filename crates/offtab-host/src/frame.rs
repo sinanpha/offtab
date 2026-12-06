@@ -19,13 +19,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TR
 use windows::Win32::UI::Shell::ExtractIconExW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, GetClientRect, GetWindowLongPtrW,
-    IsWindow, IsZoomed, LoadCursorW, LoadIconW, RegisterClassExW, SendMessageW, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA,
-    HICON, HTCAPTION, HTCLIENT, ICON_BIG, ICON_SMALL, IDC_ARROW, IDI_APPLICATION,
-    NCCALCSIZE_PARAMS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SW_SHOW, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE,
-    WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_SETICON, WM_SIZE,
-    WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
+    GetWindowRect, IsIconic, IsWindow, IsZoomed, LoadCursorW, LoadIconW, RegisterClassExW,
+    SendMessageW, SetWindowLongPtrW, SetWindowPos, ShowWindow, CREATESTRUCTW, CS_DBLCLKS,
+    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HICON, HTCAPTION, HTCLIENT, HWND_TOP, ICON_BIG,
+    ICON_SMALL, IDC_ARROW, IDI_APPLICATION, NCCALCSIZE_PARAMS, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY,
+    WM_NCHITTEST, WM_PAINT, WM_SETICON, WM_SIZE, WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_CLIPCHILDREN,
+    WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
 };
 
 use crate::render::TabStripRenderer;
@@ -47,6 +48,7 @@ pub enum FrameMsg {
 struct ViewState {
     titles: Vec<String>,
     active: Option<usize>,
+    active_doc: Option<HWND>,
     hover: Hit,
     tracking_leave: bool,
 }
@@ -72,6 +74,7 @@ impl Frame {
             view: RefCell::new(ViewState {
                 titles: Vec::new(),
                 active: None,
+                active_doc: None,
                 hover: Hit::Nothing,
                 tracking_leave: false,
             }),
@@ -167,6 +170,17 @@ impl Frame {
         let mut view = self.inner.view.borrow_mut();
         view.titles = titles;
         view.active = active;
+    }
+
+    /// Associates the currently active Office document window so `WM_WINDOWPOSCHANGED`
+    /// keeps it positioned under the strip and above the frame's body area.
+    pub fn set_active_doc(&self, doc: Option<HWND>) {
+        self.inner.view.borrow_mut().active_doc = doc;
+        self.sync_active_doc();
+    }
+
+    pub fn sync_active_doc(&self) {
+        sync_active_doc_for(self.hwnd, &self.inner);
     }
 
     pub fn show(&self) {
@@ -399,6 +413,48 @@ fn client_size(hwnd: HWND) -> (i32, i32) {
     }
 }
 
+fn sync_active_doc_for(frame_hwnd: HWND, inner: &FrameInner) {
+    // SAFETY: skip positioning when the frame is minimized (rect is off-screen).
+    if unsafe { IsIconic(frame_hwnd).as_bool() } {
+        return;
+    }
+    let doc = inner.view.borrow().active_doc;
+    let Some(doc) = doc else {
+        return;
+    };
+    // SAFETY: skip if the Office window has already closed.
+    if !unsafe { IsWindow(Some(doc)).as_bool() } {
+        return;
+    }
+    let mut rc = RECT::default();
+    // SAFETY: valid out-pointer.
+    if unsafe { GetWindowRect(frame_hwnd, &mut rc) }.is_err() {
+        return;
+    }
+    let frame_rect = Rect {
+        left: rc.left,
+        top: rc.top,
+        right: rc.right,
+        bottom: rc.bottom,
+    };
+    let dpi = window_dpi(frame_hwnd);
+    let doc_rect = layout::document_rect(frame_rect, dpi);
+    // Placing `doc` at HWND_TOP with SWP_NOACTIVATE (and without SWP_NOOWNERZORDER) keeps
+    // Word visible above the frame body while leaving any modal dialogs owned by Word on top.
+    // SAFETY: live Office window handle; no SetParent/owner/AttachThreadInput.
+    let _ = unsafe {
+        SetWindowPos(
+            doc,
+            Some(HWND_TOP),
+            doc_rect.left,
+            doc_rect.top,
+            doc_rect.width().max(1),
+            doc_rect.height().max(1),
+            SWP_NOACTIVATE,
+        )
+    };
+}
+
 fn lparam_xy(lparam: LPARAM) -> (i32, i32) {
     let x = (lparam.0 & 0xFFFF) as i16 as i32;
     let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
@@ -492,6 +548,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_SIZE => {
             let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
             LRESULT(0)
+        }
+
+        WM_WINDOWPOSCHANGED => {
+            if let Some(inner) = get_inner(hwnd) {
+                sync_active_doc_for(hwnd, inner);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
 
         WM_DPICHANGED => {

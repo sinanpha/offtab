@@ -115,7 +115,7 @@ pub fn restore_orphans(state: &mut PersistedState) -> Outcome {
     out
 }
 
-fn taskbar_list() -> Option<ITaskbarList> {
+pub(crate) fn taskbar_list() -> Option<ITaskbarList> {
     // SAFETY: called once on this thread before any other COM use. S_FALSE/mode mismatch is fine.
     let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
     // SAFETY: COM is initialized above; the CLSID/interface pair is valid.
