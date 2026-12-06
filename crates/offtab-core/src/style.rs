@@ -21,6 +21,7 @@ pub struct WindowStyles {
 const MANAGED_STYLE_STRIP: u32 = WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
 const MANAGED_EX_STRIP: u32 = WS_EX_APPWINDOW | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE;
 const RESTORED_STYLE_ADD: u32 = WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+const RESTORED_EX_ADD: u32 = WS_EX_WINDOWEDGE | WS_EX_APPWINDOW;
 
 /// Styles for a window OffTab manages: strips the frame bits. WS_POPUP and
 /// WS_SYSMENU are always kept (see the spike note in the tests).
@@ -35,7 +36,7 @@ pub fn managed(original: WindowStyles) -> WindowStyles {
 pub fn default_restored(current: WindowStyles) -> WindowStyles {
     WindowStyles {
         style: current.style | RESTORED_STYLE_ADD,
-        ex_style: current.ex_style | MANAGED_EX_STRIP,
+        ex_style: current.ex_style | RESTORED_EX_ADD,
     }
 }
 
@@ -81,6 +82,15 @@ mod tests {
         assert_eq!(m.ex_style & WS_EX_APPWINDOW, 0);
         assert_eq!(m.ex_style & WS_EX_WINDOWEDGE, 0);
         assert_eq!(m.ex_style & WS_EX_CLIENTEDGE, 0);
+    }
+
+    #[test]
+    fn default_restored_does_not_invent_a_client_edge() {
+        let m = managed(typical_word_window());
+        let r = default_restored(m);
+        assert_ne!(r.ex_style & WS_EX_WINDOWEDGE, 0);
+        assert_ne!(r.ex_style & WS_EX_APPWINDOW, 0);
+        assert_eq!(r.ex_style & WS_EX_CLIENTEDGE, 0);
     }
 
     #[test]
