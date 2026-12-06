@@ -22,16 +22,17 @@ fix loop, rồi review toàn nhánh ở cuối.
 | 8 | `filter.rs` + `adopt.rs` + `win/process.rs` + `--sandbox-only` | code xong (chờ kiểm tay Step 7–8 + bảng kiểm 7 mục trên Word thật) | `89deaff` |
 | 9 | `app.rs` — chuyển tab, đóng tab (`WM_CLOSE`), nút `+` | code xong (chờ kiểm tay Step 4–5 với 3 file sandbox) | `65c8a5c` |
 | 10 | `nonclient.rs` — thanh tiêu đề thay thế, Snap, thu nhỏ/khôi phục, DPI/màn hình | code xong + smoke test ĐẠT (chờ kiểm tay `--demo` & Word thật) | `124e6da` |
+| 11 | `watch.rs` — theo dõi vòng đời cửa sổ bằng `WinEventHook` | code xong (chờ kiểm tay Step 5–6 trên Word thật) | `d0e4f01` |
 
-85 test xanh (74 core + 11 host), `cargo fmt --check` sạch, `cargo check` xanh cả `x86_64` và `i686`, `cargo tree -p offtab-core` không kéo `windows`.
+89 test xanh (74 core + 15 host), `cargo fmt --check` sạch, `cargo check` xanh cả `x86_64` và `i686`, `cargo tree -p offtab-core` không kéo `windows`.
 
 Kết quả kiểm tay Task 3: [`docs/kiem-thu/task-3.md`](kiem-thu/task-3.md).
 
 ## Điểm tiếp tục
 
-**Task 11 (theo dõi vòng đời cửa sổ bằng `WinEventHook`: `watch.rs`, nhận cửa sổ mở mới, gỡ tab khi cửa sổ biến mất, ẩn/hiện thanh tab theo foreground kể cả khi mở hộp thoại modal của Office).**
+**Task 12 (tách cửa sổ ra khỏi nhóm và nhập lại: menu chuột phải `WM_RBUTTONUP`, tab mờ ở cuối thanh tab, nhớ theo đường dẫn trong `detached_paths`).**
 
-Còn lại: Task 11–13 (`WinEventHook`, tách/nhập lại, Excel + PowerPoint + build release hai bitness).
+Còn lại: Task 12–13 (tách/nhập lại, Excel + PowerPoint + build release hai bitness).
 
 ## Phán quyết đã ra (không có trong kế hoạch)
 
