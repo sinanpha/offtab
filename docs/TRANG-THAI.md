@@ -24,16 +24,19 @@ fix loop, rồi review toàn nhánh ở cuối.
 | 10 | `nonclient.rs` — thanh tiêu đề thay thế, Snap, thu nhỏ/khôi phục, DPI/màn hình | code xong + smoke test ĐẠT (chờ kiểm tay `--demo` & Word thật) | `124e6da` |
 | 11 | `watch.rs` — theo dõi vòng đời cửa sổ bằng `WinEventHook` | code xong (chờ kiểm tay Step 5–6 trên Word thật) | `d0e4f01` |
 | 12 | Tách và nhập lại (`WM_RBUTTONUP`, `detached_paths`, tab mờ) | code xong + smoke test `--demo` ĐẠT (chờ kiểm tay Step 5–6) | `3a80905` |
+| 13 | Excel & PowerPoint, tạm dừng khi trình chiếu, build release 2 bitness | code xong + **build release `x86_64` & `i686` ĐẠT** (chờ kiểm tay 3 app thật) | `2b01674` |
 
-93 test xanh (74 core + 19 host), `cargo fmt --check` sạch, `cargo check` xanh cả `x86_64` và `i686`, `cargo tree -p offtab-core` không kéo `windows`.
+97 test xanh (74 core + 23 host), `cargo fmt --check` sạch, `cargo build --release` xanh cả `x86_64` (545 KB) và `i686` (446 KB), `cargo tree -p offtab-core` không kéo `windows`, kiểm toán cấm API (`SetParent`, `GWLP_HWNDPARENT`, `AttachThreadInput`, `RegisterHotKey`, `WH_KEYBOARD_LL`, `TerminateProcess`, `WM_DESTROY`) sạch 0 dòng.
 
 Kết quả kiểm tay Task 3: [`docs/kiem-thu/task-3.md`](kiem-thu/task-3.md).
 
 ## Điểm tiếp tục
 
-**Task 13 (task cuối Kế hoạch 1: Excel & PowerPoint — kiểm tra không hard-code Word, xử lý PowerPoint trình chiếu toàn màn hình, build `--release` cả `x86_64-pc-windows-msvc` và `i686-pc-windows-msvc`).**
+**Toàn bộ mã Kế hoạch 1 (13 / 13 task, mốc 0–3) đã hoàn tất.**
 
-Còn lại: Task 13 (sau đó kiểm tay đầy đủ trên Word/Excel/PowerPoint thật với sandbox trước khi sang Kế hoạch 2).
+Việc cần làm tiếp theo trước khi viết **Kế hoạch 2 (COM add-in DLL + named pipe)**:
+1. Kiểm tay đầy đủ trên 3 ứng dụng Office thật bằng 6 file sandbox đã tạo sẵn trong `%LOCALAPPDATA%\OffTab\sandbox\` (`OFFTAB_SANDBOX_{1,2,3}.docx`, `OFFTAB_SANDBOX_{1,2}.xlsx`, `OFFTAB_SANDBOX_1.pptx`), chạy bảng kiểm 7 mục (Ctrl+H, F12, Ctrl+P, Insert Table, gõ tiếng Việt, đóng khi chưa lưu, `--restore-all`) + PowerPoint trình chiếu F5/Esc, ghi kết quả vào `docs/kiem-thu/`.
+2. Dùng thử thực tế vài ngày để chốt phần dán hướng C theo thiết kế §12, rồi mới mở Kế hoạch 2.
 
 ## Phán quyết đã ra (không có trong kế hoạch)
 
