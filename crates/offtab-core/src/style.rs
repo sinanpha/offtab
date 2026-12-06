@@ -144,4 +144,24 @@ mod tests {
         assert!(!needs_restore(normal));
         assert!(needs_restore(stripped));
     }
+
+    #[test]
+    fn needs_restore_is_true_when_only_the_caption_is_missing() {
+        let w = typical_word_window();
+        let s = WindowStyles {
+            style: w.style & !WS_CAPTION,
+            ..w
+        };
+        assert!(needs_restore(s));
+    }
+
+    #[test]
+    fn needs_restore_is_true_when_only_the_thick_frame_is_missing() {
+        let w = typical_word_window();
+        let s = WindowStyles {
+            style: w.style & !WS_THICKFRAME,
+            ..w
+        };
+        assert!(needs_restore(s));
+    }
 }

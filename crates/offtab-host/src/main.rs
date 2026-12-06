@@ -15,8 +15,12 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.as_slice() {
         [flag] if flag == "--restore-all" => {
-            let n = restore::restore_all();
-            println!("đã khôi phục {n} cửa sổ");
+            let out = restore::restore_all();
+            println!("đã khôi phục {} cửa sổ", out.restored);
+            if out.failed > 0 {
+                eprintln!("{} cửa sổ không khôi phục được", out.failed);
+                std::process::exit(1);
+            }
         }
         _ => {
             eprintln!("{USAGE}");

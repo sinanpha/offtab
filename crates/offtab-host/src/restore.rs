@@ -8,20 +8,46 @@ use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOW};
 use crate::win::discover::office_windows;
 use crate::win::window::{get_styles, set_styles};
 
+/// Result of a `--restore-all` run. Skipping a healthy window is neither.
+pub struct Outcome {
+    pub restored: usize,
+    /// Windows still stripped after the attempt, plus 1 if enumeration itself failed.
+    pub failed: usize,
+}
+
 /// Puts caption, frame and taskbar entry back on every Office window that lost them.
-/// Windows that already look normal are left untouched. Returns how many were fixed.
-pub fn restore_all() -> usize {
-    let taskbar = taskbar_list();
-    let windows = office_windows();
+/// Windows that already look normal are left untouched. Success is verified by reading
+/// the styles back, never by trusting a return value (UIPI silently blocks writes to
+/// elevated windows).
+pub fn restore_all() -> Outcome {
+    let windows = match office_windows() {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("không liệt kê được cửa sổ ({e})");
+            return Outcome {
+                restored: 0,
+                failed: 1,
+            };
+        }
+    };
     // Always report how many were seen, so "restored 0" can be told apart from "saw nothing".
     println!("tìm thấy {} cửa sổ Office", windows.len());
-    let mut restored = 0;
+    let taskbar = taskbar_list();
+    let mut out = Outcome {
+        restored: 0,
+        failed: 0,
+    };
     for (hwnd, _kind, title) in windows {
         let current = get_styles(hwnd);
         if !needs_restore(current) {
             continue;
         }
         set_styles(hwnd, default_restored(current));
+        if needs_restore(get_styles(hwnd)) {
+            eprintln!("không khôi phục được: {title}");
+            out.failed += 1;
+            continue;
+        }
         if let Some(tb) = &taskbar {
             // SAFETY: COM object created and initialized on this thread.
             let _ = unsafe { tb.AddTab(hwnd) };
@@ -29,9 +55,9 @@ pub fn restore_all() -> usize {
         // SAFETY: no pointers; the return value is the previous visibility, not an error.
         let _ = unsafe { ShowWindow(hwnd, SW_SHOW) };
         println!("đã khôi phục: {title}");
-        restored += 1;
+        out.restored += 1;
     }
-    restored
+    out
 }
 
 fn taskbar_list() -> Option<ITaskbarList> {
