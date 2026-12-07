@@ -7,9 +7,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowPlacement, GetWindowRect, GetWindowTextW, IsIconic, IsWindow, IsWindowVisible,
     IsZoomed, PostMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     ShowWindowAsync, GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT, GW_OWNER, HWND_TOP,
-    SC_MINIMIZE, SHOW_WINDOW_CMD, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOW,
-    SW_SHOWNORMAL, WINDOWPLACEMENT, WM_CLOSE, WM_SYSCOMMAND, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    SC_MINIMIZE, SHOW_WINDOW_CMD, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_HIDEWINDOW,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_MAXIMIZE, SW_RESTORE, SW_SHOW,
+    SW_SHOWNA, SW_SHOWNORMAL, WINDOWPLACEMENT, WM_CLOSE, WM_SYSCOMMAND, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT,
 };
 
 pub fn is_window(hwnd: HWND) -> bool {
@@ -180,17 +181,62 @@ pub fn show_window(hwnd: HWND) {
     let _ = unsafe { ShowWindow(hwnd, SW_SHOW) };
 }
 
+/// Reveals a hidden window without stealing activation, delivering `WM_SHOWWINDOW(TRUE, 0)`
+/// so Office apps (especially Excel 365's NetUI chrome) always restore/paint their Ribbon
+/// and Status Bar cleanly.
+pub fn show_window_na(hwnd: HWND) {
+    // SAFETY: standard non-activating show on a live handle.
+    let _ = unsafe { ShowWindow(hwnd, SW_SHOWNA) };
+}
+
 pub fn show_window_async(hwnd: HWND, cmd: SHOW_WINDOW_CMD) {
     // SAFETY: asynchronous show/hide so cross-process calls never stall the host UI thread.
     let _ = unsafe { ShowWindowAsync(hwnd, cmd) };
 }
 
+/// Hides `hwnd` synchronously via `SetWindowPos(SWP_HIDEWINDOW)` so Shell/Taskbar/docks
+/// immediately evict it (`WS_VISIBLE` -> 0, `EVENT_OBJECT_HIDE`, `HSHELL_WINDOWDESTROYED`)
+/// WITHOUT delivering `WM_SHOWWINDOW(FALSE, 0)`, preserving Excel 365's NetUI chrome.
+pub fn hide_window_pos(hwnd: HWND) {
+    // SAFETY: pure visibility clear on a live handle; never changes parent/owner/activation.
+    let _ = unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    };
+}
+
 pub fn hide_window_async(hwnd: HWND) {
-    show_window_async(hwnd, SW_HIDE);
+    // SAFETY: clears WS_VISIBLE asynchronously via SWP_HIDEWINDOW without sending
+    // WM_SHOWWINDOW(FALSE), which would make Excel 365 detach its NetUI Title Bar/Ribbon/Status Bar.
+    let _ = unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_HIDEWINDOW
+                | SWP_NOMOVE
+                | SWP_NOSIZE
+                | SWP_NOZORDER
+                | SWP_NOACTIVATE
+                | SWP_ASYNCWINDOWPOS,
+        )
+    };
 }
 
 /// Raises a live Office document window to the top of Z-order. When it is already visible
 /// at `r`, uses asynchronous pure Z-order raise so switching never stalls on Office's UI thread.
+/// When transitioning from hidden to visible, positions first and then calls `ShowWindow(SW_SHOWNA)`
+/// so Windows delivers `WM_SHOWWINDOW(TRUE, 0)` (which `SWP_SHOWWINDOW` skips).
 pub fn raise_and_position(hwnd: HWND, r: Rect, already_visible: bool, already_positioned: bool) {
     if already_visible && already_positioned {
         // SAFETY: async pure Z-order raise on a live handle; 0ms instant switch.
@@ -209,25 +255,19 @@ pub fn raise_and_position(hwnd: HWND, r: Rect, already_visible: bool, already_po
     }
     let w = r.width().max(1);
     let h = r.height().max(1);
-    // SAFETY: shows and positions a live Office window at `r` without changing parent/owner.
-    let _ = unsafe {
-        SetWindowPos(
-            hwnd,
-            Some(HWND_TOP),
-            r.left,
-            r.top,
-            w,
-            h,
-            SWP_SHOWWINDOW | SWP_NOACTIVATE,
-        )
-    };
+    // SAFETY: positions a live Office window at `r` without changing parent/owner.
+    let _ = unsafe { SetWindowPos(hwnd, Some(HWND_TOP), r.left, r.top, w, h, SWP_NOACTIVATE) };
+    if !already_visible {
+        show_window_na(hwnd);
+    }
 }
 
-/// Asynchronously shows and places `hwnd` behind `after` at `r` without stealing focus.
+/// Asynchronously shows and places `hwnd` behind `after` at `r` without stealing focus,
+/// using `ShowWindowAsync(SW_SHOWNA)` so `WM_SHOWWINDOW(TRUE, 0)` is delivered cleanly.
 pub fn show_and_place_behind_async(hwnd: HWND, after: HWND, r: Rect) {
     let w = r.width().max(1);
     let h = r.height().max(1);
-    // SAFETY: asynchronous show + position + Z-order on live handles.
+    // SAFETY: asynchronous position + Z-order on live handles without SWP_SHOWWINDOW.
     let _ = unsafe {
         SetWindowPos(
             hwnd,
@@ -236,9 +276,11 @@ pub fn show_and_place_behind_async(hwnd: HWND, after: HWND, r: Rect) {
             r.top,
             w,
             h,
-            SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+            SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
         )
     };
+    show_window_async(hwnd, SW_SHOWNA);
+    place_behind_async(hwnd, after);
 }
 
 /// Asynchronously moves/resizes a cross-process Office window without altering Z-order

@@ -1790,10 +1790,11 @@ impl App {
         }
 
         // Chrome-style single-preview ownership with zero 2-preview flash and zero
-        // `WS_EX_TOOLWINDOW` mutations on Office windows (keeping Excel's Ribbon intact!):
-        // 1. Raise & show `doc` at `rect` FIRST (covers old active tab -> 0px wallpaper flash).
-        // 2. Synchronously `SW_HIDE` + `DeleteTab` every inactive attached tab SECOND so ONLY 1
-        //    `WS_VISIBLE` window exists per tabbed group (zero stale dock previews, zero peek).
+        // `WS_EX_TOOLWINDOW` / `WM_SHOWWINDOW(FALSE)` disruptions to Excel 365's NetUI chrome:
+        // 1. Raise & show `doc` at `rect` FIRST (via `ShowWindow(SW_SHOWNA)` when hidden so
+        //    `WM_SHOWWINDOW(TRUE, 0)` is always delivered; covers old active tab -> 0px flash).
+        // 2. Synchronously `SWP_HIDEWINDOW` + `DeleteTab` every inactive attached tab SECOND so
+        //    ONLY 1 `WS_VISIBLE` window exists per tabbed group (zero stale dock previews, zero peek).
         // 3. Ensure `doc` owns the single taskbar/dock preview (`WS_EX_APPWINDOW` + `AddTab`).
         if let (Some(doc), Some(rect)) = (active_hwnd, doc_rect) {
             if take_foreground && !dragging_tab {

@@ -8,16 +8,16 @@ use offtab_core::state::{self, Orphan, PersistedState};
 use offtab_core::style::{self, WindowStyles};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
-    SetWindowPos, ShowWindow, HWND_TOP, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
-    WS_MAXIMIZE, WS_VISIBLE,
+    SetWindowPos, HWND_TOP, SWP_FRAMECHANGED, SWP_NOACTIVATE, WS_MAXIMIZE, WS_VISIBLE,
 };
 
 use crate::paths;
 use crate::restore::taskbar_set_tab;
 use crate::win::window::{
-    get_rect, get_restore_rect, get_styles, is_iconic, is_visible, is_window, is_zoomed,
-    post_close, raise_and_position, set_ex_style_only, set_foreground, set_rect, set_styles,
-    set_styles_and_rect, show_maximize, show_normal, show_restore, show_window, window_text,
+    get_rect, get_restore_rect, get_styles, hide_window_pos, is_iconic, is_visible, is_window,
+    is_zoomed, place_behind, post_close, raise_and_position, set_ex_style_only, set_foreground,
+    set_rect, set_styles, set_styles_and_rect, show_maximize, show_normal, show_restore,
+    show_window, show_window_na, window_text,
 };
 
 /// Rejects Windows' minimized `(-32000, -32000)` sentinel and degenerate tiny rects while
@@ -137,6 +137,7 @@ pub fn release_at(tab: &Tab, rect: Rect, activate: bool, state: &mut PersistedSt
         if is_iconic(hwnd) {
             show_restore(hwnd);
         }
+        let was_visible = is_visible(hwnd);
         let floating = WindowStyles {
             style: tab.original.style & !WS_MAXIMIZE.0,
             ex_style: tab.original.ex_style & !style::WS_EX_TOOLWINDOW,
@@ -144,7 +145,8 @@ pub fn release_at(tab: &Tab, rect: Rect, activate: bool, state: &mut PersistedSt
         set_styles(hwnd, floating);
         let w = rect.width().max(200);
         let h = rect.height().max(150);
-        // SAFETY: positions and shows a live standalone Office window at `HWND_TOP`.
+        // SAFETY: positions a live standalone Office window at `HWND_TOP`; if hidden,
+        // `show_window_na` below reveals it with `WM_SHOWWINDOW(TRUE, 0)`.
         let _ = unsafe {
             SetWindowPos(
                 hwnd,
@@ -153,9 +155,12 @@ pub fn release_at(tab: &Tab, rect: Rect, activate: bool, state: &mut PersistedSt
                 rect.top,
                 w,
                 h,
-                SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOACTIVATE,
+                SWP_FRAMECHANGED | SWP_NOACTIVATE,
             )
         };
+        if !was_visible {
+            show_window_na(hwnd);
+        }
         taskbar_set_tab(hwnd, true);
         if activate {
             set_foreground(hwnd);
@@ -218,21 +223,22 @@ pub fn sync_taskbar_visible(hwnd: HWND, visible: bool, known_matches: bool) {
     }
 }
 
-/// Hides an inactive attached Office tab cleanly via `SW_HIDE` + `ITaskbarList::DeleteTab`
-/// WITHOUT ever setting `WS_EX_TOOLWINDOW` on the Office window:
-/// - `SW_HIDE` fires `EVENT_OBJECT_HIDE` + `HSHELL_WINDOWDESTROYED`, so Windows Taskbar,
-///   Alt+Tab, and third-party docks (MyDockFinder/WinDock) see ONLY the 1 active tab with
-///   zero 2-preview flash.
-/// - Avoiding `WS_EX_TOOLWINDOW` keeps Excel 365's NetUI Title Bar & Ribbon 100% intact.
+/// Hides an inactive attached Office tab cleanly via `SetWindowPos(SWP_HIDEWINDOW)` +
+/// `ITaskbarList::DeleteTab` WITHOUT calling `ShowWindow(SW_HIDE)` or setting `WS_EX_TOOLWINDOW`:
+/// - `SWP_HIDEWINDOW` clears `WS_VISIBLE` and fires `EVENT_OBJECT_HIDE` + `HSHELL_WINDOWDESTROYED`,
+///   so Windows Taskbar, Alt+Tab, and third-party docks (MyDockFinder/WinDock) see ONLY the 1 active
+///   tab with zero 2-preview flash.
+/// - Skipping `ShowWindow(SW_HIDE)` avoids sending `WM_SHOWWINDOW(FALSE, 0)`, which causes Excel 365's
+///   NetUI chrome (`MsoDockTop` / `MsoDockBottom`) to detach its Title Bar, Ribbon, and Status Bar.
 pub fn hide_inactive_tab(hwnd: HWND, known_hidden: bool) {
     if !is_window(hwnd) {
         return;
     }
     let was_visible = is_visible(hwnd);
     if was_visible {
-        // SAFETY: active_doc already covers `doc_rect` opaquely (0px wallpaper flash);
-        // synchronous SW_HIDE evicts `hwnd` from Shell/docks immediately.
-        let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+        // active_doc already covers `doc_rect` opaquely (0px wallpaper flash);
+        // synchronous SWP_HIDEWINDOW evicts `hwnd` from Shell/docks without WM_SHOWWINDOW(FALSE).
+        hide_window_pos(hwnd);
     }
     if was_visible || !known_hidden {
         taskbar_set_tab(hwnd, false);
@@ -270,6 +276,7 @@ pub fn show_tab_behind_frame(hwnd: HWND, frame_hwnd: HWND, doc_rect: Rect) {
     if is_iconic(hwnd) {
         show_restore(hwnd);
     }
+    let was_visible = is_visible(hwnd);
     let w = doc_rect.width().max(1);
     let h = doc_rect.height().max(1);
     // SAFETY: places live Office window immediately behind `frame_hwnd` without stealing focus.
@@ -281,9 +288,13 @@ pub fn show_tab_behind_frame(hwnd: HWND, frame_hwnd: HWND, doc_rect: Rect) {
             doc_rect.top,
             w,
             h,
-            SWP_SHOWWINDOW | SWP_NOACTIVATE,
+            SWP_NOACTIVATE,
         )
     };
+    if !was_visible {
+        show_window_na(hwnd);
+        place_behind(hwnd, frame_hwnd);
+    }
 }
 
 /// Politely asks an Office document window to close via `WM_CLOSE`.

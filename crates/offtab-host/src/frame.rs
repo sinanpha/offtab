@@ -24,17 +24,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, KillTimer,
     LoadCursorW, RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, TrackPopupMenu, CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA,
-    HTCAPTION, HTCLOSE, HTMAXBUTTON, HTMINBUTTON, HWND_TOP, IDC_ARROW, MA_ACTIVATE, MA_NOACTIVATE,
-    MF_STRING, NCCALCSIZE_PARAMS, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED,
-    SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNA, TPM_NONOTIFY,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOWPOS, WM_CAPTURECHANGED, WM_CLOSE, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE,
-    WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCMOUSELEAVE,
-    WM_NCMOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER,
-    WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
-    WS_OVERLAPPEDWINDOW,
+    HTCAPTION, HTCLOSE, HTMAXBUTTON, HTMINBUTTON, IDC_ARROW, MA_ACTIVATE, MA_NOACTIVATE, MF_STRING,
+    NCCALCSIZE_PARAMS, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED, SWP_ASYNCWINDOWPOS,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE,
+    SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNA, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOWPOS,
+    WM_CAPTURECHANGED, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND,
+    WM_EXITSIZEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK,
+    WM_NCLBUTTONDOWN, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE,
+    WM_SIZE, WM_TIMER, WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW,
+    WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
 };
 
 use crate::render::{TabStripRenderer, ThemeMode};
@@ -286,10 +285,11 @@ impl Frame {
         // SAFETY: hide the strip first (preserving maximized state) so focus cannot fall back to it.
         let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
         for doc in inactive_docs {
-            // SAFETY: synchronous hide ensures inactive tabs are invisible before active_doc minimizes.
+            // SAFETY: synchronous SWP_HIDEWINDOW ensures inactive tabs are invisible before
+            // active_doc minimizes without sending WM_SHOWWINDOW(FALSE) to Excel's NetUI chrome.
             unsafe {
                 if IsWindow(Some(doc)).as_bool() && IsWindowVisible(doc).as_bool() {
-                    let _ = ShowWindow(doc, SW_HIDE);
+                    crate::win::window::hide_window_pos(doc);
                 }
             }
         }
@@ -1170,17 +1170,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                                     let border = frame_border_px(hwnd, inner.hollow_body, dpi);
                                     let dr =
                                         layout::document_rect_with_border(frame_rect, dpi, border);
-                                    let _ = unsafe {
-                                        SetWindowPos(
-                                            doc,
-                                            Some(HWND_TOP),
-                                            dr.left,
-                                            dr.top,
-                                            dr.width().max(1),
-                                            dr.height().max(1),
-                                            SWP_SHOWWINDOW | SWP_NOACTIVATE,
-                                        )
-                                    };
+                                    let vis = unsafe { IsWindowVisible(doc).as_bool() };
+                                    crate::win::window::raise_and_position(doc, dr, vis, false);
                                     let _ = unsafe { SetForegroundWindow(doc) };
                                     crate::win::window::place_behind(hwnd, doc);
                                 }
