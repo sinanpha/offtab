@@ -29,6 +29,15 @@ pub(crate) fn is_ppt_slideshow_class(class: &str) -> bool {
     class == PPT_SLIDESHOW_CLASS
 }
 
+/// Tracks a recent minimize event per app so transient foreground bounces onto `Frame` or
+/// background tabs do not undo an in-flight minimize.
+#[derive(Clone, Copy, Debug)]
+struct MinimizeGuard {
+    hwnd: isize,
+    at: Instant,
+    host_initiated: bool,
+}
+
 /// Connects `offtab_core::model::Model` with live `Frame` windows and Office document windows.
 pub struct App {
     model: Model,
@@ -42,7 +51,7 @@ pub struct App {
     connected_clients: BTreeSet<(u32, AppKind)>,
     ever_had_ipc_client: bool,
     last_moved_fix: BTreeMap<isize, (Rect, Instant)>,
-    last_minimized: BTreeMap<AppKind, (isize, Instant)>,
+    last_minimized: BTreeMap<AppKind, MinimizeGuard>,
     taskbar_owner: BTreeMap<AppKind, isize>,
     taskbar_hidden: BTreeSet<isize>,
     path_resolver: office_com::PathResolver,
@@ -74,6 +83,22 @@ impl App {
         if self.taskbar_owner.get(&app) == Some(&raw) {
             self.taskbar_owner.remove(&app);
         }
+    }
+
+    /// Returns `true` when `on_foreground` should ignore a transient focus bounce caused by a
+    /// recent minimize. Host-initiated minimizes (`—` button) suppress bounces for 350ms even
+    /// before `IsIconic(hwnd)` flips to `true`, covering the async `PostMessageW(SC_MINIMIZE)`
+    /// delivery window; `on_restored` clears the guard immediately if the user restores early.
+    fn is_minimize_suppressed(&self, app: AppKind) -> bool {
+        let Some(&guard) = self.last_minimized.get(&app) else {
+            return false;
+        };
+        let elapsed = guard.at.elapsed();
+        if guard.host_initiated && elapsed < Duration::from_millis(350) {
+            return true;
+        }
+        elapsed < Duration::from_millis(600)
+            && win::window::is_iconic(HWND(guard.hwnd as *mut c_void))
     }
 
     fn update_watched_hwnds(&self) {
@@ -472,6 +497,10 @@ impl App {
         // Skip when the frame already has a queued click (`SelectTab`/`CloseTab`), so we do
         // not race with `poll_frames()` activating or closing the document.
         if let Some((&app, frame)) = self.frames.iter().find(|(_, f)| f.hwnd() == hwnd) {
+            if self.is_minimize_suppressed(app) {
+                frame.hide_for_minimize();
+                return;
+            }
             if !(app == AppKind::PowerPoint && self.ppt_slideshow_suspended)
                 && !win::window::is_iconic(frame.hwnd())
             {
@@ -489,8 +518,14 @@ impl App {
                             // minimized externally and Windows bounced focus to `Frame`. Hide the
                             // strip cleanly instead of un-minimizing `doc`.
                             frame.hide_for_minimize();
-                            self.last_minimized
-                                .insert(app, (doc.0 as isize, Instant::now()));
+                            self.last_minimized.insert(
+                                app,
+                                MinimizeGuard {
+                                    hwnd: doc.0 as isize,
+                                    at: Instant::now(),
+                                    host_initiated: false,
+                                },
+                            );
                             return;
                         }
                         if win::window::is_foreground(hwnd) && !frame.has_pending_msgs() {
@@ -529,19 +564,20 @@ impl App {
                     if let Some(frame) = self.frames.get(&app) {
                         frame.hide_for_minimize();
                     }
-                    self.last_minimized
-                        .insert(app, (prev.0 as isize, Instant::now()));
+                    self.last_minimized.insert(
+                        app,
+                        MinimizeGuard {
+                            hwnd: prev.0 as isize,
+                            at: Instant::now(),
+                            host_initiated: false,
+                        },
+                    );
                     return;
                 }
             }
-            let recently_minimized = self.last_minimized.get(&app).is_some_and(|&(min_raw, at)| {
-                at.elapsed() < Duration::from_millis(500)
-                    && win::window::is_iconic(HWND(min_raw as *mut c_void))
-            });
-            if recently_minimized {
-                // Stale focus event (either for the just-minimized active tab itself or a
-                // fallback bounce onto an inactive tab behind it) while the active tab is still
-                // iconic. Keep the minimized active tab intact.
+            if self.is_minimize_suppressed(app) {
+                // Stale focus event (either while an async SC_MINIMIZE is in flight or a
+                // fallback bounce onto an inactive tab behind it). Keep the minimize intact.
                 if let Some(frame) = self.frames.get(&app) {
                     frame.hide_for_minimize();
                 }
@@ -619,7 +655,14 @@ impl App {
         }
         if let Some(frame) = self.frames.get(&app) {
             frame.hide_for_minimize();
-            self.last_minimized.insert(app, (raw, Instant::now()));
+            self.last_minimized.insert(
+                app,
+                MinimizeGuard {
+                    hwnd: raw,
+                    at: Instant::now(),
+                    host_initiated: false,
+                },
+            );
         }
     }
 
@@ -1234,18 +1277,36 @@ impl App {
                     .and_then(|g| g.active.and_then(|i| g.tabs.get(i)))
                     .filter(|t| t.state == TabState::Attached)
                     .map(|t| HWND(t.hwnd as *mut c_void));
-                if let Some(frame) = self.frames.get(&app) {
-                    if let Some(doc) = active_doc.filter(|&h| win::window::is_window(h)) {
-                        // Hide the strip + inactive tabs and minimize the active Office window
-                        // so the pinned Word/Excel/PowerPoint taskbar & dock icon stays active.
+                if let Some(doc) = active_doc.filter(|&h| win::window::is_window(h)) {
+                    // Arm the minimize guard BEFORE hiding `Frame` so any synchronous foreground
+                    // bounce onto `doc` while `SC_MINIMIZE` is in flight cannot undo the minimize.
+                    self.last_minimized.insert(
+                        app,
+                        MinimizeGuard {
+                            hwnd: doc.0 as isize,
+                            at: Instant::now(),
+                            host_initiated: true,
+                        },
+                    );
+                    if let Some(frame) = self.frames.get(&app) {
                         frame.hide_for_minimize();
-                        self.last_minimized
-                            .insert(app, (doc.0 as isize, Instant::now()));
-                        win::window::show_minimize(doc);
-                    } else {
-                        // SAFETY: live frame handle fallback when no attached doc exists.
-                        let _ = unsafe { ShowWindow(frame.hwnd(), SW_MINIMIZE) };
                     }
+                    // Also hide any other attached tabs from `model` in case `Frame`'s cached list lagged.
+                    let inactive: Vec<HWND> = self
+                        .model
+                        .attached(app)
+                        .map(|t| HWND(t.hwnd as *mut c_void))
+                        .filter(|&h| h != doc)
+                        .collect();
+                    for other in inactive {
+                        if win::window::is_window(other) && win::window::is_visible(other) {
+                            win::window::hide_window_async(other);
+                        }
+                    }
+                    win::window::show_minimize(doc);
+                } else if let Some(frame) = self.frames.get(&app) {
+                    // SAFETY: live frame handle fallback when no attached doc exists.
+                    let _ = unsafe { ShowWindow(frame.hwnd(), SW_MINIMIZE) };
                 }
             }
             FrameMsg::ToggleMaximize => {
@@ -1985,5 +2046,23 @@ mod tests {
         assert_eq!(g.tabs.len(), 1);
         assert_eq!(g.active, Some(0));
         assert_eq!(g.tabs[0].hwnd, 1001);
+    }
+
+    #[test]
+    fn host_initiated_minimize_guard_suppresses_async_bounce_and_clears_on_restore() {
+        let mut app = App::new(false, PersistedState::default());
+        assert!(!app.is_minimize_suppressed(AppKind::Word));
+        app.last_minimized.insert(
+            AppKind::Word,
+            MinimizeGuard {
+                hwnd: 123_456_789, // non-iconic fake HWND simulates pre-SC_MINIMIZE async window
+                at: Instant::now(),
+                host_initiated: true,
+            },
+        );
+        assert!(app.is_minimize_suppressed(AppKind::Word));
+        // Clearing on restore immediately ends suppression.
+        app.last_minimized.remove(&AppKind::Word);
+        assert!(!app.is_minimize_suppressed(AppKind::Word));
     }
 }

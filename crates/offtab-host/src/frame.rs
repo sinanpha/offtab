@@ -471,6 +471,14 @@ pub(crate) fn should_no_activate_on_click(hit: Hit, active_tab: Option<usize>) -
     }
 }
 
+/// Hits that must NEVER activate `Frame` on click, even when Office does not currently own
+/// the foreground (e.g. after hovering a dock/taskbar preview or clicking from another app).
+/// Activating `Frame` right before `hide_for_minimize()` causes Windows to bounce foreground
+/// onto the active Office doc before async `SC_MINIMIZE` runs, immediately undoing the minimize.
+pub(crate) fn should_always_no_activate(hit: Hit) -> bool {
+    matches!(hit, Hit::Minimize)
+}
+
 fn same_process(a: HWND, b: HWND) -> bool {
     if a.0.is_null() || b.0.is_null() {
         return false;
@@ -1394,29 +1402,33 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
 
         WM_MOUSEACTIVATE => {
-            // When Office ALREADY owns the foreground, avoid activating `Frame` on clicks to
-            // strip buttons (`×`, `+`, `<`, `>`, `—`, `□`) or the already-active tab. That prevents
-            // Word's title bar from flashing and lets modal dialogs ("Save your changes?") surface
-            // immediately with zero foreground bounce.
+            // Avoid activating `Frame` unconditionally on `—` Minimize (so hiding `Frame` never
+            // bounces foreground back onto the active doc before async `SC_MINIMIZE` runs), and
+            // when Office ALREADY owns the foreground, avoid activating `Frame` on strip buttons
+            // (`×`, `+`, `<`, `>`, `—`, `□`) or the already-active tab so Word's title bar never
+            // flashes and modal dialogs ("Save your changes?") surface with zero bounce.
             if let Some(inner) = get_inner(hwnd) {
                 let (active_doc, active_tab, tab_count, scroll_x) = {
                     let v = inner.view.borrow();
                     (v.active_doc, v.active, v.titles.len(), v.scroll_x)
                 };
-                // SAFETY: read-only foreground window & cursor position queries.
-                let fg = unsafe { GetForegroundWindow() };
-                if active_doc.is_some_and(|doc| same_process(fg, doc)) {
-                    let mut pt = POINT::default();
-                    if unsafe { GetCursorPos(&mut pt).is_ok() }
-                        && unsafe { ScreenToClient(hwnd, &mut pt).as_bool() }
+                let mut pt = POINT::default();
+                // SAFETY: read-only cursor position & client-coordinate queries.
+                if unsafe { GetCursorPos(&mut pt).is_ok() }
+                    && unsafe { ScreenToClient(hwnd, &mut pt).as_bool() }
+                {
+                    let (w, _) = client_size(hwnd);
+                    let dpi = window_dpi(hwnd);
+                    let hit = layout::hit_test_scrolled(w, tab_count, dpi, scroll_x, pt.x, pt.y);
+                    if should_always_no_activate(hit) {
+                        return LRESULT(MA_NOACTIVATE as isize);
+                    }
+                    // SAFETY: read-only foreground window query.
+                    let fg = unsafe { GetForegroundWindow() };
+                    if active_doc.is_some_and(|doc| same_process(fg, doc))
+                        && should_no_activate_on_click(hit, active_tab)
                     {
-                        let (w, _) = client_size(hwnd);
-                        let dpi = window_dpi(hwnd);
-                        let hit =
-                            layout::hit_test_scrolled(w, tab_count, dpi, scroll_x, pt.x, pt.y);
-                        if should_no_activate_on_click(hit, active_tab) {
-                            return LRESULT(MA_NOACTIVATE as isize);
-                        }
+                        return LRESULT(MA_NOACTIVATE as isize);
                     }
                 }
             }
@@ -1726,6 +1738,18 @@ mod tests {
         assert!(!should_no_activate_on_click(Hit::TabClose(0), Some(1)));
         assert!(!should_no_activate_on_click(Hit::Caption, Some(1)));
         assert!(!should_no_activate_on_click(Hit::Nothing, Some(1)));
+    }
+
+    #[test]
+    fn always_no_activate_only_applies_to_minimize() {
+        assert!(should_always_no_activate(Hit::Minimize));
+        assert!(!should_always_no_activate(Hit::Maximize));
+        assert!(!should_always_no_activate(Hit::CloseGroup));
+        assert!(!should_always_no_activate(Hit::Tab(0)));
+        assert!(!should_always_no_activate(Hit::TabClose(0)));
+        assert!(!should_always_no_activate(Hit::NewTab));
+        assert!(!should_always_no_activate(Hit::Caption));
+        assert!(!should_always_no_activate(Hit::Nothing));
     }
 
     #[test]

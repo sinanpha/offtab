@@ -7,6 +7,7 @@ pub const WS_MAXIMIZEBOX: u32 = 0x0001_0000;
 pub const WS_POPUP: u32 = 0x8000_0000;
 pub const WS_CLIPCHILDREN: u32 = 0x0200_0000;
 
+pub const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
 pub const WS_EX_WINDOWEDGE: u32 = 0x0000_0100;
 pub const WS_EX_CLIENTEDGE: u32 = 0x0000_0200;
 pub const WS_EX_APPWINDOW: u32 = 0x0004_0000;
@@ -33,12 +34,15 @@ pub fn managed(original: WindowStyles) -> WindowStyles {
     }
 }
 
-/// Sets or clears `WS_EX_APPWINDOW` without modifying any other style bits.
+/// Controls whether a managed Office window represents its app group on Windows Taskbar,
+/// Alt+Tab, and third-party docks (e.g. `windock`). Active tabs set `WS_EX_APPWINDOW` and
+/// clear `WS_EX_TOOLWINDOW`; inactive tabs clear `WS_EX_APPWINDOW` and set `WS_EX_TOOLWINDOW`
+/// so warm visible background tabs never create duplicate dock/taskbar previews.
 pub fn with_taskbar_entry(styles: WindowStyles, on_taskbar: bool) -> WindowStyles {
     let ex_style = if on_taskbar {
-        styles.ex_style | WS_EX_APPWINDOW
+        (styles.ex_style | WS_EX_APPWINDOW) & !WS_EX_TOOLWINDOW
     } else {
-        styles.ex_style & !WS_EX_APPWINDOW
+        (styles.ex_style & !WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW
     };
     WindowStyles {
         style: styles.style,
@@ -46,11 +50,11 @@ pub fn with_taskbar_entry(styles: WindowStyles, on_taskbar: bool) -> WindowStyle
     }
 }
 
-/// Styles to put back when OffTab releases a window.
+/// Styles to put back when OffTab releases or crash-recovers a window.
 pub fn default_restored(current: WindowStyles) -> WindowStyles {
     WindowStyles {
         style: current.style | RESTORED_STYLE_ADD,
-        ex_style: current.ex_style | RESTORED_EX_ADD,
+        ex_style: (current.ex_style | RESTORED_EX_ADD) & !WS_EX_TOOLWINDOW,
     }
 }
 
@@ -179,14 +183,26 @@ mod tests {
     }
 
     #[test]
-    fn with_taskbar_entry_toggles_only_appwindow_bit() {
+    fn with_taskbar_entry_toggles_appwindow_and_toolwindow_bits() {
         let m = managed(typical_word_window());
         assert_eq!(m.ex_style & WS_EX_APPWINDOW, 0);
         let on = with_taskbar_entry(m, true);
         assert_ne!(on.ex_style & WS_EX_APPWINDOW, 0);
+        assert_eq!(on.ex_style & WS_EX_TOOLWINDOW, 0);
         assert_eq!(on.style, m.style);
-        assert_eq!(on.ex_style & !WS_EX_APPWINDOW, m.ex_style);
+
         let off = with_taskbar_entry(on, false);
-        assert_eq!(off, m);
+        assert_eq!(off.ex_style & WS_EX_APPWINDOW, 0);
+        assert_ne!(off.ex_style & WS_EX_TOOLWINDOW, 0);
+        assert_eq!(off.style, m.style);
+
+        // Switching back on removes WS_EX_TOOLWINDOW cleanly
+        let back_on = with_taskbar_entry(off, true);
+        assert_eq!(back_on, on);
+
+        // Crash recovery (`default_restored`) always strips WS_EX_TOOLWINDOW
+        let recovered = default_restored(off);
+        assert_eq!(recovered.ex_style & WS_EX_TOOLWINDOW, 0);
+        assert_ne!(recovered.ex_style & WS_EX_APPWINDOW, 0);
     }
 }

@@ -308,12 +308,27 @@ pub fn set_styles(hwnd: HWND, s: WindowStyles) {
     };
 }
 
-/// Updates only `GWL_EXSTYLE` (e.g. toggling `WS_EX_APPWINDOW`) without triggering
-/// `SWP_FRAMECHANGED`, avoiding cross-process layout stalls on Office's UI thread.
+/// Updates `GWL_EXSTYLE` (toggling `WS_EX_APPWINDOW` / `WS_EX_TOOLWINDOW`) and notifies
+/// DWM/Shell asynchronously via `SWP_FRAMECHANGED | SWP_ASYNCWINDOWPOS` without stalling
+/// on Office's UI thread.
 pub fn set_ex_style_only(hwnd: HWND, ex_style: u32) {
-    // SAFETY: plain extended style write on a live window handle.
+    // SAFETY: plain extended style write + async frame refresh on a live window handle.
     unsafe {
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style as _);
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE
+                | SWP_NOSIZE
+                | SWP_NOZORDER
+                | SWP_NOACTIVATE
+                | SWP_FRAMECHANGED
+                | SWP_ASYNCWINDOWPOS,
+        );
     }
 }
 
