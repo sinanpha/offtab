@@ -189,38 +189,87 @@ pub(crate) fn matches_protected_view_title(
     caption.is_some_and(matches_candidate) || source_name.is_some_and(matches_candidate)
 }
 
-/// Closes a single Excel tab (normal workbook OR Protected View window) via Excel COM
-/// `Window.Close()` / `ProtectedViewWindow.Close()` on a short-lived STA helper thread so
-/// closing 1 of `>= 2` Excel tabs NEVER triggers Excel's full `Application.Quit()`.
-/// Expects the caller to have already revealed an adjacent sibling `XLMAIN` behind `Frame`
-/// so Excel destroys the closed `XLMAIN` cleanly instead of leaving an empty grey shell.
-/// Falls back to polite `WM_CLOSE` only when COM cannot match the window (e.g. separate
-/// `excel /x` instance) and NEVER when Excel is busy (`RPC_E_CALL_REJECTED`).
-pub fn close_excel_tab(hwnd: HWND, raw_title: String) {
-    let raw_hwnd = hwnd.0 as isize;
-    let spawned = std::thread::Builder::new()
-        .name("offtab-close-excel".into())
-        .spawn(move || {
-            let h = HWND(raw_hwnd as *mut c_void);
-            match try_com_close_excel_window(raw_hwnd, &raw_title) {
-                Ok(true) => {}
-                Err(code) if is_office_busy_hresult(code) => {}
-                Ok(false) | Err(_) => {
-                    if crate::win::window::is_window(h) {
-                        crate::win::window::post_close(h);
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CloseResult {
+    Closed,
+    Cancelled,
+    NotFound,
+}
+
+/// Asynchronous single-tab closer for Excel (`Workbook.Close` / `Window.Close` /
+/// `ProtectedViewWindow.Close`) with transient COM-busy retry and post-close verification.
+/// Notifies the host UI thread via `WM_APP_COM_WAKE` whenever Excel confirms a tab closed
+/// so recycled/hidden `XLMAIN` windows never linger as ghost tabs.
+pub struct ExcelCloser {
+    tx: Sender<isize>,
+    rx: Receiver<isize>,
+    wake_tid: u32,
+}
+
+impl ExcelCloser {
+    pub fn new() -> Self {
+        let (tx, rx) = mpsc::channel();
+        // SAFETY: always returns the calling UI thread's ID.
+        let wake_tid = unsafe { GetCurrentThreadId() };
+        Self { tx, rx, wake_tid }
+    }
+
+    /// Closes a single Excel tab (normal workbook OR Protected View window) via Excel COM
+    /// on a short-lived STA helper thread so closing 1 of `>= 2` Excel tabs NEVER triggers
+    /// Excel's full `Application.Quit()`. Retries up to 6 × 40ms on transient COM busy
+    /// states right after tab activation/sibling reveal, and NEVER falls back to `WM_CLOSE`
+    /// while Excel is busy.
+    pub fn close_tab(&self, hwnd: HWND, raw_title: String) {
+        let raw_hwnd = hwnd.0 as isize;
+        let tx = self.tx.clone();
+        let wake_tid = self.wake_tid;
+        let spawned = std::thread::Builder::new()
+            .name("offtab-close-excel".into())
+            .spawn(move || {
+                let h = HWND(raw_hwnd as *mut c_void);
+                let mut outcome = Err(-1);
+                for attempt in 0..6 {
+                    outcome = try_com_close_excel_window(raw_hwnd, &raw_title);
+                    match outcome {
+                        Err(code) if is_office_busy_hresult(code) && attempt < 5 => {
+                            std::thread::sleep(Duration::from_millis(40));
+                            continue;
+                        }
+                        _ => break,
                     }
                 }
-            }
-        });
-    if spawned.is_err() && crate::win::window::is_window(hwnd) {
-        crate::win::window::post_close(hwnd);
+                match outcome {
+                    Ok(CloseResult::Closed) => {
+                        if tx.send(raw_hwnd).is_ok() {
+                            // SAFETY: wakes the host UI thread's GetMessageW loop immediately.
+                            let _ = unsafe {
+                                PostThreadMessageW(wake_tid, WM_APP_COM_WAKE, WPARAM(0), LPARAM(0))
+                            };
+                        }
+                    }
+                    Ok(CloseResult::Cancelled) => {}
+                    Err(code) if is_office_busy_hresult(code) => {}
+                    Ok(CloseResult::NotFound) | Err(_) => {
+                        if crate::win::window::is_window(h) {
+                            crate::win::window::post_close(h);
+                        }
+                    }
+                }
+            });
+        if spawned.is_err() && crate::win::window::is_window(hwnd) {
+            crate::win::window::post_close(hwnd);
+        }
+    }
+
+    pub fn drain_closed(&self) -> Vec<isize> {
+        self.rx.try_iter().collect()
     }
 }
 
-fn try_com_close_excel_window(target_hwnd: isize, raw_title: &str) -> Result<bool, i32> {
+fn try_com_close_excel_window(target_hwnd: isize, raw_title: &str) -> Result<CloseResult, i32> {
     // SAFETY: short-lived STA COM init on helper thread, paired with CoUninitialize below.
     let co_init_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
-    let result = (|| -> Result<bool, i32> {
+    let result = (|| -> Result<CloseResult, i32> {
         let prog_w: Vec<u16> = "Excel.Application"
             .encode_utf16()
             .chain(std::iter::once(0))
@@ -240,8 +289,27 @@ fn try_com_close_excel_window(target_hwnd: isize, raw_title: &str) -> Result<boo
                             continue;
                         };
                         if get_i32_prop(&win_disp, "Hwnd") == Some(target_hwnd as i32) {
-                            invoke_zero_arg_method(&win_disp, "Close")?;
-                            return Ok(true);
+                            let wb_disp = get_dispatch_prop(&win_disp, "Parent");
+                            let wb_win_count = wb_disp
+                                .as_ref()
+                                .and_then(|wb| get_dispatch_prop(wb, "Windows"))
+                                .and_then(|ws| get_i32_prop(&ws, "Count"))
+                                .unwrap_or(1);
+                            if wb_win_count <= 1 {
+                                if let Some(wb) = wb_disp.as_ref() {
+                                    invoke_zero_arg_method(wb, "Close")?;
+                                } else {
+                                    invoke_zero_arg_method(&win_disp, "Close")?;
+                                }
+                            } else {
+                                invoke_zero_arg_method(&win_disp, "Close")?;
+                            }
+                            let still_open = excel_has_window_hwnd(&app_disp, target_hwnd);
+                            return Ok(if still_open {
+                                CloseResult::Cancelled
+                            } else {
+                                CloseResult::Closed
+                            });
                         }
                     }
                 }
@@ -264,13 +332,19 @@ fn try_com_close_excel_window(target_hwnd: isize, raw_title: &str) -> Result<boo
                         ) || (count == 1 && is_pv_title)
                         {
                             invoke_zero_arg_method(&pv_disp, "Close")?;
-                            return Ok(true);
+                            let still_open =
+                                excel_has_protected_view_match(&app_disp, raw_title, is_pv_title);
+                            return Ok(if still_open {
+                                CloseResult::Cancelled
+                            } else {
+                                CloseResult::Closed
+                            });
                         }
                     }
                 }
             }
 
-            Ok(false)
+            Ok(CloseResult::NotFound)
         }
     })();
     if co_init_ok {
@@ -278,6 +352,48 @@ fn try_com_close_excel_window(target_hwnd: isize, raw_title: &str) -> Result<boo
         unsafe { CoUninitialize() };
     }
     result
+}
+
+unsafe fn excel_has_window_hwnd(app_disp: &IDispatch, target_hwnd: isize) -> bool {
+    let Some(windows_disp) = get_dispatch_prop(app_disp, "Windows") else {
+        return false;
+    };
+    let Some(count) = get_i32_prop(&windows_disp, "Count") else {
+        return false;
+    };
+    for index in 1..=count.min(256) {
+        if let Some(win_disp) = get_item_dispatch(&windows_disp, index) {
+            if get_i32_prop(&win_disp, "Hwnd") == Some(target_hwnd as i32) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+unsafe fn excel_has_protected_view_match(
+    app_disp: &IDispatch,
+    raw_title: &str,
+    is_pv_title: bool,
+) -> bool {
+    let Some(pv_windows) = get_dispatch_prop(app_disp, "ProtectedViewWindows") else {
+        return false;
+    };
+    let Some(count) = get_i32_prop(&pv_windows, "Count") else {
+        return false;
+    };
+    for index in 1..=count.min(256) {
+        if let Some(pv_disp) = get_item_dispatch(&pv_windows, index) {
+            let caption = get_string_prop(&pv_disp, "Caption");
+            let source_name = get_string_prop(&pv_disp, "SourceName");
+            if matches_protected_view_title(raw_title, caption.as_deref(), source_name.as_deref())
+                || (count == 1 && is_pv_title)
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 unsafe fn invoke_zero_arg_method(disp: &IDispatch, name: &str) -> Result<(), i32> {

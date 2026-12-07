@@ -55,6 +55,7 @@ pub struct App {
     taskbar_owner: BTreeMap<AppKind, isize>,
     taskbar_hidden: BTreeSet<isize>,
     path_resolver: office_com::PathResolver,
+    excel_closer: office_com::ExcelCloser,
 }
 
 impl App {
@@ -75,6 +76,7 @@ impl App {
             taskbar_owner: BTreeMap::new(),
             taskbar_hidden: BTreeSet::new(),
             path_resolver: office_com::PathResolver::new(),
+            excel_closer: office_com::ExcelCloser::new(),
         }
     }
 
@@ -1228,6 +1230,18 @@ impl App {
                 self.refresh_strip(app);
             }
         }
+        for raw_hwnd in self.excel_closer.drain_closed() {
+            if self.model.app_of(raw_hwnd) == Some(AppKind::Excel) {
+                let h = HWND(raw_hwnd as *mut c_void);
+                if !win::window::is_window(h) {
+                    self.remove_dead_hwnd(raw_hwnd);
+                } else if !win::window::is_visible(h)
+                    || filter::is_bare_app_title(&win::window::window_text(h))
+                {
+                    self.remove_recycled_hwnd(raw_hwnd);
+                }
+            }
+        }
     }
 
     pub fn has_ipc_clients(&self) -> bool {
@@ -1411,10 +1425,15 @@ impl App {
                                 adopt::show_tab_behind_frame(sib, frame_hwnd, dr);
                                 crate::restore::taskbar_set_tab(sib, false);
                                 self.taskbar_hidden.remove(&sib_raw);
+                                // Keep the closing tab frontmost so any "Save changes?" modal
+                                // appears over it rather than behind the revealed sibling.
+                                if win::window::is_window(hwnd) {
+                                    win::window::set_foreground(hwnd);
+                                }
                             }
                         }
                         let raw_title = win::window::window_text(hwnd);
-                        office_com::close_excel_tab(hwnd, raw_title);
+                        self.excel_closer.close_tab(hwnd, raw_title);
                     } else {
                         adopt::request_close(hwnd);
                     }
