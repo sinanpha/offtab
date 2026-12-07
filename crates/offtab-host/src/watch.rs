@@ -8,8 +8,8 @@ use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVE
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, PostThreadMessageW, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
     EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW,
-    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, OBJID_WINDOW,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
+    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
+    EVENT_SYSTEM_MOVESIZEEND, OBJID_WINDOW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
 };
 
 /// Posted to the host UI thread whenever a WinEvent is queued so `GetMessageW` returns
@@ -25,6 +25,7 @@ pub enum WatchEvent {
     Minimized(HWND),
     Restored(HWND),
     Moved(HWND),
+    MoveSizeEnd(HWND),
 }
 
 struct HookSink {
@@ -74,11 +75,16 @@ pub fn install(tx: Sender<WatchEvent>) -> windows::core::Result<WatchHandle> {
 
     // Narrow hook ranges keep callback overhead near zero. Foreground omits
     // WINEVENT_SKIPOWNPROCESS so we also observe our own Frame becoming foreground.
-    let specs: [(u32, u32, u32); 4] = [
+    let specs: [(u32, u32, u32); 5] = [
         (
             EVENT_SYSTEM_FOREGROUND,
             EVENT_SYSTEM_FOREGROUND,
             WINEVENT_OUTOFCONTEXT,
+        ),
+        (
+            EVENT_SYSTEM_MOVESIZEEND,
+            EVENT_SYSTEM_MOVESIZEEND,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
         ),
         (
             EVENT_SYSTEM_MINIMIZESTART,
@@ -171,6 +177,7 @@ pub(crate) fn classify_event(event: u32, hwnd: HWND) -> Option<WatchEvent> {
         EVENT_SYSTEM_MINIMIZESTART => Some(WatchEvent::Minimized(hwnd)),
         EVENT_SYSTEM_MINIMIZEEND => Some(WatchEvent::Restored(hwnd)),
         EVENT_OBJECT_LOCATIONCHANGE => Some(WatchEvent::Moved(hwnd)),
+        EVENT_SYSTEM_MOVESIZEEND => Some(WatchEvent::MoveSizeEnd(hwnd)),
         _ => None,
     }
 }
@@ -201,7 +208,8 @@ unsafe extern "system" fn win_event_proc(
                     | EVENT_OBJECT_HIDE
                     | EVENT_OBJECT_DESTROY
                     | EVENT_SYSTEM_MINIMIZESTART
-                    | EVENT_SYSTEM_MINIMIZEEND => sink.tracked.contains(&raw),
+                    | EVENT_SYSTEM_MINIMIZEEND
+                    | EVENT_SYSTEM_MOVESIZEEND => sink.tracked.contains(&raw),
                     EVENT_OBJECT_SHOW | EVENT_OBJECT_NAMECHANGE => {
                         sink.tracked.contains(&raw) || is_office_or_slideshow_class(hwnd)
                     }
@@ -279,6 +287,10 @@ mod tests {
         assert_eq!(
             classify_event(EVENT_OBJECT_LOCATIONCHANGE, h),
             Some(WatchEvent::Moved(h))
+        );
+        assert_eq!(
+            classify_event(EVENT_SYSTEM_MOVESIZEEND, h),
+            Some(WatchEvent::MoveSizeEnd(h))
         );
         assert_eq!(classify_event(EVENT_OBJECT_CREATE, h), None);
     }

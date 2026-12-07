@@ -7,7 +7,10 @@ use offtab_core::model::{Tab, TabState};
 use offtab_core::state::{self, Orphan, PersistedState};
 use offtab_core::style::{self, WindowStyles};
 use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::WindowsAndMessaging::{WS_MAXIMIZE, WS_VISIBLE};
+use windows::Win32::UI::WindowsAndMessaging::{
+    SetWindowPos, HWND_TOP, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_SHOWWINDOW, WS_MAXIMIZE,
+    WS_VISIBLE,
+};
 
 use crate::paths;
 use crate::restore::taskbar_set_tab;
@@ -61,8 +64,9 @@ pub fn adopt(
 
     // 3. Re-read current styles (without WS_MAXIMIZE/WS_MINIMIZE) before applying managed
     //    styles and positioning into `doc_rect` in a single SWP_FRAMECHANGED call.
-    //    Ensure `WS_EX_APPWINDOW` is set (and `WS_EX_TOOLWINDOW` cleared) so every attached
-    //    Office document remains visible in Windows Taskbar, docks, and Alt+Tab previews.
+    //    Keep `WS_EX_APPWINDOW` initially so the active Office window owns the taskbar/dock
+    //    entry directly under the pinned Word/Excel/PowerPoint icon; `sync_group` sets
+    //    `WS_EX_TOOLWINDOW` on inactive attached tabs so only one preview shows per group.
     let current = get_styles(hwnd);
     set_styles_and_rect(
         hwnd,
@@ -70,7 +74,8 @@ pub fn adopt(
         is_valid_doc_rect(doc_rect).then_some(doc_rect),
     );
 
-    // 4. Register this newly adopted window on the taskbar so its preview appears immediately.
+    // 4. Register this newly adopted window on the taskbar until `sync_group` assigns
+    //    the single active taskbar/dock preview for the group (Chrome-style).
     taskbar_set_tab(hwnd, true);
 
     Ok(Tab {
@@ -88,17 +93,27 @@ pub fn adopt(
 pub fn release(tab: &Tab, state: &mut PersistedState) {
     let hwnd = HWND(tab.hwnd as *mut c_void);
     if is_window(hwnd) {
+        if is_iconic(hwnd) {
+            show_restore(hwnd);
+        }
+        let clean_ex = tab.original.ex_style & !style::WS_EX_TOOLWINDOW;
         let was_maximized = tab.original.style & WS_MAXIMIZE.0 != 0;
         if was_maximized {
             let unmax = WindowStyles {
                 style: tab.original.style & !WS_MAXIMIZE.0,
-                ex_style: tab.original.ex_style,
+                ex_style: clean_ex,
             };
             set_styles(hwnd, unmax);
             set_rect(hwnd, tab.original_rect);
             show_maximize(hwnd);
         } else {
-            set_styles(hwnd, tab.original);
+            set_styles(
+                hwnd,
+                WindowStyles {
+                    style: tab.original.style,
+                    ex_style: clean_ex,
+                },
+            );
             set_rect(hwnd, tab.original_rect);
             show_window(hwnd);
         }
@@ -108,6 +123,48 @@ pub fn release(tab: &Tab, state: &mut PersistedState) {
     state.orphans.retain(|o| o.hwnd != tab.hwnd);
     if let Err(e) = state::save(&paths::state_file(), state) {
         eprintln!("không lưu được trạng thái sau khi nhả cửa sổ ({e})");
+    }
+}
+
+/// Releases an adopted Office document window into a standalone floating window at `rect`
+/// (Chrome-style tear-off detach). Strips `WS_MAXIMIZE` and `WS_EX_TOOLWINDOW` and registers
+/// it on the taskbar so it immediately gets its own dock/taskbar/Alt+Tab preview.
+/// When `activate` is `false`, uses `SWP_NOACTIVATE` so `Frame` keeps `SetCapture` unbroken
+/// while dragging the detached window live under the cursor.
+pub fn release_at(tab: &Tab, rect: Rect, activate: bool, state: &mut PersistedState) {
+    let hwnd = HWND(tab.hwnd as *mut c_void);
+    if is_window(hwnd) {
+        if is_iconic(hwnd) {
+            show_restore(hwnd);
+        }
+        let floating = WindowStyles {
+            style: tab.original.style & !WS_MAXIMIZE.0,
+            ex_style: tab.original.ex_style & !style::WS_EX_TOOLWINDOW,
+        };
+        set_styles(hwnd, floating);
+        let w = rect.width().max(200);
+        let h = rect.height().max(150);
+        // SAFETY: positions and shows a live standalone Office window at `HWND_TOP`.
+        let _ = unsafe {
+            SetWindowPos(
+                hwnd,
+                Some(HWND_TOP),
+                rect.left,
+                rect.top,
+                w,
+                h,
+                SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOACTIVATE,
+            )
+        };
+        taskbar_set_tab(hwnd, true);
+        if activate {
+            set_foreground(hwnd);
+        }
+    }
+
+    state.orphans.retain(|o| o.hwnd != tab.hwnd);
+    if let Err(e) = state::save(&paths::state_file(), state) {
+        eprintln!("không lưu được trạng thái sau khi tách cửa sổ ({e})");
     }
 }
 
@@ -123,7 +180,7 @@ pub fn release_recycled(tab: &Tab, state: &mut PersistedState) {
         let clean = WindowStyles {
             style: (tab.original.style & !(WS_MAXIMIZE.0 | WS_VISIBLE.0))
                 | (current.style & WS_VISIBLE.0),
-            ex_style: tab.original.ex_style,
+            ex_style: tab.original.ex_style & !style::WS_EX_TOOLWINDOW,
         };
         set_styles(hwnd, clean);
         if current.style & WS_VISIBLE.0 != 0 {
@@ -141,10 +198,11 @@ pub fn release_recycled(tab: &Tab, state: &mut PersistedState) {
 }
 
 /// Ensures an adopted Office window's taskbar/dock visibility matches `visible`.
-/// In All-Tabs Preview mode, every attached Office tab stays visible (`visible == true`,
-/// `WS_EX_APPWINDOW` set, `WS_EX_TOOLWINDOW` clear) so hovering the taskbar/dock always
-/// displays live previews for 100% of open tabs. When `known_matches` is `true`, skips both
-/// `SetWindowLongPtrW` and the `ITaskbarList` COM RPC if `GWL_EXSTYLE` still matches.
+/// Chrome-style single-preview mode: only the active attached tab is visible (`WS_EX_APPWINDOW`,
+/// no `WS_EX_TOOLWINDOW`, `AddTab`), while inactive attached tabs set `WS_EX_TOOLWINDOW` and
+/// `DeleteTab`. Detached windows are released with normal styles so each gets its own preview.
+/// When `known_matches` is `true`, skips both `SetWindowLongPtrW` and the `ITaskbarList` COM RPC
+/// if `GWL_EXSTYLE` still matches.
 pub fn sync_taskbar_visible(hwnd: HWND, visible: bool, known_matches: bool) {
     if !is_window(hwnd) {
         return;
@@ -179,6 +237,32 @@ pub fn activate_tab(hwnd: HWND, doc_rect: Rect) {
     });
     raise_and_position(hwnd, doc_rect, vis, pos_ok);
     set_foreground(hwnd);
+}
+
+/// Displays `hwnd` directly behind `frame_hwnd` at `doc_rect` WITHOUT calling
+/// `SetForegroundWindow`, so `Frame` keeps `SetCapture` alive during tab drag / tear-off
+/// and newly detached windows stay visually in front.
+pub fn show_tab_behind_frame(hwnd: HWND, frame_hwnd: HWND, doc_rect: Rect) {
+    if !is_window(hwnd) || !is_valid_doc_rect(doc_rect) {
+        return;
+    }
+    if is_iconic(hwnd) {
+        show_restore(hwnd);
+    }
+    let w = doc_rect.width().max(1);
+    let h = doc_rect.height().max(1);
+    // SAFETY: places live Office window immediately behind `frame_hwnd` without stealing focus.
+    let _ = unsafe {
+        SetWindowPos(
+            hwnd,
+            Some(frame_hwnd),
+            doc_rect.left,
+            doc_rect.top,
+            w,
+            h,
+            SWP_SHOWWINDOW | SWP_NOACTIVATE,
+        )
+    };
 }
 
 /// Politely asks an Office document window to close via `WM_CLOSE`.

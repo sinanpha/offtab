@@ -367,6 +367,9 @@ fn run_demo(app: AppKind) -> windows::core::Result<()> {
                 FrameMsg::CloseGroup => {
                     should_exit = true;
                 }
+                FrameMsg::FinishTabDrag
+                | FrameMsg::BeginTearOff { .. }
+                | FrameMsg::EndTearOff { .. } => {}
             }
         }
         if should_exit {

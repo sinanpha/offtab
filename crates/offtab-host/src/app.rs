@@ -11,7 +11,7 @@ use offtab_core::model::{Group, Model, Tab, TabState};
 use offtab_core::state::{self, GroupGeometry, PersistedState};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
-    IsZoomed, ShowWindow, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
+    IsZoomed, ShowWindow, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WS_MAXIMIZE,
 };
 
 use crate::adopt;
@@ -52,7 +52,8 @@ pub struct App {
     ever_had_ipc_client: bool,
     last_moved_fix: BTreeMap<isize, (Rect, Instant)>,
     last_minimized: BTreeMap<AppKind, MinimizeGuard>,
-    taskbar_registered: BTreeSet<isize>,
+    taskbar_owner: BTreeMap<AppKind, isize>,
+    taskbar_hidden: BTreeSet<isize>,
     path_resolver: office_com::PathResolver,
 }
 
@@ -71,21 +72,24 @@ impl App {
             ever_had_ipc_client: false,
             last_moved_fix: BTreeMap::new(),
             last_minimized: BTreeMap::new(),
-            taskbar_registered: BTreeSet::new(),
+            taskbar_owner: BTreeMap::new(),
+            taskbar_hidden: BTreeSet::new(),
             path_resolver: office_com::PathResolver::new(),
         }
     }
 
-    fn clear_taskbar_tracking(&mut self, raw: isize) {
-        self.taskbar_registered.remove(&raw);
+    fn clear_taskbar_tracking(&mut self, app: AppKind, raw: isize) {
+        self.taskbar_hidden.remove(&raw);
+        if self.taskbar_owner.get(&app) == Some(&raw) {
+            self.taskbar_owner.remove(&app);
+        }
     }
 
-    /// Minimizes every attached Office window in `app`'s group politely via
-    /// `WM_SYSCOMMAND(SC_MINIMIZE)` (never `SW_HIDE`, so 100% of tabs remain visible in
-    /// Windows Taskbar, docks, and Alt+Tab previews). Inactive tabs are minimized FIRST
-    /// while `active_doc` still owns foreground, and `active_doc` is minimized LAST so
-    /// Windows hands focus directly to the next non-Office app with zero focus bounce.
-    fn minimize_attached_group(
+    /// Chrome-style minimize for a tabbed group: hides `Frame` and inactive attached tabs
+    /// (which already have `WS_EX_TOOLWINDOW` and no taskbar preview), arms the 350ms
+    /// host-initiated bounce guard, and minimizes ONLY `active_doc` (`SC_MINIMIZE`) so
+    /// 1 single preview remains lit on the taskbar/dock while detached windows stay untouched.
+    fn minimize_group_chrome(
         &mut self,
         app: AppKind,
         active_doc: HWND,
@@ -109,8 +113,8 @@ impl App {
             .filter(|&h| h != active_doc)
             .collect();
         for other in inactive {
-            if win::window::is_window(other) && !win::window::is_iconic(other) {
-                win::window::show_minimize(other);
+            if win::window::is_window(other) && win::window::is_visible(other) {
+                win::window::hide_window_async(other);
             }
         }
         if also_minimize_active
@@ -227,7 +231,7 @@ impl App {
             for (hwnd, matched_path) in to_attach {
                 match adopt::adopt(hwnd, app, doc_rect, &mut self.persisted) {
                     Ok(mut tab) => {
-                        self.clear_taskbar_tracking(tab.hwnd);
+                        self.clear_taskbar_tracking(app, tab.hwnd);
                         tab.title = clean_tab_title(&tab.title, matched_path.as_deref(), app);
                         tab.path = matched_path;
                         self.model.add(app, tab);
@@ -321,6 +325,7 @@ impl App {
             WatchEvent::Minimized(hwnd) => self.on_minimized(hwnd),
             WatchEvent::Restored(hwnd) => self.on_restored(hwnd),
             WatchEvent::Moved(hwnd) => self.on_moved(hwnd),
+            WatchEvent::MoveSizeEnd(hwnd) => self.on_move_size_end(hwnd),
         }
     }
 
@@ -409,7 +414,7 @@ impl App {
 
         match adopt::adopt(hwnd, app, doc_rect, &mut self.persisted) {
             Ok(mut tab) => {
-                self.clear_taskbar_tracking(raw);
+                self.clear_taskbar_tracking(app, raw);
                 tab.title = clean_tab_title(&tab.title, matched_path.as_deref(), app);
                 tab.path = matched_path;
                 self.model.add(app, tab);
@@ -472,7 +477,7 @@ impl App {
             return;
         };
         self.last_moved_fix.remove(&raw);
-        self.clear_taskbar_tracking(raw);
+        self.clear_taskbar_tracking(app, raw);
         if tab.state == TabState::Attached {
             adopt::release_recycled(&tab, &mut self.persisted);
         } else {
@@ -503,7 +508,7 @@ impl App {
         // Review Focus #1: never call set_styles on a destroyed handle.
         self.model.remove(raw);
         self.last_moved_fix.remove(&raw);
-        self.clear_taskbar_tracking(raw);
+        self.clear_taskbar_tracking(app, raw);
         self.update_watched_hwnds();
         let before = self.persisted.orphans.len();
         self.persisted.orphans.retain(|o| o.hwnd != raw);
@@ -594,10 +599,10 @@ impl App {
                 .map(|t| HWND(t.hwnd as *mut c_void));
             if let Some(prev) = prev_active_doc {
                 if frame_open && prev != owner_hwnd && win::window::is_iconic(prev) {
-                    // Active tab just minimized externally (e.g. Win+Down or taskbar Minimize)
+                    // Active tab just minimized externally (e.g. Win+Down or clicked dock icon)
                     // and Windows bounced focus to an inactive visible tab behind it. Hide the
-                    // strip and minimize remaining inactive tabs so all tabs stay in preview.
-                    self.minimize_attached_group(app, prev, false);
+                    // strip and inactive tabs instead of switching away from the minimized tab.
+                    self.minimize_group_chrome(app, prev, false);
                     return;
                 }
             }
@@ -689,7 +694,7 @@ impl App {
             return;
         }
         if self.frames.contains_key(&app) {
-            self.minimize_attached_group(app, hwnd, false);
+            self.minimize_group_chrome(app, hwnd, false);
         }
     }
 
@@ -720,6 +725,36 @@ impl App {
             return;
         };
         if app == AppKind::PowerPoint && self.ppt_slideshow_suspended {
+            return;
+        }
+        // Live Chrome-style drag-to-reattach indicator when dragging a detached window
+        // over an unobstructed OffTab tab strip of the same Office app.
+        if self
+            .model
+            .tab(raw)
+            .is_some_and(|t| t.state == TabState::Detached)
+        {
+            if let Some(frame) = self.frames.get(&app) {
+                let slot = if win::window::is_lbutton_down() && !frame.is_minimized_group() {
+                    win::window::cursor_pos().and_then(|(cx, cy)| {
+                        let s = frame.strip_drop_slot(cx, cy)?;
+                        if win::window::is_drop_target_visible_under(
+                            hwnd,
+                            frame.hwnd(),
+                            frame.active_doc(),
+                            cx,
+                            cy,
+                        ) {
+                            Some(s)
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    None
+                };
+                frame.set_drop_indicator(slot);
+            }
             return;
         }
         let is_active_attached = self
@@ -757,6 +792,49 @@ impl App {
         }
         self.last_moved_fix.insert(raw, (expected, now));
         win::window::set_rect_async(hwnd, expected);
+    }
+
+    fn on_move_size_end(&mut self, hwnd: HWND) {
+        let raw = hwnd.0 as isize;
+        let Some(app) = self.model.app_of(raw) else {
+            return;
+        };
+        if app == AppKind::PowerPoint && self.ppt_slideshow_suspended {
+            return;
+        }
+        if !self
+            .model
+            .tab(raw)
+            .is_some_and(|t| t.state == TabState::Detached)
+        {
+            return;
+        }
+        let drop_slot = if let Some(frame) = self.frames.get(&app) {
+            frame.set_drop_indicator(None);
+            if frame.is_minimized_group() {
+                None
+            } else {
+                win::window::cursor_pos().and_then(|(cx, cy)| {
+                    let slot = frame.strip_drop_slot(cx, cy)?;
+                    if win::window::is_drop_target_visible_under(
+                        hwnd,
+                        frame.hwnd(),
+                        frame.active_doc(),
+                        cx,
+                        cy,
+                    ) {
+                        Some(slot)
+                    } else {
+                        None
+                    }
+                })
+            }
+        } else {
+            None
+        };
+        if let Some(slot) = drop_slot {
+            self.reattach_tab_by_hwnd(app, raw, Some(slot));
+        }
     }
 
     /// Resolves whether `hwnd` is a managed `Attached` tab or a dialog owned by one.
@@ -846,8 +924,9 @@ impl App {
             frame.set_active_doc(None);
             frame.hide();
         }
+        self.taskbar_owner.remove(&AppKind::PowerPoint);
         for tab in &attached {
-            self.clear_taskbar_tracking(tab.hwnd);
+            self.clear_taskbar_tracking(AppKind::PowerPoint, tab.hwnd);
             adopt::release(tab, &mut self.persisted);
         }
     }
@@ -901,7 +980,7 @@ impl App {
             if let Ok(fresh) =
                 adopt::adopt(hwnd, AppKind::PowerPoint, doc_rect, &mut self.persisted)
             {
-                self.clear_taskbar_tracking(raw);
+                self.clear_taskbar_tracking(AppKind::PowerPoint, raw);
                 if let Some(group) = self.model.group_mut(AppKind::PowerPoint) {
                     if let Some(tab) = group.tabs.iter_mut().find(|t| t.hwnd == raw) {
                         tab.title =
@@ -1002,7 +1081,7 @@ impl App {
 
                 match adopt::adopt(hwnd, app, doc_rect, &mut self.persisted) {
                     Ok(mut tab) => {
-                        self.clear_taskbar_tracking(raw);
+                        self.clear_taskbar_tracking(app, raw);
                         let cleaned = clean_tab_title(&title, path.as_deref(), app);
                         if !cleaned.is_empty() {
                             tab.title = cleaned;
@@ -1194,7 +1273,7 @@ impl App {
             for hwnd in dead {
                 self.model.remove(hwnd);
                 self.last_moved_fix.remove(&hwnd);
-                self.clear_taskbar_tracking(hwnd);
+                self.clear_taskbar_tracking(app, hwnd);
                 let before = self.persisted.orphans.len();
                 self.persisted.orphans.retain(|o| o.hwnd != hwnd);
                 if self.persisted.orphans.len() != before {
@@ -1204,7 +1283,7 @@ impl App {
             for hwnd in recycled {
                 if let Some(tab) = self.model.remove(hwnd) {
                     self.last_moved_fix.remove(&hwnd);
-                    self.clear_taskbar_tracking(hwnd);
+                    self.clear_taskbar_tracking(app, hwnd);
                     adopt::release_recycled(&tab, &mut self.persisted);
                 }
             }
@@ -1304,7 +1383,7 @@ impl App {
                     .filter(|t| t.state == TabState::Attached)
                     .map(|t| HWND(t.hwnd as *mut c_void));
                 if let Some(doc) = active_doc.filter(|&h| win::window::is_window(h)) {
-                    self.minimize_attached_group(app, doc, true);
+                    self.minimize_group_chrome(app, doc, true);
                 } else if let Some(frame) = self.frames.get(&app) {
                     // SAFETY: live frame handle fallback when no attached doc exists.
                     let _ = unsafe { ShowWindow(frame.hwnd(), SW_MINIMIZE) };
@@ -1391,6 +1470,85 @@ impl App {
                     self.refresh_strip(app);
                 }
             }
+            FrameMsg::FinishTabDrag => {
+                if let Some(frame) = self.frames.get(&app) {
+                    if !frame.is_minimized_group() {
+                        let active_doc = self
+                            .model
+                            .group(app)
+                            .and_then(|g| g.active.and_then(|i| g.tabs.get(i)))
+                            .filter(|t| t.state == TabState::Attached)
+                            .map(|t| HWND(t.hwnd as *mut c_void));
+                        if let Some(doc) = active_doc.filter(|&h| win::window::is_window(h)) {
+                            win::window::set_foreground(doc);
+                            win::window::place_behind(frame.hwnd(), doc);
+                        }
+                    }
+                }
+            }
+            FrameMsg::BeginTearOff {
+                index,
+                screen_x,
+                screen_y,
+            } => self.begin_tear_off(app, index, screen_x, screen_y),
+            FrameMsg::EndTearOff { hwnd, reattach_at } => {
+                if let Some(slot) = reattach_at {
+                    self.reattach_tab_by_hwnd(app, hwnd, Some(slot));
+                } else {
+                    self.finalize_detach(app, hwnd);
+                }
+            }
+        }
+    }
+
+    fn begin_tear_off(&mut self, app: AppKind, visual_index: usize, screen_x: i32, screen_y: i32) {
+        let Some(tab) = self
+            .tab_at_visual_index(app, visual_index)
+            .filter(|(_, t)| t.state == TabState::Attached)
+            .map(|(_, t)| t.clone())
+        else {
+            return;
+        };
+        let monitors = win::discover::display_monitors();
+        let monitor = monitor_for_point(&monitors, screen_x, screen_y);
+        let dpi = self.frames.get(&app).map(|f| f.dpi()).unwrap_or(96);
+        let (target_rect, grab_x, grab_y) =
+            layout::detached_window_rect(screen_x, screen_y, tab.original_rect, monitor, dpi);
+
+        self.clear_taskbar_tracking(app, tab.hwnd);
+        // Release WITHOUT SetForegroundWindow so `Frame` keeps `SetCapture` unbroken while
+        // moving the detached Office window live under the user's cursor.
+        adopt::release_at(&tab, target_rect, false, &mut self.persisted);
+        self.model.detach(tab.hwnd);
+
+        if self.model.attached(app).next().is_none() {
+            self.frames.remove(&app);
+            self.finalize_detach(app, tab.hwnd);
+            return;
+        }
+        self.sync_group_inner(app, false);
+
+        let detached_hwnd = HWND(tab.hwnd as *mut c_void);
+        let attached_to_drag = self
+            .frames
+            .get(&app)
+            .is_some_and(|f| f.attach_tear_off_drag(detached_hwnd, grab_x, grab_y));
+        if !attached_to_drag {
+            // User already released mouse button before BeginTearOff was drained.
+            self.finalize_detach(app, tab.hwnd);
+        }
+    }
+
+    fn finalize_detach(&mut self, _app: AppKind, raw_hwnd: isize) {
+        if let Some(path) = self.model.tab(raw_hwnd).and_then(|t| t.path.clone()) {
+            insert_detached_path(&mut self.persisted.detached_paths, &path);
+            if let Err(e) = state::save(&paths::state_file(), &self.persisted) {
+                eprintln!("không lưu được danh sách tab đã tách ({e})");
+            }
+        }
+        let hwnd = HWND(raw_hwnd as *mut c_void);
+        if win::window::is_window(hwnd) {
+            win::window::set_foreground(hwnd);
         }
     }
 
@@ -1415,30 +1573,53 @@ impl App {
             return;
         };
 
-        self.clear_taskbar_tracking(tab.hwnd);
-        adopt::release(&tab, &mut self.persisted);
-        self.model.detach(tab.hwnd);
-
-        if let Some(path) = &tab.path {
-            insert_detached_path(&mut self.persisted.detached_paths, path);
-            if let Err(e) = state::save(&paths::state_file(), &self.persisted) {
-                eprintln!("không lưu được danh sách tab đã tách ({e})");
-            }
+        self.clear_taskbar_tracking(app, tab.hwnd);
+        let was_maximized = tab.original.style & WS_MAXIMIZE.0 != 0;
+        if was_maximized {
+            let monitors = win::discover::display_monitors();
+            let frame_rect = self
+                .frames
+                .get(&app)
+                .and_then(|f| f.rect())
+                .unwrap_or(tab.original_rect);
+            let cx = (frame_rect.left + frame_rect.right) / 2;
+            let cy = frame_rect.top + 80;
+            let monitor = monitor_for_point(&monitors, cx, cy);
+            let dpi = self.frames.get(&app).map(|f| f.dpi()).unwrap_or(96);
+            let (rect, _, _) =
+                layout::detached_window_rect(cx, cy, tab.original_rect, monitor, dpi);
+            adopt::release_at(&tab, rect, false, &mut self.persisted);
+        } else {
+            adopt::release(&tab, &mut self.persisted);
         }
+        self.model.detach(tab.hwnd);
 
         // Spec §8.1: detaching the last attached tab hides the app's tab strip.
         if self.model.attached(app).next().is_none() {
             self.frames.remove(&app);
         } else {
-            self.sync_group(app);
+            self.sync_group_inner(app, false);
         }
+        self.finalize_detach(app, tab.hwnd);
     }
 
     fn reattach_tab(&mut self, app: AppKind, visual_index: usize) {
-        let Some((raw_hwnd, path)) = self
+        let Some(raw_hwnd) = self
             .tab_at_visual_index(app, visual_index)
             .filter(|(_, t)| t.state == TabState::Detached)
-            .map(|(_, t)| (t.hwnd, t.path.clone()))
+            .map(|(_, t)| t.hwnd)
+        else {
+            return;
+        };
+        self.reattach_tab_by_hwnd(app, raw_hwnd, None);
+    }
+
+    fn reattach_tab_by_hwnd(&mut self, app: AppKind, raw_hwnd: isize, insert_slot: Option<usize>) {
+        let Some(path) = self
+            .model
+            .tab(raw_hwnd)
+            .filter(|t| t.state == TabState::Detached)
+            .map(|t| t.path.clone())
         else {
             return;
         };
@@ -1460,7 +1641,7 @@ impl App {
 
         match adopt::adopt(hwnd, app, doc_rect, &mut self.persisted) {
             Ok(fresh) => {
-                self.clear_taskbar_tracking(raw_hwnd);
+                self.clear_taskbar_tracking(app, raw_hwnd);
                 // Capture the window's latest standalone style & rect before reattaching.
                 if let Some(group) = self.model.group_mut(app) {
                     if let Some(tab) = group.tabs.iter_mut().find(|t| t.hwnd == raw_hwnd) {
@@ -1470,6 +1651,15 @@ impl App {
                     }
                 }
                 self.model.reattach(raw_hwnd);
+                if let Some(slot) = insert_slot {
+                    let attached_hwnds: Vec<isize> =
+                        self.model.attached(app).map(|t| t.hwnd).collect();
+                    if let Some(from_idx) = attached_hwnds.iter().position(|&h| h == raw_hwnd) {
+                        let to_idx = slot.min(attached_hwnds.len().saturating_sub(1));
+                        self.model.reorder_attached(app, from_idx, to_idx);
+                    }
+                }
+                self.model.activate(raw_hwnd);
                 if let Some(path) = &path {
                     if remove_detached_path(&mut self.persisted.detached_paths, path) {
                         if let Err(e) = state::save(&paths::state_file(), &self.persisted) {
@@ -1517,11 +1707,16 @@ impl App {
         frame.redraw();
     }
 
-    /// Synchronizes an app's frame and Office windows with `Model`:
-    /// projects `Attached` tabs first and `Detached` tabs dimmed at the end,
-    /// shows/positions/foregrounds the active tab before hiding other `Attached` tabs,
-    /// and repaints the tab strip.
+    /// Synchronizes an app's frame and Office windows with `Model` in Chrome mode:
+    /// projects only `Attached` tabs on the strip, assigns the single taskbar/dock preview
+    /// to the active tab (`WS_EX_APPWINDOW` + `!WS_EX_TOOLWINDOW`), hides inactive attached
+    /// tabs from the taskbar/dock (`WS_EX_TOOLWINDOW` + `DeleteTab`) while keeping them warm
+    /// for 0ms instant switching, and repaints the tab strip.
     pub fn sync_group(&mut self, app: AppKind) {
+        self.sync_group_inner(app, true);
+    }
+
+    fn sync_group_inner(&mut self, app: AppKind, take_foreground: bool) {
         let Some(frame) = self.frames.get(&app) else {
             return;
         };
@@ -1555,6 +1750,7 @@ impl App {
         let doc_rect = frame.document_rect();
         let frame_hwnd = frame.hwnd();
         let minimized_group = frame.is_minimized_group();
+        let dragging_tab = frame.is_dragging_tab();
 
         frame.set_tabs_with_states(titles, detached, visual_active);
         frame.set_tooltips(tooltips);
@@ -1564,29 +1760,34 @@ impl App {
             return;
         }
 
-        // All-Tabs Preview Mode: every attached Office window keeps `WS_EX_APPWINDOW`
-        // (and clears `WS_EX_TOOLWINDOW`) and is registered via `ITaskbarList::AddTab`,
-        // so hovering Windows Taskbar or a dock always displays 100% of open tabs.
-        // Non-iconic inactive tabs stay warm directly behind `frame_hwnd` at `doc_rect`
-        // (0ms instant switch, zero wallpaper flash); iconic tabs remain iconic until clicked
-        // (staying visible in previews with zero focus-steal on group restore).
+        // Chrome-style single-preview ownership: active tab gets `WS_EX_APPWINDOW` +
+        // `ITaskbarList::AddTab`, inactive attached tabs get `WS_EX_TOOLWINDOW` + `DeleteTab`
+        // (keeping them warm behind `active_doc` for 0ms switching without leaking extra
+        // previews into Windows Taskbar / docks / Alt+Tab). Detached windows are standalone
+        // and each shows its own separate preview.
         if let (Some(doc), Some(rect)) = (active_hwnd, doc_rect) {
-            for &h in &all_attached {
-                let raw = h.0 as isize;
-                let known = self.taskbar_registered.contains(&raw);
-                adopt::sync_taskbar_visible(h, true, known);
-                self.taskbar_registered.insert(raw);
-            }
-            adopt::activate_tab(doc, rect);
-            win::window::place_behind(frame_hwnd, doc);
+            let active_raw = doc.0 as isize;
+            let active_known = self.taskbar_owner.get(&app) == Some(&active_raw)
+                && !self.taskbar_hidden.contains(&active_raw);
+            adopt::sync_taskbar_visible(doc, true, active_known);
+            self.taskbar_owner.insert(app, active_raw);
+            self.taskbar_hidden.remove(&active_raw);
             for &other in &all_attached {
-                if other != doc && win::window::is_window(other) && !win::window::is_iconic(other) {
-                    let needs_sync = !win::window::is_visible(other)
-                        || !win::window::get_rect(other).is_some_and(|r| rects_close(r, rect, 2));
-                    if needs_sync {
-                        win::window::show_and_place_behind_async(other, frame_hwnd, rect);
+                if other != doc {
+                    let other_raw = other.0 as isize;
+                    let hidden_known = self.taskbar_hidden.contains(&other_raw);
+                    adopt::sync_taskbar_visible(other, false, hidden_known);
+                    self.taskbar_hidden.insert(other_raw);
+                    if win::window::is_iconic(other) {
+                        win::window::hide_window_async(other);
                     }
                 }
+            }
+            if take_foreground && !dragging_tab {
+                adopt::activate_tab(doc, rect);
+                win::window::place_behind(frame_hwnd, doc);
+            } else {
+                adopt::show_tab_behind_frame(doc, frame_hwnd, rect);
             }
         }
         frame.redraw();
@@ -1611,12 +1812,13 @@ impl App {
         for hwnd in hwnds {
             if let Some(tab) = self.model.remove(hwnd) {
                 self.last_moved_fix.remove(&hwnd);
-                self.clear_taskbar_tracking(hwnd);
+                self.clear_taskbar_tracking(app, hwnd);
                 if tab.state == TabState::Attached && !already_released_for_slideshow {
                     adopt::release(&tab, &mut self.persisted);
                 }
             }
         }
+        self.taskbar_owner.remove(&app);
         self.frames.remove(&app);
         self.last_minimized.remove(&app);
         self.update_watched_hwnds();
@@ -1655,18 +1857,29 @@ fn rects_close(a: Rect, b: Rect, tol: i32) -> bool {
 }
 
 pub(crate) fn visual_order(group: &Group) -> Vec<usize> {
-    let mut order = Vec::with_capacity(group.tabs.len());
-    for (i, t) in group.tabs.iter().enumerate() {
-        if t.state == TabState::Attached {
-            order.push(i);
-        }
-    }
-    for (i, t) in group.tabs.iter().enumerate() {
-        if t.state == TabState::Detached {
-            order.push(i);
-        }
-    }
-    order
+    // Pure Chrome behavior: the tab strip displays ONLY attached tabs belonging to this
+    // tabbed window. Detached tabs become standalone windows with their own taskbar/dock
+    // preview and can be dragged right back onto the strip to re-dock.
+    group
+        .tabs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, t)| (t.state == TabState::Attached).then_some(i))
+        .collect()
+}
+
+fn monitor_for_point(monitors: &[Rect], x: i32, y: i32) -> Rect {
+    monitors
+        .iter()
+        .copied()
+        .find(|m| x >= m.left && x < m.right && y >= m.top && y < m.bottom)
+        .or_else(|| monitors.first().copied())
+        .unwrap_or(Rect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        })
 }
 
 fn contains_detached_path(set: &BTreeSet<String>, path: &str) -> bool {
@@ -1813,7 +2026,7 @@ mod tests {
     }
 
     #[test]
-    fn visual_order_places_detached_tabs_at_the_end_and_maps_active() {
+    fn visual_order_projects_only_attached_tabs_like_chrome() {
         let mut app = App::new(true, PersistedState::default());
         for (hwnd, title) in [
             (101, "A.docx - Word"),
@@ -1836,12 +2049,13 @@ mod tests {
         assert!(app.model.activate(105));
         let group = app.model.group(AppKind::Word).unwrap();
         let order = visual_order(group);
-        // Visual order: [A(0), C(2), B(1)] — detached tab B sits at the end.
-        assert_eq!(order, vec![0, 2, 1]);
+        // Pure Chrome strip: only attached tabs [A(0), C(2)]; detached B is standalone.
+        assert_eq!(order, vec![0, 2]);
         assert_eq!(
-            app.tab_at_visual_index(AppKind::Word, 2).unwrap().1.hwnd,
-            103
+            app.tab_at_visual_index(AppKind::Word, 1).unwrap().1.hwnd,
+            105
         );
+        assert!(app.tab_at_visual_index(AppKind::Word, 2).is_none());
         let visual_active = group
             .active
             .and_then(|a| order.iter().position(|&idx| idx == a));
@@ -2069,7 +2283,7 @@ mod tests {
     }
 
     #[test]
-    fn minimize_attached_group_arms_guard_and_preserves_tabs_in_model() {
+    fn minimize_group_chrome_arms_guard_and_preserves_tabs_in_model() {
         let mut app = App::new(false, PersistedState::default());
         for (hwnd, title) in [(101, "A.docx - Word"), (103, "B.docx - Word")] {
             app.model.add(
@@ -2085,7 +2299,7 @@ mod tests {
             );
         }
         let doc = HWND(101 as *mut c_void);
-        app.minimize_attached_group(AppKind::Word, doc, true);
+        app.minimize_group_chrome(AppKind::Word, doc, true);
         let guard = app.last_minimized.get(&AppKind::Word).copied().unwrap();
         assert_eq!(guard.hwnd, 101);
         assert!(guard.host_initiated);
@@ -2098,7 +2312,7 @@ mod tests {
     }
 
     #[test]
-    fn taskbar_registered_tracking_clears_on_tab_removal_and_group_release() {
+    fn taskbar_owner_and_hidden_tracking_clear_on_removal_and_group_release() {
         let mut app = App::new(false, PersistedState::default());
         for (hwnd, title) in [(201, "A.docx - Word"), (203, "B.docx - Word")] {
             app.model.add(
@@ -2112,13 +2326,45 @@ mod tests {
                     state: TabState::Attached,
                 },
             );
-            app.taskbar_registered.insert(hwnd);
         }
+        app.taskbar_owner.insert(AppKind::Word, 201);
+        app.taskbar_hidden.insert(203);
+
         app.remove_dead_hwnd(201);
-        assert!(!app.taskbar_registered.contains(&201));
-        assert!(app.taskbar_registered.contains(&203));
+        assert_eq!(app.taskbar_owner.get(&AppKind::Word), None);
+        assert!(app.taskbar_hidden.contains(&203));
 
         app.release_group(AppKind::Word);
-        assert!(app.taskbar_registered.is_empty());
+        assert!(app.taskbar_owner.is_empty());
+        assert!(app.taskbar_hidden.is_empty());
+    }
+
+    #[test]
+    fn reattach_and_reorder_places_tab_at_requested_drop_slot() {
+        let mut app = App::new(false, PersistedState::default());
+        for (hwnd, title) in [
+            (301, "A.docx - Word"),
+            (303, "B.docx - Word"),
+            (305, "C.docx - Word"),
+        ] {
+            app.model.add(
+                AppKind::Word,
+                Tab {
+                    hwnd,
+                    title: title.into(),
+                    path: None,
+                    original: WindowStyles::default(),
+                    original_rect: Rect::default(),
+                    state: TabState::Attached,
+                },
+            );
+        }
+        assert!(app.model.detach(305));
+        assert!(app.model.reattach(305));
+        let attached: Vec<isize> = app.model.attached(AppKind::Word).map(|t| t.hwnd).collect();
+        let from = attached.iter().position(|&h| h == 305).unwrap();
+        assert!(app.model.reorder_attached(AppKind::Word, from, 0));
+        let after: Vec<isize> = app.model.attached(AppKind::Word).map(|t| t.hwnd).collect();
+        assert_eq!(after, vec![305, 301, 303]);
     }
 }

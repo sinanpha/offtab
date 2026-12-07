@@ -58,7 +58,27 @@ pub enum FrameMsg {
     CloseGroup,
     Detach(usize),
     Reattach(usize),
-    ReorderTab { from: usize, to: usize },
+    ReorderTab {
+        from: usize,
+        to: usize,
+    },
+    FinishTabDrag,
+    BeginTearOff {
+        index: usize,
+        screen_x: i32,
+        screen_y: i32,
+    },
+    EndTearOff {
+        hwnd: isize,
+        reattach_at: Option<usize>,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TearOffDrag {
+    hwnd: HWND,
+    grab_x: i32,
+    grab_y: i32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -66,6 +86,8 @@ struct TabDrag {
     index: usize,
     start_x: i32,
     active: bool,
+    tear_off: Option<TearOffDrag>,
+    tear_off_requested: bool,
 }
 
 struct ViewState {
@@ -77,6 +99,7 @@ struct ViewState {
     attached_docs: Vec<HWND>,
     scroll_x: i32,
     hover: Hit,
+    drop_indicator: Option<usize>,
     tooltip_tab: Option<usize>,
     pressed_hit: Option<Hit>,
     drag_tab: Option<TabDrag>,
@@ -122,6 +145,7 @@ impl Frame {
                 attached_docs: Vec::new(),
                 scroll_x: 0,
                 hover: Hit::Nothing,
+                drop_indicator: None,
                 tooltip_tab: None,
                 pressed_hit: None,
                 drag_tab: None,
@@ -245,14 +269,30 @@ impl Frame {
             || !unsafe { IsWindowVisible(self.hwnd).as_bool() }
     }
 
-    /// Hides ONLY the tab strip (`Frame`) synchronously when minimizing the group.
-    /// Attached Office windows are minimized politely via `WM_SYSCOMMAND(SC_MINIMIZE)`
-    /// (never `SW_HIDE`) so every open tab remains visible in Windows Taskbar, docks,
-    /// and Alt+Tab previews.
+    /// Hides the tab strip and every inactive attached Office window synchronously when
+    /// minimizing the group. The active Office window is minimized separately (`SC_MINIMIZE`)
+    /// so it remains the single taskbar/dock preview (Chrome-style) without Windows bouncing
+    /// focus to `Frame` or an inactive tab behind it.
     pub fn hide_for_minimize(&self) {
-        self.inner.view.borrow_mut().was_minimized = true;
-        // SAFETY: hide the strip (preserving maximized state) so focus cannot fall back to it.
+        let inactive_docs: Vec<HWND> = {
+            let mut v = self.inner.view.borrow_mut();
+            v.was_minimized = true;
+            v.attached_docs
+                .iter()
+                .copied()
+                .filter(|&h| Some(h) != v.active_doc)
+                .collect()
+        };
+        // SAFETY: hide the strip first (preserving maximized state) so focus cannot fall back to it.
         let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+        for doc in inactive_docs {
+            // SAFETY: synchronous hide ensures inactive tabs are invisible before active_doc minimizes.
+            unsafe {
+                if IsWindow(Some(doc)).as_bool() && IsWindowVisible(doc).as_bool() {
+                    let _ = ShowWindow(doc, SW_HIDE);
+                }
+            }
+        }
     }
 
     /// Restores the frame if it is currently minimized (`IsIconic`) or hidden for minimize.
@@ -400,6 +440,77 @@ impl Frame {
     pub fn drain_msgs(&self) -> Vec<FrameMsg> {
         self.inner.queue.borrow_mut().drain(..).collect()
     }
+
+    pub fn is_dragging_tab(&self) -> bool {
+        self.inner.view.borrow().drag_tab.is_some()
+    }
+
+    pub fn active_doc(&self) -> Option<HWND> {
+        self.inner.view.borrow().active_doc
+    }
+
+    /// Hands a newly torn-off floating Office window to the active mouse-capture drag loop.
+    /// Returns `false` if the user already released the mouse button before `App` processed
+    /// `BeginTearOff`, signaling `App` to finalize & foreground the detached window immediately.
+    pub fn attach_tear_off_drag(&self, hwnd: HWND, grab_x: i32, grab_y: i32) -> bool {
+        let mut v = self.inner.view.borrow_mut();
+        if let Some(ref mut drag) = v.drag_tab {
+            drag.tear_off = Some(TearOffDrag {
+                hwnd,
+                grab_x,
+                grab_y,
+            });
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Shows or hides the vertical accent drop indicator on the tab strip (for drag-to-reattach).
+    pub fn set_drop_indicator(&self, slot: Option<usize>) {
+        let changed = {
+            let mut v = self.inner.view.borrow_mut();
+            if v.drop_indicator == slot {
+                false
+            } else {
+                v.drop_indicator = slot;
+                true
+            }
+        };
+        if changed {
+            invalidate_strip(self.hwnd, self.inner.hollow_body);
+        }
+    }
+
+    /// If screen point `(screen_x, screen_y)` lies over this frame's tab strip drop zone
+    /// (and the frame is open/not minimized), returns the insertion slot `0..=tab_count`.
+    pub fn strip_drop_slot(&self, screen_x: i32, screen_y: i32) -> Option<usize> {
+        if self.is_minimized_group() {
+            return None;
+        }
+        let r = client_rect_screen(self.hwnd)?;
+        if !is_valid_frame_rect(r) {
+            return None;
+        }
+        let dpi = window_dpi(self.hwnd);
+        let top_pad = layout::scale(16, dpi);
+        let bot_y = r.top + layout::scale(layout::STRIP_HEIGHT_DIP + 20, dpi);
+        if screen_x < r.left
+            || screen_x >= r.right
+            || screen_y < r.top - top_pad
+            || screen_y > bot_y
+        {
+            return None;
+        }
+        let v = self.inner.view.borrow();
+        Some(layout::drop_insert_slot(
+            r.width(),
+            v.titles.len(),
+            dpi,
+            v.scroll_x,
+            screen_x - r.left,
+        ))
+    }
 }
 
 impl Drop for Frame {
@@ -442,9 +553,17 @@ pub(crate) fn menu_cmd_to_msg(cmd: u32, index: usize) -> Option<FrameMsg> {
     }
 }
 
-pub(crate) fn should_no_activate_on_click(hit: Hit, active_tab: Option<usize>) -> bool {
+pub(crate) fn should_no_activate_on_click(
+    hit: Hit,
+    active_tab: Option<usize>,
+    can_drag_tabs: bool,
+) -> bool {
     match hit {
-        Hit::TabClose(i) | Hit::Tab(i) => active_tab == Some(i),
+        Hit::TabClose(i) => active_tab == Some(i),
+        // When >= 2 attached tabs exist, clicking even the active tab must return MA_ACTIVATE
+        // so `Frame` owns foreground for `SetCapture` during Chrome-style drag-to-reorder and
+        // drag-to-detach across the desktop; `FinishTabDrag` returns focus on WM_LBUTTONUP.
+        Hit::Tab(i) => !can_drag_tabs && active_tab == Some(i),
         Hit::NewTab
         | Hit::ScrollLeft
         | Hit::ScrollRight
@@ -698,13 +817,10 @@ fn hide_inactive_docs(view: &ViewState) {
         if Some(h) == view.active_doc {
             continue;
         }
-        // SAFETY: temporarily hide non-iconic inactive tabs ONLY during an active
-        // interactive drag/resize (`WM_ENTERSIZEMOVE` -> `WM_EXITSIZEMOVE`) so they
-        // never peek out or lag; `WM_EXITSIZEMOVE` immediately re-shows them behind
-        // `Frame` at the new `doc_rect`. Already-iconic tabs stay iconic untouched.
+        // SAFETY: read-only validity/visibility checks + asynchronous hide so inactive tabs
+        // at an old geometry never peek out during drag/resize/unmaximize.
         unsafe {
-            if IsWindow(Some(h)).as_bool() && IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool()
-            {
+            if IsWindow(Some(h)).as_bool() && IsWindowVisible(h).as_bool() {
                 crate::win::window::hide_window_async(h);
             }
         }
@@ -721,24 +837,15 @@ fn sync_active_doc_for(
     if unsafe { IsIconic(frame_hwnd).as_bool() } {
         return;
     }
-    let (doc, in_size_move, inactive_docs) = {
+    let doc = {
         let v = inner.view.borrow();
         if v.suppress_doc_sync {
             return;
         }
-        let Some(doc) = v.active_doc else {
-            return;
-        };
-        let inactive = if v.in_size_move {
-            Vec::new()
-        } else {
-            v.attached_docs
-                .iter()
-                .copied()
-                .filter(|&h| h != doc)
-                .collect()
-        };
-        (doc, v.in_size_move, inactive)
+        v.active_doc
+    };
+    let Some(doc) = doc else {
+        return;
     };
     // SAFETY: skip if the Office window has already closed.
     if !unsafe { IsWindow(Some(doc)).as_bool() } {
@@ -761,30 +868,6 @@ fn sync_active_doc_for(
         }
         view.last_doc_rect = Some((doc_raw, doc_rect));
     }
-    let w = doc_rect.width().max(1);
-    let h = doc_rect.height().max(1);
-    // When NOT in an interactive drag/resize, keep every non-iconic inactive tab
-    // synchronized at `doc_rect` directly behind `frame_hwnd` (never `SW_HIDE`) so
-    // Windows Taskbar / docks always display live previews for 100% of open tabs
-    // and inactive tabs never peek out when un-maximizing or snapping.
-    if !in_size_move {
-        for other in inactive_docs {
-            // SAFETY: async show/move behind `frame_hwnd` without stealing focus.
-            unsafe {
-                if IsWindow(Some(other)).as_bool() && !IsIconic(other).as_bool() {
-                    let _ = SetWindowPos(
-                        other,
-                        Some(frame_hwnd),
-                        doc_rect.left,
-                        doc_rect.top,
-                        w,
-                        h,
-                        SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
-                    );
-                }
-            }
-        }
-    }
     // Asynchronous cross-process move/resize (SWP_ASYNCWINDOWPOS | SWP_NOZORDER) keeps
     // the tab strip silky smooth during drag/resize without stalling on Office's UI thread.
     // SAFETY: live Office window handle; no SetParent/owner/AttachThreadInput.
@@ -794,8 +877,8 @@ fn sync_active_doc_for(
             None,
             doc_rect.left,
             doc_rect.top,
-            w,
-            h,
+            doc_rect.width().max(1),
+            doc_rect.height().max(1),
             SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
         )
     };
@@ -965,6 +1048,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let v = inner.view.borrow();
                 if let Some(renderer) = inner.renderer.borrow_mut().as_mut() {
                     renderer.set_hover(v.hover);
+                    renderer.set_drop_indicator(v.drop_indicator);
                     renderer.draw(
                         hdc,
                         &v.titles,
@@ -1022,29 +1106,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if let Some(inner) = get_inner(hwnd) {
                 cancel_tooltip(hwnd, inner);
                 if kind == SIZE_MINIMIZED {
-                    let (inactive_docs, active_doc) = {
+                    let docs: Vec<HWND> = {
                         let mut v = inner.view.borrow_mut();
                         v.was_minimized = true;
-                        let active = v.active_doc;
-                        let inactive: Vec<HWND> = v
-                            .attached_docs
-                            .iter()
-                            .copied()
-                            .filter(|&h| Some(h) != active)
-                            .collect();
-                        (inactive, active)
-                    };
-                    for doc in inactive_docs {
-                        unsafe {
-                            if IsWindow(Some(doc)).as_bool() && !IsIconic(doc).as_bool() {
-                                crate::win::window::show_minimize(doc);
+                        let mut list = v.attached_docs.clone();
+                        if let Some(active) = v.active_doc {
+                            if !list.contains(&active) {
+                                list.push(active);
                             }
                         }
-                    }
-                    if let Some(doc) = active_doc {
+                        list
+                    };
+                    for doc in docs {
                         unsafe {
-                            if IsWindow(Some(doc)).as_bool() && !IsIconic(doc).as_bool() {
-                                crate::win::window::show_minimize(doc);
+                            if IsWindow(Some(doc)).as_bool() && IsWindowVisible(doc).as_bool() {
+                                crate::win::window::hide_window_async(doc);
                             }
                         }
                     }
@@ -1075,6 +1151,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                                 v.last_doc_rect = None;
                                 v.active_doc
                             } else {
+                                hide_inactive_docs(&v);
                                 None
                             }
                         };
@@ -1123,6 +1200,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if moved_or_sized {
                 if let Some(inner) = get_inner(hwnd) {
                     update_window_region(hwnd, inner);
+                    {
+                        let view = inner.view.borrow();
+                        if !view.in_size_move && !view.suppress_doc_sync {
+                            hide_inactive_docs(&view);
+                        }
+                    }
                     sync_active_doc_for(hwnd, inner, None, false);
                 }
             }
@@ -1217,29 +1300,91 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let (w, _) = client_size(hwnd);
                 let dpi = window_dpi(hwnd);
 
-                // Drag-to-reorder attached tabs (6dp deadzone so normal clicks never reorder).
+                // Chrome-style tab drag: horizontal reorder inside the strip corridor,
+                // vertical tear-off detach when pulled outside, and live window movement +
+                // re-dock drop indicator while holding the mouse button.
                 let drag_handled = {
                     let mut view = inner.view.borrow_mut();
                     if let Some(mut drag) = view.drag_tab {
-                        let threshold = layout::scale(6, dpi);
-                        if !drag.active && (x - drag.start_x).abs() >= threshold {
-                            drag.active = true;
-                            hide_tooltip = true;
-                        }
-                        if drag.active && w > 0 {
-                            let sl = layout::strip_layout(w, view.titles.len(), dpi, view.scroll_x);
-                            let attached_count = view.detached.iter().filter(|&&d| !d).count();
-                            if attached_count >= 2 {
-                                let rel_x = (x - sl.tabs_left).saturating_add(sl.scroll_x);
-                                let target = (rel_x.max(0) / sl.tab_w.max(1))
-                                    .clamp(0, (attached_count - 1) as i32)
-                                    as usize;
-                                if target != drag.index {
-                                    inner.queue.borrow_mut().push_back(FrameMsg::ReorderTab {
-                                        from: drag.index,
-                                        to: target,
-                                    });
-                                    drag.index = target;
+                        if let Some(to) = drag.tear_off {
+                            let mut pt = POINT { x, y };
+                            let screen = if unsafe { GetCursorPos(&mut pt).is_ok() } {
+                                (pt.x, pt.y)
+                            } else {
+                                let _ = unsafe { ClientToScreen(hwnd, &mut pt) };
+                                (pt.x, pt.y)
+                            };
+                            crate::win::window::move_top_async(
+                                to.hwnd,
+                                screen.0 - to.grab_x,
+                                screen.1 - to.grab_y,
+                            );
+                            let in_strip = x >= 0
+                                && x < w
+                                && y >= -layout::scale(16, dpi)
+                                && y <= layout::scale(layout::STRIP_HEIGHT_DIP + 20, dpi);
+                            let next_slot = if in_strip {
+                                Some(layout::drop_insert_slot(
+                                    w,
+                                    view.titles.len(),
+                                    dpi,
+                                    view.scroll_x,
+                                    x,
+                                ))
+                            } else {
+                                None
+                            };
+                            if view.drop_indicator != next_slot {
+                                view.drop_indicator = next_slot;
+                                should_redraw = true;
+                            }
+                        } else if !drag.tear_off_requested {
+                            if layout::is_tear_off_y(y, dpi) {
+                                drag.tear_off_requested = true;
+                                drag.active = true;
+                                hide_tooltip = true;
+                                let mut pt = POINT { x, y };
+                                let screen = if unsafe { GetCursorPos(&mut pt).is_ok() } {
+                                    (pt.x, pt.y)
+                                } else {
+                                    let _ = unsafe { ClientToScreen(hwnd, &mut pt) };
+                                    (pt.x, pt.y)
+                                };
+                                inner.queue.borrow_mut().push_back(FrameMsg::BeginTearOff {
+                                    index: drag.index,
+                                    screen_x: screen.0,
+                                    screen_y: screen.1,
+                                });
+                            } else {
+                                let threshold = layout::scale(6, dpi);
+                                if !drag.active && (x - drag.start_x).abs() >= threshold {
+                                    drag.active = true;
+                                    hide_tooltip = true;
+                                }
+                                if drag.active && w > 0 {
+                                    let sl = layout::strip_layout(
+                                        w,
+                                        view.titles.len(),
+                                        dpi,
+                                        view.scroll_x,
+                                    );
+                                    let attached_count =
+                                        view.detached.iter().filter(|&&d| !d).count();
+                                    if attached_count >= 2 {
+                                        let rel_x = (x - sl.tabs_left).saturating_add(sl.scroll_x);
+                                        let target = (rel_x.max(0) / sl.tab_w.max(1))
+                                            .clamp(0, (attached_count - 1) as i32)
+                                            as usize;
+                                        if target != drag.index {
+                                            inner.queue.borrow_mut().push_back(
+                                                FrameMsg::ReorderTab {
+                                                    from: drag.index,
+                                                    to: target,
+                                                },
+                                            );
+                                            drag.index = target;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1252,6 +1397,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 if drag_handled {
                     if hide_tooltip {
                         cancel_tooltip(hwnd, inner);
+                    }
+                    if should_redraw {
+                        invalidate_strip(hwnd, hollow_body);
                     }
                     return LRESULT(0);
                 }
@@ -1429,9 +1577,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             // (`×`, `+`, `<`, `>`, `—`, `□`) or the already-active tab so Word's title bar never
             // flashes and modal dialogs ("Save your changes?") surface with zero bounce.
             if let Some(inner) = get_inner(hwnd) {
-                let (active_doc, active_tab, tab_count, scroll_x) = {
+                let (active_doc, active_tab, tab_count, scroll_x, can_drag_tabs) = {
                     let v = inner.view.borrow();
-                    (v.active_doc, v.active, v.titles.len(), v.scroll_x)
+                    let attached_count = v.detached.iter().filter(|&&d| !d).count();
+                    (
+                        v.active_doc,
+                        v.active,
+                        v.titles.len(),
+                        v.scroll_x,
+                        attached_count >= 2,
+                    )
                 };
                 let mut pt = POINT::default();
                 // SAFETY: read-only cursor position & client-coordinate queries.
@@ -1447,7 +1602,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     // SAFETY: read-only foreground window query.
                     let fg = unsafe { GetForegroundWindow() };
                     if active_doc.is_some_and(|doc| same_process(fg, doc))
-                        && should_no_activate_on_click(hit, active_tab)
+                        && should_no_activate_on_click(hit, active_tab, can_drag_tabs)
                     {
                         return LRESULT(MA_NOACTIVATE as isize);
                     }
@@ -1482,6 +1637,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                                     index: i,
                                     start_x: x,
                                     active: false,
+                                    tear_off: None,
+                                    tear_off_requested: false,
                                 });
                                 true
                             } else {
@@ -1542,13 +1699,49 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
         WM_LBUTTONUP => {
             if let Some(inner) = get_inner(hwnd) {
-                let (pressed, had_drag) = {
+                let (pressed, drag, had_drop_ind) = {
                     let mut v = inner.view.borrow_mut();
-                    (v.pressed_hit.take(), v.drag_tab.take().is_some())
+                    (
+                        v.pressed_hit.take(),
+                        v.drag_tab.take(),
+                        v.drop_indicator.take().is_some(),
+                    )
                 };
-                if had_drag || pressed.is_some() {
+                if drag.is_some() || pressed.is_some() {
                     // SAFETY: balanced ReleaseCapture after SetCapture in WM_LBUTTONDOWN.
                     let _ = unsafe { ReleaseCapture() };
+                }
+                if let Some(drag) = drag {
+                    if let Some(to) = drag.tear_off {
+                        let (x, y) = lparam_xy(lparam);
+                        let (w, _) = client_size(hwnd);
+                        let dpi = window_dpi(hwnd);
+                        let in_strip = x >= 0
+                            && x < w
+                            && y >= -layout::scale(16, dpi)
+                            && y <= layout::scale(layout::STRIP_HEIGHT_DIP + 20, dpi);
+                        let reattach_at = if in_strip {
+                            let v = inner.view.borrow();
+                            Some(layout::drop_insert_slot(
+                                w,
+                                v.titles.len(),
+                                dpi,
+                                v.scroll_x,
+                                x,
+                            ))
+                        } else {
+                            None
+                        };
+                        inner.queue.borrow_mut().push_back(FrameMsg::EndTearOff {
+                            hwnd: to.hwnd.0 as isize,
+                            reattach_at,
+                        });
+                    } else if !drag.tear_off_requested {
+                        inner.queue.borrow_mut().push_back(FrameMsg::FinishTabDrag);
+                    }
+                    if had_drop_ind {
+                        invalidate_strip(hwnd, inner.hollow_body);
+                    }
                 }
                 if let Some(pressed_hit) = pressed {
                     let (x, y) = lparam_xy(lparam);
@@ -1573,12 +1766,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
         WM_CAPTURECHANGED => {
             if let Some(inner) = get_inner(hwnd) {
-                let mut v = inner.view.borrow_mut();
-                v.pressed_hit = None;
-                v.drag_tab = None;
-                if v.hover != Hit::Nothing {
-                    v.hover = Hit::Nothing;
-                    drop(v);
+                let (aborted_tear_off, need_redraw) = {
+                    let mut v = inner.view.borrow_mut();
+                    v.pressed_hit = None;
+                    let tear_off = v.drag_tab.take().and_then(|d| d.tear_off);
+                    let had_drop = v.drop_indicator.take().is_some();
+                    let had_hover = v.hover != Hit::Nothing;
+                    if had_hover {
+                        v.hover = Hit::Nothing;
+                    }
+                    (tear_off, had_drop || had_hover)
+                };
+                if let Some(to) = aborted_tear_off {
+                    inner.queue.borrow_mut().push_back(FrameMsg::EndTearOff {
+                        hwnd: to.hwnd.0 as isize,
+                        reattach_at: None,
+                    });
+                }
+                if need_redraw {
                     invalidate_strip(hwnd, inner.hollow_body);
                 }
             }
@@ -1747,18 +1952,32 @@ mod tests {
 
     #[test]
     fn no_activate_applies_to_active_tab_and_buttons_but_not_inactive_tabs_or_caption() {
-        assert!(should_no_activate_on_click(Hit::TabClose(1), Some(1)));
-        assert!(should_no_activate_on_click(Hit::Tab(1), Some(1)));
-        assert!(should_no_activate_on_click(Hit::NewTab, Some(1)));
-        assert!(should_no_activate_on_click(Hit::ScrollLeft, Some(1)));
-        assert!(should_no_activate_on_click(Hit::ScrollRight, Some(1)));
-        assert!(should_no_activate_on_click(Hit::Minimize, Some(1)));
-        assert!(should_no_activate_on_click(Hit::Maximize, Some(1)));
-        assert!(should_no_activate_on_click(Hit::CloseGroup, Some(1)));
-        assert!(!should_no_activate_on_click(Hit::Tab(0), Some(1)));
-        assert!(!should_no_activate_on_click(Hit::TabClose(0), Some(1)));
-        assert!(!should_no_activate_on_click(Hit::Caption, Some(1)));
-        assert!(!should_no_activate_on_click(Hit::Nothing, Some(1)));
+        // Single-tab group (can_drag_tabs = false): active tab stays MA_NOACTIVATE.
+        assert!(should_no_activate_on_click(
+            Hit::TabClose(1),
+            Some(1),
+            false
+        ));
+        assert!(should_no_activate_on_click(Hit::Tab(1), Some(1), false));
+        // Multi-tab group (can_drag_tabs = true): active tab activates Frame so SetCapture works
+        // for drag-to-reorder and tear-off detach; TabClose still stays MA_NOACTIVATE.
+        assert!(should_no_activate_on_click(Hit::TabClose(1), Some(1), true));
+        assert!(!should_no_activate_on_click(Hit::Tab(1), Some(1), true));
+
+        assert!(should_no_activate_on_click(Hit::NewTab, Some(1), true));
+        assert!(should_no_activate_on_click(Hit::ScrollLeft, Some(1), true));
+        assert!(should_no_activate_on_click(Hit::ScrollRight, Some(1), true));
+        assert!(should_no_activate_on_click(Hit::Minimize, Some(1), true));
+        assert!(should_no_activate_on_click(Hit::Maximize, Some(1), true));
+        assert!(should_no_activate_on_click(Hit::CloseGroup, Some(1), true));
+        assert!(!should_no_activate_on_click(Hit::Tab(0), Some(1), true));
+        assert!(!should_no_activate_on_click(
+            Hit::TabClose(0),
+            Some(1),
+            true
+        ));
+        assert!(!should_no_activate_on_click(Hit::Caption, Some(1), true));
+        assert!(!should_no_activate_on_click(Hit::Nothing, Some(1), true));
     }
 
     #[test]

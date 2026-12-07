@@ -12,6 +12,10 @@ pub const RESIZE_EDGE_DIP: i32 = 8;
 pub const FRAME_BORDER_DIP: i32 = 5;
 /// Width of the close (x) button inside a tab, at the tab's right end.
 pub const TAB_CLOSE_W_DIP: i32 = 28;
+/// Vertical drag distance above the tab strip that triggers Chrome-style tear-off detach.
+pub const TEAR_OFF_TOP_DIP: i32 = 24;
+/// Vertical drag distance below the tab strip that triggers Chrome-style tear-off detach.
+pub const TEAR_OFF_BOTTOM_DIP: i32 = 28;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Rect {
@@ -330,6 +334,74 @@ pub fn nc_hit(frame: Rect, x: i32, y: i32, dpi: u32) -> NcZone {
     }
 }
 
+/// Returns `true` when a tab drag's client-space `y` has exited the strip corridor far
+/// enough vertically to tear off into a standalone floating window (Chrome-style detach).
+pub fn is_tear_off_y(y: i32, dpi: u32) -> bool {
+    let strip_h = scale(STRIP_HEIGHT_DIP, dpi);
+    y < -scale(TEAR_OFF_TOP_DIP, dpi) || y > strip_h + scale(TEAR_OFF_BOTTOM_DIP, dpi)
+}
+
+/// Maps a client-space horizontal cursor position `x` on the tab strip to the nearest
+/// tab insertion boundary in `0..=tab_count` for drag-to-reattach drop indicators.
+pub fn drop_insert_slot(strip_w: i32, tab_count: usize, dpi: u32, scroll_x: i32, x: i32) -> usize {
+    if tab_count == 0 {
+        return 0;
+    }
+    let sl = strip_layout(strip_w, tab_count, dpi, scroll_x);
+    let tw = sl.tab_w.max(1);
+    let rel_x = (x - sl.tabs_left).saturating_add(sl.scroll_x);
+    let slot = (rel_x.saturating_add(tw / 2)).max(0) / tw;
+    (slot as usize).min(tab_count)
+}
+
+/// Computes a floating window `Rect` and `(grab_x, grab_y)` title-bar offset when a tab
+/// tears off at `(cursor_x, cursor_y)` on `monitor`.
+/// Uses `original_rect`'s size when it is a sensible floating size (smaller than 92% of the
+/// monitor); otherwise defaults to 78% × 80% of the monitor work area.
+pub fn detached_window_rect(
+    cursor_x: i32,
+    cursor_y: i32,
+    original_rect: Rect,
+    monitor: Rect,
+    dpi: u32,
+) -> (Rect, i32, i32) {
+    let mon_w = monitor.width().max(400);
+    let mon_h = monitor.height().max(300);
+    let orig_w = original_rect.width();
+    let orig_h = original_rect.height();
+    let max_floating_w = mon_w * 92 / 100;
+    let max_floating_h = mon_h * 92 / 100;
+
+    let (w, h) =
+        if orig_w >= 600 && orig_h >= 400 && (orig_w < max_floating_w || orig_h < max_floating_h) {
+            (orig_w.min(mon_w), orig_h.min(mon_h))
+        } else {
+            let min_w = 640.min(mon_w);
+            let min_h = 440.min(mon_h);
+            (
+                (mon_w * 78 / 100).clamp(min_w, mon_w),
+                (mon_h * 80 / 100).clamp(min_h, mon_h),
+            )
+        };
+
+    let half_w = w / 2;
+    let grab_x = half_w.clamp(
+        scale(80, dpi).min(half_w),
+        (w - scale(140, dpi)).max(half_w),
+    );
+    let grab_y = scale(18, dpi).min((h / 4).max(1));
+
+    let left = cursor_x - grab_x;
+    let top = (cursor_y - grab_y).max(monitor.top);
+    let rect = Rect {
+        left,
+        top,
+        right: left + w,
+        bottom: top + h,
+    };
+    (rect, cursor_x - rect.left, cursor_y - rect.top)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -610,5 +682,61 @@ mod tests {
                 bottom: 500
             }
         );
+    }
+
+    #[test]
+    fn tear_off_y_respects_strip_corridor_and_dpi() {
+        // At 96 DPI: strip_h = 34, top = -24, bottom = 34 + 28 = 62.
+        assert!(!is_tear_off_y(0, 96));
+        assert!(!is_tear_off_y(34, 96));
+        assert!(!is_tear_off_y(-24, 96));
+        assert!(!is_tear_off_y(62, 96));
+        assert!(is_tear_off_y(-25, 96));
+        assert!(is_tear_off_y(63, 96));
+
+        // At 192 DPI (200%): strip_h = 68, top = -48, bottom = 68 + 56 = 124.
+        assert!(!is_tear_off_y(124, 192));
+        assert!(is_tear_off_y(125, 192));
+        assert!(is_tear_off_y(-49, 192));
+    }
+
+    #[test]
+    fn drop_insert_slot_snaps_to_nearest_boundary() {
+        assert_eq!(drop_insert_slot(1000, 0, 96, 0, 50), 0);
+        let tw = tab_width(1000, 3, 96); // 240
+        assert_eq!(drop_insert_slot(1000, 3, 96, 0, 10), 0);
+        assert_eq!(drop_insert_slot(1000, 3, 96, 0, tw - 10), 1);
+        assert_eq!(drop_insert_slot(1000, 3, 96, 0, tw + 10), 1);
+        assert_eq!(drop_insert_slot(1000, 3, 96, 0, tw * 2 + 20), 2);
+        assert_eq!(drop_insert_slot(1000, 3, 96, 0, tw * 3 + 50), 3);
+    }
+
+    #[test]
+    fn detached_window_rect_uses_floating_original_or_fallback_and_clamps_top() {
+        let mon = Rect {
+            left: 0,
+            top: 40,
+            right: 1920,
+            bottom: 1080,
+        };
+        // Normal floating original rect is preserved in size.
+        let floating = Rect {
+            left: 100,
+            top: 100,
+            right: 1100,
+            bottom: 800,
+        };
+        let (r, gx, gy) = detached_window_rect(800, 200, floating, mon, 96);
+        assert_eq!(r.width(), 1000);
+        assert_eq!(r.height(), 700);
+        assert_eq!(r.left + gx, 800);
+        assert_eq!(r.top + gy, 200);
+
+        // Fullscreen/maximized original rect falls back to 78% x 80% floating window.
+        let (r2, _, _) = detached_window_rect(960, 45, mon, mon, 96);
+        assert_eq!(r2.width(), 1920 * 78 / 100);
+        assert_eq!(r2.height(), 1040 * 80 / 100);
+        // Top is clamped so title bar never escapes above monitor work area.
+        assert_eq!(r2.top, mon.top);
     }
 }

@@ -318,6 +318,7 @@ pub struct TabStripRenderer {
     badge_format: Option<IDWriteTextFormat>,
     text_format_dpi: u32,
     hover: Hit,
+    drop_indicator: Option<usize>,
     active_geo_cache: Option<(ActiveGeoKey, ID2D1PathGeometry)>,
     title_wide_buf: Vec<u16>,
 }
@@ -345,6 +346,7 @@ impl TabStripRenderer {
             badge_format: None,
             text_format_dpi: 0,
             hover: Hit::Nothing,
+            drop_indicator: None,
             active_geo_cache: None,
             title_wide_buf: Vec::new(),
         })
@@ -377,6 +379,10 @@ impl TabStripRenderer {
 
     pub fn set_hover(&mut self, hit: Hit) {
         self.hover = hit;
+    }
+
+    pub fn set_drop_indicator(&mut self, slot: Option<usize>) {
+        self.drop_indicator = slot;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -463,6 +469,7 @@ impl TabStripRenderer {
                 self.app,
                 &self.palette,
                 self.hover,
+                self.drop_indicator,
                 rt,
                 brushes,
                 text_fmt,
@@ -752,6 +759,7 @@ fn paint_strip(
     app: AppKind,
     palette: &Palette,
     hover: Hit,
+    drop_indicator: Option<usize>,
     rt: &ID2D1DCRenderTarget,
     brushes: &Brushes,
     text_format: &IDWriteTextFormat,
@@ -962,6 +970,25 @@ fn paint_strip(
                 &brushes.glyph
             };
             draw_cross(rt, cx, tab_cy, close_half, close_brush, stroke);
+        }
+
+        if let Some(slot) = drop_indicator {
+            let clamped = slot.min(titles.len());
+            let ix = (sl.tabs_left + (clamped as i32).saturating_mul(tw) - sl.scroll_x) as f32;
+            let bar_w = (3.0 * scale_f).max(2.0);
+            let max_bx = (clip_right - bar_w).max(clip_left + 1.0);
+            let bx = ix.clamp(clip_left + 1.0, max_bx);
+            let bar_rr = D2D1_ROUNDED_RECT {
+                rect: rect_f(
+                    bx,
+                    top_margin,
+                    bx + bar_w,
+                    (strip_hf - 4.0 * scale_f).max(top_margin + 2.0),
+                ),
+                radiusX: bar_w * 0.5,
+                radiusY: bar_w * 0.5,
+            };
+            rt.FillRoundedRectangle(&bar_rr, &brushes.accent);
         }
 
         rt.PopAxisAlignedClip();

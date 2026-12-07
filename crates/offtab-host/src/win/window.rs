@@ -1,14 +1,15 @@
 use offtab_core::layout::Rect;
 use offtab_core::style::WindowStyles;
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetAncestor, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongPtrW,
+    GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindow, GetWindowLongPtrW,
     GetWindowPlacement, GetWindowRect, GetWindowTextW, IsIconic, IsWindow, IsWindowVisible,
     IsZoomed, PostMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     ShowWindowAsync, GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT, GW_OWNER, HWND_TOP,
     SC_MINIMIZE, SHOW_WINDOW_CMD, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOW,
-    SW_SHOWNORMAL, WINDOWPLACEMENT, WM_CLOSE, WM_SYSCOMMAND,
+    SW_SHOWNORMAL, WINDOWPLACEMENT, WM_CLOSE, WM_SYSCOMMAND, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 
 pub fn is_window(hwnd: HWND) -> bool {
@@ -384,4 +385,75 @@ pub fn set_rect(hwnd: HWND, r: Rect) {
             SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         )
     };
+}
+
+/// Returns the current cursor position in screen coordinates.
+pub fn cursor_pos() -> Option<(i32, i32)> {
+    let mut pt = POINT::default();
+    // SAFETY: valid out-pointer for read-only cursor query.
+    unsafe { GetCursorPos(&mut pt) }.ok()?;
+    Some((pt.x, pt.y))
+}
+
+/// Returns `true` when the primary mouse button is currently held down.
+pub fn is_lbutton_down() -> bool {
+    // SAFETY: read-only asynchronous key state query.
+    unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 }
+}
+
+/// Asynchronously moves a floating detached window to `(left, top)` at the top of Z-order
+/// without activating it or changing its size (used during Chrome-style live tear-off drag).
+pub fn move_top_async(hwnd: HWND, left: i32, top: i32) {
+    // SAFETY: asynchronous move on a live window handle without changing activation.
+    let _ = unsafe {
+        SetWindowPos(
+            hwnd,
+            Some(HWND_TOP),
+            left,
+            top,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+        )
+    };
+}
+
+/// Returns `true` if `target_a` or `target_b` is unobstructed at screen point `(x, y)`
+/// beneath `dragged` (no visible, non-toolwindow foreign application sits between
+/// `dragged` and the target covering `(x, y)`). Prevents accidentally re-docking a
+/// detached Office window into a `Frame` hidden behind another app like Chrome.
+pub fn is_drop_target_visible_under(
+    dragged: HWND,
+    target_a: HWND,
+    target_b: Option<HWND>,
+    x: i32,
+    y: i32,
+) -> bool {
+    let mut cur = dragged;
+    for _ in 0..64 {
+        // SAFETY: read-only Z-order traversal.
+        let Ok(next) = (unsafe { GetWindow(cur, GW_HWNDNEXT) }) else {
+            return false;
+        };
+        if next.0.is_null() {
+            return false;
+        }
+        cur = next;
+        if cur == target_a || Some(cur) == target_b {
+            return true;
+        }
+        if !is_visible(cur) || is_iconic(cur) {
+            continue;
+        }
+        let ex = get_styles(cur).ex_style;
+        if ex & (WS_EX_TOOLWINDOW.0 | WS_EX_TRANSPARENT.0) != 0 {
+            continue;
+        }
+        if let Some(r) = get_rect(cur) {
+            if x >= r.left && x < r.right && y >= r.top && y < r.bottom {
+                return false;
+            }
+        }
+    }
+    false
 }
