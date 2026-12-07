@@ -195,6 +195,9 @@ fn detect_blocking_policies() -> Vec<String> {
         if read_reg_dword(HKEY_CURRENT_USER, &user_key, "DisableAllAddins") == Some(1) {
             blocks.push(format!("HKCU\\{user_key}\\DisableAllAddins = 1"));
         }
+        if read_reg_dword(HKEY_CURRENT_USER, &user_key, "RequireAddinSig") == Some(1) {
+            blocks.push(format!("HKCU\\{user_key}\\RequireAddinSig = 1"));
+        }
     }
     blocks
 }

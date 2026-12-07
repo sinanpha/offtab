@@ -12,10 +12,9 @@ use windows::Win32::UI::WindowsAndMessaging::{WS_MAXIMIZE, WS_VISIBLE};
 use crate::paths;
 use crate::restore::taskbar_set_tab;
 use crate::win::window::{
-    get_rect, get_restore_rect, get_styles, hide_window_async, is_iconic, is_visible, is_window,
-    is_zoomed, post_close, raise_and_position, set_ex_style_only, set_foreground, set_rect,
-    set_styles, set_styles_and_rect, show_maximize, show_normal, show_restore, show_window,
-    window_text,
+    get_rect, get_restore_rect, get_styles, is_iconic, is_visible, is_window, is_zoomed,
+    post_close, raise_and_position, set_ex_style_only, set_foreground, set_rect, set_styles,
+    set_styles_and_rect, show_maximize, show_normal, show_restore, show_window, window_text,
 };
 
 /// Rejects Windows' minimized `(-32000, -32000)` sentinel and degenerate tiny rects while
@@ -181,15 +180,6 @@ pub fn activate_tab(hwnd: HWND, doc_rect: Rect) {
     });
     raise_and_position(hwnd, doc_rect, vis, pos_ok);
     set_foreground(hwnd);
-}
-
-/// Asynchronously hides a visible attached Office window (used on minimize/move/resize,
-/// not on regular tab switches so Word keeps its GPU surface warm).
-#[allow(dead_code)]
-pub fn hide_tab(hwnd: HWND) {
-    if is_window(hwnd) && is_visible(hwnd) {
-        hide_window_async(hwnd);
-    }
 }
 
 /// Politely asks an Office document window to close via `WM_CLOSE`.

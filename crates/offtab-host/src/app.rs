@@ -9,22 +9,15 @@ use offtab_core::ipc::ClientMsg;
 use offtab_core::layout::{self, Rect, STRIP_HEIGHT_DIP};
 use offtab_core::model::{Group, Model, Tab, TabState};
 use offtab_core::state::{self, GroupGeometry, PersistedState};
-use windows::core::{w, IUnknown, Interface, GUID, PCWSTR};
 use windows::Win32::Foundation::HWND;
-use windows::Win32::System::Com::{
-    CLSIDFromProgID, CoInitializeEx, CoUninitialize, IDispatch, COINIT_APARTMENTTHREADED,
-    DISPATCH_METHOD, DISPATCH_PROPERTYGET, DISPPARAMS,
-};
-use windows::Win32::System::Ole::GetActiveObject;
-use windows::Win32::System::Variant::{VariantClear, VARIANT, VT_DISPATCH};
-use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    IsZoomed, ShowWindow, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL,
+    IsZoomed, ShowWindow, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
 };
 
 use crate::adopt;
 use crate::frame::{Frame, FrameMsg};
 use crate::ipc::IpcEvent;
+use crate::office_com;
 use crate::paths;
 use crate::watch::WatchEvent;
 use crate::win;
@@ -52,6 +45,7 @@ pub struct App {
     last_minimized: BTreeMap<AppKind, (isize, Instant)>,
     taskbar_owner: BTreeMap<AppKind, isize>,
     taskbar_hidden: BTreeSet<isize>,
+    path_resolver: office_com::PathResolver,
 }
 
 impl App {
@@ -71,6 +65,7 @@ impl App {
             last_minimized: BTreeMap::new(),
             taskbar_owner: BTreeMap::new(),
             taskbar_hidden: BTreeSet::new(),
+            path_resolver: office_com::PathResolver::new(),
         }
     }
 
@@ -186,6 +181,9 @@ impl App {
             if adopted_in_app > 0 {
                 self.update_watched_hwnds();
                 self.sync_group(app);
+                if !self.sandbox_only {
+                    self.path_resolver.request(app);
+                }
                 adopted_total += adopted_in_app;
             } else {
                 self.frames.remove(&app);
@@ -294,6 +292,9 @@ impl App {
             }
             if changed {
                 self.refresh_strip(app);
+                if !self.sandbox_only {
+                    self.path_resolver.request(app);
+                }
             }
             return;
         }
@@ -355,6 +356,9 @@ impl App {
                 self.model.activate(raw);
                 self.update_watched_hwnds();
                 self.sync_group(app);
+                if !self.sandbox_only && self.model.tab(raw).is_some_and(|t| t.path.is_none()) {
+                    self.path_resolver.request(app);
+                }
             }
             Err(e) => {
                 eprintln!("không nhận được cửa sổ mới HWND 0x{:X} ({e})", raw);
@@ -1011,6 +1015,50 @@ impl App {
         }
     }
 
+    /// Drains async COM `FullName` lookups, enriching tracked tabs with real file paths
+    /// (enabling `:2` numbering, full-path tooltips, and remembered detached tabs even for
+    /// documents opened after Office startup or renamed via `Save As`).
+    pub fn poll_resolved_paths(&mut self) {
+        for (app, windows) in self.path_resolver.drain() {
+            let mut strip_changed = false;
+            let mut to_auto_detach = Vec::new();
+            for w in windows {
+                if self.model.app_of(w.hwnd) != Some(app) {
+                    continue;
+                }
+                let mut tab_attached = false;
+                if let Some(group) = self.model.group_mut(app) {
+                    if let Some(tab) = group.tabs.iter_mut().find(|t| t.hwnd == w.hwnd) {
+                        tab_attached = tab.state == TabState::Attached;
+                        if w.path.is_some() && tab.path != w.path {
+                            tab.path = w.path.clone();
+                            strip_changed = true;
+                        }
+                        let cleaned = clean_tab_title(&w.title, tab.path.as_deref(), app);
+                        if !cleaned.is_empty() && tab.title != cleaned {
+                            tab.title = cleaned;
+                            strip_changed = true;
+                        }
+                    }
+                }
+                if tab_attached
+                    && w.path
+                        .as_deref()
+                        .is_some_and(|p| contains_detached_path(&self.persisted.detached_paths, p))
+                {
+                    to_auto_detach.push(w.hwnd);
+                }
+            }
+            for raw_hwnd in to_auto_detach {
+                self.detach_tab_by_hwnd(app, raw_hwnd);
+                strip_changed = false;
+            }
+            if strip_changed {
+                self.refresh_strip(app);
+            }
+        }
+    }
+
     pub fn has_ipc_clients(&self) -> bool {
         !self.connected_clients.is_empty()
     }
@@ -1177,7 +1225,7 @@ impl App {
                 }
             }
             FrameMsg::NewTab => {
-                spawn_new_document(app);
+                office_com::spawn_new_document(app);
             }
             FrameMsg::Minimize => {
                 let active_doc = self
@@ -1272,14 +1320,31 @@ impl App {
             }
             FrameMsg::Detach(visual_index) => self.detach_tab(app, visual_index),
             FrameMsg::Reattach(visual_index) => self.reattach_tab(app, visual_index),
+            FrameMsg::ReorderTab { from, to } => {
+                if self.model.reorder_attached(app, from, to) {
+                    self.refresh_strip(app);
+                }
+            }
         }
     }
 
     fn detach_tab(&mut self, app: AppKind, visual_index: usize) {
-        let Some(tab) = self
+        let Some(raw_hwnd) = self
             .tab_at_visual_index(app, visual_index)
             .filter(|(_, t)| t.state == TabState::Attached)
-            .map(|(_, t)| t.clone())
+            .map(|(_, t)| t.hwnd)
+        else {
+            return;
+        };
+        self.detach_tab_by_hwnd(app, raw_hwnd);
+    }
+
+    fn detach_tab_by_hwnd(&mut self, app: AppKind, raw_hwnd: isize) {
+        let Some(tab) = self
+            .model
+            .tab(raw_hwnd)
+            .filter(|t| t.state == TabState::Attached)
+            .cloned()
         else {
             return;
         };
@@ -1348,6 +1413,9 @@ impl App {
                 }
                 self.update_watched_hwnds();
                 self.sync_group(app);
+                if !self.sandbox_only && path.is_none() {
+                    self.path_resolver.request(app);
+                }
             }
             Err(e) => {
                 eprintln!("không nhập lại được cửa sổ HWND 0x{:X} ({e})", raw_hwnd);
@@ -1370,6 +1438,7 @@ impl App {
         let all_titles = self.model.display_titles(app);
         let order = visual_order(group);
         let titles: Vec<String> = order.iter().map(|&i| all_titles[i].clone()).collect();
+        let tooltips = build_tooltips(group, &all_titles, &order);
         let detached: Vec<bool> = order
             .iter()
             .map(|&i| group.tabs[i].state == TabState::Detached)
@@ -1378,6 +1447,7 @@ impl App {
             .active
             .and_then(|a| order.iter().position(|&idx| idx == a));
         frame.set_tabs_with_states(titles, detached, visual_active);
+        frame.set_tooltips(tooltips);
         frame.redraw();
     }
 
@@ -1396,6 +1466,7 @@ impl App {
         let all_titles = self.model.display_titles(app);
         let order = visual_order(group);
         let titles: Vec<String> = order.iter().map(|&i| all_titles[i].clone()).collect();
+        let tooltips = build_tooltips(group, &all_titles, &order);
         let detached: Vec<bool> = order
             .iter()
             .map(|&i| group.tabs[i].state == TabState::Detached)
@@ -1420,6 +1491,7 @@ impl App {
         let minimized_group = frame.is_minimized_group();
 
         frame.set_tabs_with_states(titles, detached, visual_active);
+        frame.set_tooltips(tooltips);
         frame.set_group_docs(active_hwnd, all_attached.clone());
 
         if minimized_group {
@@ -1552,160 +1624,17 @@ fn remove_detached_path(set: &mut BTreeSet<String>, path: &str) -> bool {
     set.len() != before
 }
 
-pub(crate) fn new_tab_command(app: AppKind) -> (&'static str, Option<&'static str>) {
-    match app {
-        AppKind::Word => ("winword.exe", Some("/w")),
-        AppKind::Excel => ("excel.exe", None),
-        AppKind::PowerPoint => ("powerpnt.exe", None),
-    }
-}
-
-pub(crate) fn office_com_new_doc_spec(app: AppKind) -> (&'static str, &'static str) {
-    match app {
-        AppKind::Word => ("Word.Application", "Documents"),
-        AppKind::Excel => ("Excel.Application", "Workbooks"),
-        AppKind::PowerPoint => ("PowerPoint.Application", "Presentations"),
-    }
-}
-
-/// HRESULTs returned by Office Automation when a modal dialog or in-cell editor is active.
-/// In those states we should not spawn a duplicate Office process via `ShellExecuteW`.
-pub(crate) fn is_office_busy_hresult(code: i32) -> bool {
-    const RPC_E_CALL_REJECTED: i32 = 0x8001_0001_u32 as i32;
-    const RPC_E_SERVERCALL_RETRYLATER: i32 = 0x8001_010A_u32 as i32;
-    const VBA_E_IGNORE: i32 = 0x800A_C472_u32 as i32;
-    matches!(
-        code,
-        RPC_E_CALL_REJECTED | RPC_E_SERVERCALL_RETRYLATER | VBA_E_IGNORE
-    )
-}
-
-const LOCALE_USER_DEFAULT: u32 = 0x0400;
-
-unsafe fn com_get_dispid(disp: &IDispatch, name: &str) -> Result<i32, i32> {
-    let mut wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-    let name_ptr = PCWSTR(wide.as_mut_ptr());
-    let mut dispid = 0i32;
-    disp.GetIDsOfNames(
-        &GUID::zeroed(),
-        &name_ptr as *const PCWSTR,
-        1,
-        LOCALE_USER_DEFAULT,
-        &mut dispid,
-    )
-    .map_err(|e| e.code().0)?;
-    Ok(dispid)
-}
-
-/// Asks the running Office instance (via ROT `GetActiveObject`) to create a fresh blank
-/// document/workbook/presentation inside the existing process (`Documents.Add`, `Workbooks.Add`,
-/// `Presentations.Add`), releasing every COM reference immediately before returning.
-fn try_com_new_document(app: AppKind) -> Result<(), i32> {
-    // SAFETY: short-lived STA COM init on a dedicated helper thread, paired with CoUninitialize.
-    let co_init_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
-    let result = (|| -> Result<(), i32> {
-        let (prog_id, collection_prop) = office_com_new_doc_spec(app);
-        let prog_w: Vec<u16> = prog_id.encode_utf16().chain(std::iter::once(0)).collect();
-        // SAFETY: valid null-terminated ProgID; all COM interfaces are dropped before CoUninitialize.
-        unsafe {
-            let clsid = CLSIDFromProgID(PCWSTR(prog_w.as_ptr())).map_err(|e| e.code().0)?;
-            let mut unk: Option<IUnknown> = None;
-            GetActiveObject(&clsid, None, &mut unk).map_err(|e| e.code().0)?;
-            let app_disp: IDispatch = unk.ok_or(-1)?.cast().map_err(|e| e.code().0)?;
-
-            let prop_dispid = com_get_dispid(&app_disp, collection_prop)?;
-            let mut params = DISPPARAMS::default();
-            let mut col_var = VARIANT::default();
-            let get_res = app_disp.Invoke(
-                prop_dispid,
-                &GUID::zeroed(),
-                LOCALE_USER_DEFAULT,
-                DISPATCH_PROPERTYGET,
-                &mut params,
-                Some(&mut col_var),
-                None,
-                None,
-            );
-            let col_disp = if get_res.is_ok() {
-                let inner = &col_var.Anonymous.Anonymous;
-                if inner.vt == VT_DISPATCH {
-                    inner.Anonymous.pdispVal.as_ref().cloned()
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            let _ = VariantClear(&mut col_var);
-            get_res.map_err(|e| e.code().0)?;
-            let col_disp = col_disp.ok_or(-1)?;
-
-            let add_dispid = com_get_dispid(&col_disp, "Add")?;
-            let mut add_params = DISPPARAMS::default();
-            let mut add_res = VARIANT::default();
-            let invoke_res = col_disp.Invoke(
-                add_dispid,
-                &GUID::zeroed(),
-                LOCALE_USER_DEFAULT,
-                DISPATCH_METHOD,
-                &mut add_params,
-                Some(&mut add_res),
-                None,
-                None,
-            );
-            let _ = VariantClear(&mut add_res);
-            invoke_res.map_err(|e| e.code().0)?;
-            Ok(())
-        }
-    })();
-    if co_init_ok {
-        // SAFETY: all COM objects above have been dropped before uninitializing this thread's STA.
-        unsafe { CoUninitialize() };
-    }
-    result
-}
-
-fn spawn_new_document(app: AppKind) {
-    let spawned = std::thread::Builder::new()
-        .name("offtab-new-tab".into())
-        .spawn(move || match try_com_new_document(app) {
-            Ok(()) => {}
-            Err(code) if is_office_busy_hresult(code) => {}
-            Err(_) => shell_execute_new_document(app),
-        });
-    if spawned.is_err() {
-        shell_execute_new_document(app);
-    }
-}
-
-fn shell_execute_new_document(app: AppKind) {
-    let (exe, args) = new_tab_command(app);
-    let exe_w: Vec<u16> = exe.encode_utf16().chain(std::iter::once(0)).collect();
-    let args_w: Option<Vec<u16>> =
-        args.map(|a| a.encode_utf16().chain(std::iter::once(0)).collect());
-    let params = args_w
-        .as_ref()
-        .map(|v| PCWSTR(v.as_ptr()))
-        .unwrap_or(PCWSTR::null());
-
-    // SAFETY: valid null-terminated wide strings; ShellExecuteW launches the Office app.
-    let res = unsafe {
-        ShellExecuteW(
-            None,
-            w!("open"),
-            PCWSTR(exe_w.as_ptr()),
-            params,
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        )
-    };
-    if (res.0 as usize) <= 32 {
-        eprintln!(
-            "không mở được tài liệu mới cho {} (ShellExecuteW={})",
-            app.display_name(),
-            res.0 as usize
-        );
-    }
+fn build_tooltips(group: &Group, all_titles: &[String], order: &[usize]) -> Vec<String> {
+    order
+        .iter()
+        .map(|&i| {
+            let title = &all_titles[i];
+            match group.tabs[i].path.as_deref() {
+                Some(path) if !path.is_empty() => format!("{title}\n{path}"),
+                _ => title.clone(),
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1714,33 +1643,6 @@ mod tests {
     use offtab_core::layout::Rect;
     use offtab_core::model::Tab;
     use offtab_core::style::WindowStyles;
-
-    #[test]
-    fn new_tab_command_matches_each_office_app() {
-        assert_eq!(new_tab_command(AppKind::Word), ("winword.exe", Some("/w")));
-        assert_eq!(new_tab_command(AppKind::Excel), ("excel.exe", None));
-        assert_eq!(new_tab_command(AppKind::PowerPoint), ("powerpnt.exe", None));
-    }
-
-    #[test]
-    fn office_com_new_doc_spec_and_busy_hresults_match_all_three_apps() {
-        assert_eq!(
-            office_com_new_doc_spec(AppKind::Word),
-            ("Word.Application", "Documents")
-        );
-        assert_eq!(
-            office_com_new_doc_spec(AppKind::Excel),
-            ("Excel.Application", "Workbooks")
-        );
-        assert_eq!(
-            office_com_new_doc_spec(AppKind::PowerPoint),
-            ("PowerPoint.Application", "Presentations")
-        );
-        assert!(is_office_busy_hresult(0x8001_0001_u32 as i32));
-        assert!(is_office_busy_hresult(0x8001_010A_u32 as i32));
-        assert!(is_office_busy_hresult(0x800A_C472_u32 as i32));
-        assert!(!is_office_busy_hresult(0x8004_01E3_u32 as i32)); // MK_E_UNAVAILABLE
-    }
 
     #[test]
     fn close_tab_does_not_remove_tab_from_model_immediately() {

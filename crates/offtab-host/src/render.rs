@@ -371,6 +371,10 @@ impl TabStripRenderer {
         }
     }
 
+    pub fn theme(&self) -> ThemeMode {
+        self.theme
+    }
+
     pub fn set_hover(&mut self, hit: Hit) {
         self.hover = hit;
     }

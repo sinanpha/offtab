@@ -13,6 +13,8 @@ use crate::detect::Bitness;
 
 pub const PROG_ID: &str = "OffTab.Connect";
 pub const CLSID_STR: &str = "{7E4C9A10-3B2F-4D88-9A41-6F8E2C1B4D01}";
+const UNINSTALL_PARENT: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
+const UNINSTALL_KEY_NAME: &str = "OffTab";
 const OFFICE_APPS: [&str; 3] = ["Word", "Excel", "PowerPoint"];
 
 fn wow64_view(bitness: Bitness) -> REG_SAM_FLAGS {
@@ -22,8 +24,8 @@ fn wow64_view(bitness: Bitness) -> REG_SAM_FLAGS {
     }
 }
 
-/// Đăng ký COM InprocServer32 + Office Addins cho Word, Excel, PowerPoint dưới HKCU.
-pub fn register_hkcu(bitness: Bitness, dll_path: &Path) -> Result<(), String> {
+/// Đăng ký COM InprocServer32 + Office Addins cho Word, Excel, PowerPoint + mục Installed Apps dưới HKCU.
+pub fn register_hkcu(bitness: Bitness, dll_path: &Path, setup_exe: &Path) -> Result<(), String> {
     let view = wow64_view(bitness);
     let dll_str = dll_path.to_string_lossy();
 
@@ -63,6 +65,38 @@ pub fn register_hkcu(bitness: Bitness, dll_path: &Path) -> Result<(), String> {
         set_reg_dword(&addin_key, "CommandLineSafe", 1, view)?;
     }
 
+    // 4. Đăng ký mục gỡ cài đặt trong Windows Settings -> Installed Apps (HKCU, không cần Admin).
+    let uninstall_key = format!(r"{UNINSTALL_PARENT}\{UNINSTALL_KEY_NAME}");
+    let install_loc = setup_exe
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let uninstall_cmd = format!("\"{}\" --uninstall", setup_exe.display());
+    set_reg_sz(&uninstall_key, "DisplayName", "OffTab", KEY_WOW64_64KEY)?;
+    set_reg_sz(
+        &uninstall_key,
+        "DisplayVersion",
+        env!("CARGO_PKG_VERSION"),
+        KEY_WOW64_64KEY,
+    )?;
+    set_reg_sz(&uninstall_key, "Publisher", "OffTab", KEY_WOW64_64KEY)?;
+    if !install_loc.is_empty() {
+        set_reg_sz(
+            &uninstall_key,
+            "InstallLocation",
+            &install_loc,
+            KEY_WOW64_64KEY,
+        )?;
+    }
+    set_reg_sz(
+        &uninstall_key,
+        "UninstallString",
+        &uninstall_cmd,
+        KEY_WOW64_64KEY,
+    )?;
+    set_reg_dword(&uninstall_key, "NoModify", 1, KEY_WOW64_64KEY)?;
+    set_reg_dword(&uninstall_key, "NoRepair", 1, KEY_WOW64_64KEY)?;
+
     Ok(())
 }
 
@@ -71,6 +105,7 @@ pub fn unregister_hkcu() {
     for view in [KEY_WOW64_64KEY, KEY_WOW64_32KEY] {
         delete_tree(r"Software\Classes", PROG_ID, view);
         delete_tree(r"Software\Classes\CLSID", CLSID_STR, view);
+        delete_tree(UNINSTALL_PARENT, UNINSTALL_KEY_NAME, view);
         for app in OFFICE_APPS {
             let parent = format!(r"Software\Microsoft\Office\{app}\Addins");
             delete_tree(&parent, PROG_ID, view);

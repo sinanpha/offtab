@@ -9,8 +9,14 @@ use serde::{Deserialize, Serialize};
 use crate::app::AppKind;
 use crate::model::Hwnd;
 
-/// Named pipe endpoint shared by `offtab-host` and `offtab-addin`.
+/// Named pipe endpoint base shared by `offtab-host` and `offtab-addin`.
 pub const PIPE_NAME: &str = r"\\.\pipe\offtab";
+
+/// Builds a per-Windows-session named pipe path (`\\.\pipe\offtab-s<session_id>`) so
+/// multiple logged-in users or RDP sessions on the same machine never collide.
+pub fn session_pipe_name(session_id: u32) -> String {
+    format!(r"{PIPE_NAME}-s{session_id}")
+}
 
 /// Named mutex guarding single-instance `offtab-host` startup.
 pub const HOST_MUTEX_NAME: &str = r"Local\OffTab.Host";
@@ -186,5 +192,11 @@ mod tests {
         let json = std::str::from_utf8(&buf[4..]).unwrap();
         assert!(json.contains("\"type\":\"Bye\""));
         assert!(json.contains("\"pid\":123"));
+    }
+
+    #[test]
+    fn session_pipe_name_appends_windows_session_id() {
+        assert_eq!(session_pipe_name(1), r"\\.\pipe\offtab-s1");
+        assert_eq!(session_pipe_name(42), r"\\.\pipe\offtab-s42");
     }
 }

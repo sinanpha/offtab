@@ -203,7 +203,7 @@ fn run_install(env: &OfficeEnvironment) -> Result<PathBuf, String> {
         let _ = copy_if_different(&cur_exe, &setup_dst);
     }
 
-    registry::register_hkcu(env.bitness, &addin_dst)?;
+    registry::register_hkcu(env.bitness, &addin_dst, &setup_dst)?;
     Ok(bin_dir)
 }
 
@@ -237,11 +237,15 @@ fn run_uninstall() -> ExitCode {
     println!("  2. Xoá các khoá Registry HKCU của OffTab...");
     registry::unregister_hkcu();
 
-    // Bước 3: xoá file nhị phân (bỏ qua chính offtab-setup.exe nếu đang chạy từ chính bin_dir).
+    // Bước 3: xoá file nhị phân, state.json và thư mục nếu rỗng.
     if let Ok(bin_dir) = install_bin_dir() {
         println!("  3. Dọn dẹp thư mục {}...", bin_dir.display());
-        for name in ["offtab.exe", "offtab_addin.dll"] {
+        let cur_exe = std::env::current_exe().ok();
+        for name in ["offtab.exe", "offtab_addin.dll", "offtab-setup.exe"] {
             let p = bin_dir.join(name);
+            if name == "offtab-setup.exe" && cur_exe.as_deref() == Some(p.as_path()) {
+                continue;
+            }
             if p.is_file() {
                 if let Err(e) = fs::remove_file(&p) {
                     eprintln!(
@@ -250,6 +254,16 @@ fn run_uninstall() -> ExitCode {
                     );
                 }
             }
+        }
+        let _ = fs::remove_dir(&bin_dir);
+        if let Some(root_dir) = bin_dir.parent() {
+            for state_name in ["state.json", "state.json.tmp"] {
+                let sp = root_dir.join(state_name);
+                if sp.is_file() {
+                    let _ = fs::remove_file(&sp);
+                }
+            }
+            let _ = fs::remove_dir(root_dir);
         }
     }
 

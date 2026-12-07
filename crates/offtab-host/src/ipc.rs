@@ -16,12 +16,13 @@ use windows::Win32::Storage::FileSystem::{
     FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING,
 };
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_TYPE_BYTE,
-    PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_REJECT_REMOTE_CLIENTS,
+    PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
+use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::{
-    CreateMutexW, GetCurrentThreadId, OpenProcess, WaitForSingleObject, INFINITE,
-    PROCESS_SYNCHRONIZE,
+    CreateMutexW, GetCurrentProcessId, GetCurrentThreadId, OpenProcess, WaitForSingleObject,
+    INFINITE, PROCESS_SYNCHRONIZE,
 };
 use windows::Win32::System::IO::CancelIoEx;
 use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_APP};
@@ -76,11 +77,25 @@ pub struct IpcServer {
     accept_thread: Option<JoinHandle<()>>,
 }
 
+/// Returns the session-scoped Named Pipe endpoint (`\\.\pipe\offtab-s<sid>`) for the
+/// current Windows logon session, falling back to `PIPE_NAME` if the session query fails.
+pub fn current_session_pipe_name() -> String {
+    let mut session_id = 0u32;
+    // SAFETY: read-only session ID lookup for the current process.
+    let ok = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session_id) }.is_ok();
+    if ok {
+        ipc::session_pipe_name(session_id)
+    } else {
+        PIPE_NAME.to_string()
+    }
+}
+
 impl IpcServer {
     pub fn start(tx: Sender<IpcEvent>) -> windows::core::Result<Self> {
         // SAFETY: returns calling UI thread's ID so worker threads can wake GetMessageW.
         let wake_tid = unsafe { GetCurrentThreadId() };
-        Self::start_named(PIPE_NAME, tx, Some(wake_tid))
+        let pipe_name = current_session_pipe_name();
+        Self::start_named(&pipe_name, tx, Some(wake_tid))
     }
 
     pub(crate) fn start_named(
@@ -304,12 +319,12 @@ fn wake_ui(wake_tid: Option<u32>) {
 
 fn create_pipe_instance(pipe_name: &str) -> windows::core::Result<usize> {
     let name_w = to_wide(pipe_name);
-    // SAFETY: valid null-terminated pipe name; synchronous duplex byte pipe.
+    // SAFETY: valid null-terminated pipe name; local-only synchronous duplex byte pipe.
     let h = unsafe {
         CreateNamedPipeW(
             PCWSTR(name_w.as_ptr()),
             PIPE_ACCESS_DUPLEX,
-            PIPE_TYPE_BYTE | PIPE_WAIT,
+            PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             PIPE_UNLIMITED_INSTANCES,
             PIPE_BUF_SIZE,
             PIPE_BUF_SIZE,

@@ -13,7 +13,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use offtab_core::app::AppKind;
-use offtab_core::ipc::{read_frame, write_frame, ClientMsg, HostMsg, PIPE_NAME};
+use offtab_core::ipc::{read_frame, session_pipe_name, write_frame, ClientMsg, HostMsg, PIPE_NAME};
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, GENERIC_READ, GENERIC_WRITE,
@@ -23,6 +23,7 @@ use windows::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_NONE, OPEN_EXISTING,
 };
 use windows::Win32::System::Pipes::{PeekNamedPipe, WaitNamedPipeW};
+use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::{
     CreateProcessW, GetCurrentProcessId, CREATE_NO_WINDOW, PROCESS_INFORMATION, STARTUPINFOW,
 };
@@ -41,14 +42,24 @@ pub struct AddinClient {
     handle: Option<JoinHandle<()>>,
 }
 
+fn current_session_pipe_name() -> String {
+    let mut session_id = 0u32;
+    let ok = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session_id) }.is_ok();
+    if ok {
+        session_pipe_name(session_id)
+    } else {
+        PIPE_NAME.to_string()
+    }
+}
+
 impl AddinClient {
-    /// Khởi chạy luồng nền nối tới `\\.\pipe\offtab` (tự bật `offtab.exe --from-addin` nếu cần).
+    /// Khởi chạy luồng nền nối tới pipe theo phiên Windows (tự bật `offtab.exe --from-addin` nếu cần).
     pub fn start(
         app: AppKind,
         host_exe: Option<PathBuf>,
         initial_windows: Vec<OfficeWindowInfo>,
     ) -> Self {
-        Self::start_with_pipe(app, PIPE_NAME.to_string(), host_exe, initial_windows)
+        Self::start_with_pipe(app, current_session_pipe_name(), host_exe, initial_windows)
     }
 
     pub(crate) fn start_with_pipe(

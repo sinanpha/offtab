@@ -3,9 +3,11 @@ mod app;
 mod frame;
 mod ipc;
 mod nonclient;
+mod office_com;
 mod paths;
 mod render;
 mod restore;
+mod tooltip;
 mod watch;
 mod win;
 
@@ -177,6 +179,7 @@ fn run_host(
         let is_timer = msg.message == WM_TIMER;
         if msg.message != watch::WM_APP_WATCH_WAKE
             && msg.message != ipc::WM_APP_IPC_WAKE
+            && msg.message != office_com::WM_APP_COM_WAKE
             && !is_timer
         {
             unsafe {
@@ -191,6 +194,7 @@ fn run_host(
         for ev in ipc_rx.try_iter() {
             app.handle_ipc_event(ev);
         }
+        app.poll_resolved_paths();
         if is_timer {
             app.prune_closed_tabs();
         }
@@ -322,6 +326,27 @@ fn run_demo(app: AppKind) -> windows::core::Result<()> {
                     if i < detached.len() {
                         detached[i] = false;
                         active = Some(i);
+                        frame.set_tabs_with_states(titles.clone(), detached.clone(), active);
+                        frame.redraw();
+                    }
+                }
+                FrameMsg::ReorderTab { from, to } => {
+                    if from < titles.len() && to < titles.len() && from != to {
+                        let t = titles.remove(from);
+                        let d = detached.remove(from);
+                        titles.insert(to, t);
+                        detached.insert(to, d);
+                        if let Some(a) = active {
+                            active = Some(if a == from {
+                                to
+                            } else if from < a && a <= to {
+                                a - 1
+                            } else if to <= a && a < from {
+                                a + 1
+                            } else {
+                                a
+                            });
+                        }
                         frame.set_tabs_with_states(titles.clone(), detached.clone(), active);
                         frame.redraw();
                     }

@@ -6,56 +6,48 @@ use std::sync::Once;
 
 use offtab_core::app::AppKind;
 use offtab_core::layout::{self, Hit, Rect};
-use windows::core::{w, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, PROPERTYKEY, RECT, WPARAM};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, ClientToScreen, CombineRgn, CreateRectRgn, DeleteObject, EndPaint, GetMonitorInfoW,
     InvalidateRect, MonitorFromWindow, ScreenToClient, SetWindowRgn, HBRUSH, MONITORINFO,
     MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, RGN_DIFF,
 };
-use windows::Win32::Storage::EnhancedStorage::{
-    PKEY_AppUserModel_ID, PKEY_AppUserModel_RelaunchCommand,
-    PKEY_AppUserModel_RelaunchDisplayNameResource, PKEY_AppUserModel_RelaunchIconResource,
-};
-use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
-use windows::Win32::System::Variant::VT_LPWSTR;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT,
 };
-use windows::Win32::UI::Shell::ExtractIconExW;
-use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-    DestroyWindow, GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW,
-    GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
-    LoadCursorW, LoadIconW, RegisterClassExW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, ShowWindowAsync, TrackPopupMenu, CREATESTRUCTW, CS_DBLCLKS,
-    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HICON, HTCAPTION, HTCLOSE, HTMAXBUTTON, HTMINBUTTON,
-    HWND_TOP, ICON_BIG, ICON_SMALL, IDC_ARROW, IDI_APPLICATION, MA_ACTIVATE, MA_NOACTIVATE,
-    MF_STRING, NCCALCSIZE_PARAMS, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, KillTimer,
+    LoadCursorW, RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, ShowWindowAsync, TrackPopupMenu, CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW,
+    GWLP_USERDATA, HTCAPTION, HTCLOSE, HTMAXBUTTON, HTMINBUTTON, HWND_TOP, IDC_ARROW, MA_ACTIVATE,
+    MA_NOACTIVATE, MF_STRING, NCCALCSIZE_PARAMS, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED,
     SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNA, TPM_NONOTIFY,
     TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOWPOS, WM_CAPTURECHANGED, WM_CLOSE, WM_DISPLAYCHANGE,
     WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE,
     WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCMOUSELEAVE,
-    WM_NCMOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE,
+    WM_NCMOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER,
     WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
     WS_OVERLAPPEDWINDOW,
 };
 
-use crate::render::TabStripRenderer;
+use crate::render::{TabStripRenderer, ThemeMode};
+use crate::tooltip::TooltipPopup;
 
 /// `WM_MOUSELEAVE` from `winuser.h` (delivered after `TrackMouseEvent(TME_LEAVE)`).
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const CMD_DETACH: u32 = 1;
 const CMD_REATTACH: u32 = 2;
+const TIMER_TOOLTIP: usize = 1;
+const TOOLTIP_DELAY_MS: u32 = 450;
 
-/// User action translated from a mouse click or tab context menu in the tab strip.
+/// User action translated from a mouse click, drag, or tab context menu in the tab strip.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FrameMsg {
     SelectTab(usize),
@@ -66,17 +58,28 @@ pub enum FrameMsg {
     CloseGroup,
     Detach(usize),
     Reattach(usize),
+    ReorderTab { from: usize, to: usize },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TabDrag {
+    index: usize,
+    start_x: i32,
+    active: bool,
 }
 
 struct ViewState {
     titles: Vec<String>,
+    tooltips: Vec<String>,
     detached: Vec<bool>,
     active: Option<usize>,
     active_doc: Option<HWND>,
     attached_docs: Vec<HWND>,
     scroll_x: i32,
     hover: Hit,
+    tooltip_tab: Option<usize>,
     pressed_hit: Option<Hit>,
+    drag_tab: Option<TabDrag>,
     tracking_leave: bool,
     tracking_nc_leave: bool,
     was_minimized: bool,
@@ -90,6 +93,7 @@ struct FrameInner {
     hollow_body: bool,
     view: RefCell<ViewState>,
     renderer: RefCell<Option<TabStripRenderer>>,
+    tooltip: RefCell<TooltipPopup>,
     queue: RefCell<VecDeque<FrameMsg>>,
 }
 
@@ -97,7 +101,6 @@ struct FrameInner {
 pub struct Frame {
     hwnd: HWND,
     inner: Rc<FrameInner>,
-    owned_icons: Vec<HICON>,
 }
 
 impl Frame {
@@ -112,13 +115,16 @@ impl Frame {
             hollow_body,
             view: RefCell::new(ViewState {
                 titles: Vec::new(),
+                tooltips: Vec::new(),
                 detached: Vec::new(),
                 active: None,
                 active_doc: None,
                 attached_docs: Vec::new(),
                 scroll_x: 0,
                 hover: Hit::Nothing,
+                tooltip_tab: None,
                 pressed_hit: None,
+                drag_tab: None,
                 tracking_leave: false,
                 tracking_nc_leave: false,
                 was_minimized: false,
@@ -128,6 +134,7 @@ impl Frame {
                 last_rgn_key: None,
             }),
             renderer: RefCell::new(None),
+            tooltip: RefCell::new(TooltipPopup::new()),
             queue: RefCell::new(VecDeque::new()),
         });
 
@@ -177,11 +184,6 @@ impl Frame {
         let renderer = TabStripRenderer::new(app)?;
         *inner.renderer.borrow_mut() = Some(renderer);
 
-        let owned_icons = apply_app_icons(hwnd, app);
-        if hollow_body {
-            apply_window_app_id(hwnd, app);
-        }
-
         // Force WM_NCCALCSIZE so the non-client frame is removed before first paint.
         // SAFETY: live window handle; SWP_FRAMECHANGED only recomputes the frame geometry.
         let _ = unsafe {
@@ -197,11 +199,7 @@ impl Frame {
         };
         update_window_region(hwnd, &inner);
 
-        Ok(Frame {
-            hwnd,
-            inner,
-            owned_icons,
-        })
+        Ok(Frame { hwnd, inner })
     }
 
     pub fn hwnd(&self) -> HWND {
@@ -337,6 +335,9 @@ impl Frame {
         let dpi = window_dpi(self.hwnd);
         let mut view = self.inner.view.borrow_mut();
         let active_or_count_changed = view.active != active || view.titles.len() != titles.len();
+        if view.tooltips.len() != titles.len() {
+            view.tooltips = titles.clone();
+        }
         view.titles = titles;
         view.detached = detached;
         view.active = active;
@@ -355,6 +356,11 @@ impl Frame {
                 }
             }
         }
+    }
+
+    /// Sets per-tab hover tooltip strings (e.g. display title + full file path).
+    pub fn set_tooltips(&self, tooltips: Vec<String>) {
+        self.inner.view.borrow_mut().tooltips = tooltips;
     }
 
     /// Associates the active Office window and every attached Office window in this group
@@ -419,9 +425,6 @@ impl Drop for Frame {
             if IsWindow(Some(self.hwnd)).as_bool() {
                 let _ = DestroyWindow(self.hwnd);
             }
-            for icon in self.owned_icons.drain(..) {
-                let _ = DestroyIcon(icon);
-            }
         }
     }
 }
@@ -434,76 +437,17 @@ pub(crate) fn window_class_name(app: AppKind) -> &'static str {
     }
 }
 
-pub(crate) fn app_user_model_id(app: AppKind) -> &'static str {
-    match app {
-        AppKind::Word => "Microsoft.Office.WINWORD.EXE.15",
-        AppKind::Excel => "Microsoft.Office.EXCEL.EXE.15",
-        AppKind::PowerPoint => "Microsoft.Office.POWERPNT.EXE.15",
-    }
-}
-
 /// Rejects Windows' minimized `(-32000, -32000)` sentinel and tiny non-client states while
 /// accepting negative coordinates on left/top secondary monitors.
 pub(crate) fn is_valid_frame_rect(r: Rect) -> bool {
     r.left > -20_000 && r.top > -20_000 && r.width() >= 200 && r.height() >= 100
 }
 
-fn set_prop_string(store: &IPropertyStore, key: &PROPERTYKEY, value: &str) {
-    let mut wide = to_wide(value);
-    // Wrap in `ManuallyDrop` because `windows` 0.62 implements `Drop for PROPVARIANT` via
-    // `PropVariantClear`, which would call `CoTaskMemFree` on our Rust `Vec<u16>` buffer.
-    let mut pv = std::mem::ManuallyDrop::new(PROPVARIANT::default());
-    // SAFETY: `wide` stays alive across `SetValue`, which copies the string internally.
-    unsafe {
-        let inner = &mut *pv.Anonymous.Anonymous;
-        inner.vt = VT_LPWSTR;
-        inner.Anonymous.pwszVal = PWSTR(wide.as_mut_ptr());
-        let _ = store.SetValue(key, &*pv);
-    }
-}
-
-fn apply_window_app_id(hwnd: HWND, app: AppKind) {
-    // SAFETY: ensures STA COM is initialized on the UI thread before Shell property store access.
-    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-    // SAFETY: live window handle; sets Office AppUserModelID before first ShowWindow so
-    // Windows groups this frame onto the pinned Word/Excel/PowerPoint taskbar button.
-    let Ok(store) = (unsafe { SHGetPropertyStoreForWindow::<IPropertyStore>(hwnd) }) else {
-        return;
-    };
-    set_prop_string(&store, &PKEY_AppUserModel_ID, app_user_model_id(app));
-    set_prop_string(
-        &store,
-        &PKEY_AppUserModel_RelaunchDisplayNameResource,
-        app.display_name(),
-    );
-    if let Some(exe_path) = office_exe_path(app) {
-        set_prop_string(
-            &store,
-            &PKEY_AppUserModel_RelaunchCommand,
-            &format!("\"{exe_path}\""),
-        );
-        set_prop_string(
-            &store,
-            &PKEY_AppUserModel_RelaunchIconResource,
-            &format!("{exe_path},0"),
-        );
-    }
-    let _ = unsafe { store.Commit() };
-}
-
-fn clear_window_app_id(hwnd: HWND) {
-    // SAFETY: clears window property store entries in WM_NCDESTROY per MSDN requirement.
-    let Ok(store) = (unsafe { SHGetPropertyStoreForWindow::<IPropertyStore>(hwnd) }) else {
-        return;
-    };
-    let empty = PROPVARIANT::default();
-    unsafe {
-        let _ = store.SetValue(&PKEY_AppUserModel_ID, &empty);
-        let _ = store.SetValue(&PKEY_AppUserModel_RelaunchCommand, &empty);
-        let _ = store.SetValue(&PKEY_AppUserModel_RelaunchDisplayNameResource, &empty);
-        let _ = store.SetValue(&PKEY_AppUserModel_RelaunchIconResource, &empty);
-        let _ = store.Commit();
-    }
+fn cancel_tooltip(hwnd: HWND, inner: &FrameInner) {
+    // SAFETY: best-effort kill of one-shot hover timer on live frame window.
+    let _ = unsafe { KillTimer(Some(hwnd), TIMER_TOOLTIP) };
+    inner.view.borrow_mut().tooltip_tab = None;
+    inner.tooltip.borrow_mut().hide();
 }
 
 pub(crate) fn menu_cmd_to_msg(cmd: u32, index: usize) -> Option<FrameMsg> {
@@ -607,109 +551,6 @@ fn register_class(app: AppKind) -> windows::core::Result<()> {
     match reg_err {
         Some(e) => Err(e),
         None => Ok(()),
-    }
-}
-
-fn apply_app_icons(hwnd: HWND, app: AppKind) -> Vec<HICON> {
-    let mut owned = Vec::new();
-    if let Some(exe_path) = office_exe_path(app) {
-        let wide = to_wide(&exe_path);
-        let mut big = HICON::default();
-        let mut small = HICON::default();
-        // SAFETY: extracts the primary large and small icon handles from the Office exe.
-        let count = unsafe {
-            ExtractIconExW(
-                PCWSTR(wide.as_ptr()),
-                0,
-                Some(&mut big),
-                Some(&mut small),
-                1,
-            )
-        };
-        if count > 0 {
-            if !big.is_invalid() {
-                // SAFETY: live window handle and valid extracted HICON.
-                unsafe {
-                    SendMessageW(
-                        hwnd,
-                        WM_SETICON,
-                        Some(WPARAM(ICON_BIG as usize)),
-                        Some(LPARAM(big.0 as isize)),
-                    );
-                }
-                owned.push(big);
-            }
-            if !small.is_invalid() {
-                // SAFETY: live window handle and valid extracted HICON.
-                unsafe {
-                    SendMessageW(
-                        hwnd,
-                        WM_SETICON,
-                        Some(WPARAM(ICON_SMALL as usize)),
-                        Some(LPARAM(small.0 as isize)),
-                    );
-                }
-                owned.push(small);
-            }
-            if !owned.is_empty() {
-                return owned;
-            }
-        }
-    }
-
-    // Fallback to the shared system application icon (must not be destroyed).
-    // SAFETY: loading a standard shared system icon.
-    if let Ok(fallback) = unsafe { LoadIconW(None, IDI_APPLICATION) } {
-        // SAFETY: live window handle and valid shared system HICON.
-        unsafe {
-            SendMessageW(
-                hwnd,
-                WM_SETICON,
-                Some(WPARAM(ICON_BIG as usize)),
-                Some(LPARAM(fallback.0 as isize)),
-            );
-            SendMessageW(
-                hwnd,
-                WM_SETICON,
-                Some(WPARAM(ICON_SMALL as usize)),
-                Some(LPARAM(fallback.0 as isize)),
-            );
-        }
-    }
-    owned
-}
-
-fn office_exe_path(app: AppKind) -> Option<String> {
-    let subkey = match app {
-        AppKind::Word => r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\Winword.exe",
-        AppKind::Excel => r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\excel.exe",
-        AppKind::PowerPoint => r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\powerpnt.exe",
-    };
-    let subkey_w = to_wide(subkey);
-    let mut buf = [0u16; 512];
-    let mut bytes = (buf.len() * std::mem::size_of::<u16>()) as u32;
-    // SAFETY: `buf` is valid for `bytes` bytes; `RegGetValueW` null-terminates REG_SZ strings.
-    let err = unsafe {
-        RegGetValueW(
-            HKEY_LOCAL_MACHINE,
-            PCWSTR(subkey_w.as_ptr()),
-            PCWSTR::null(),
-            RRF_RT_REG_SZ,
-            None,
-            Some(buf.as_mut_ptr() as *mut c_void),
-            Some(&mut bytes),
-        )
-    };
-    if err.is_err() {
-        return None;
-    }
-    // SAFETY: `buf` was written as a null-terminated UTF-16 string by `RegGetValueW`.
-    let path = unsafe { PWSTR(buf.as_mut_ptr()).to_string().ok()? };
-    let trimmed = path.trim().trim_matches('"');
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
     }
 }
 
@@ -1029,6 +870,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let mut need_track = false;
             let mut hollow_body = false;
             if let Some(inner) = get_inner(hwnd) {
+                cancel_tooltip(hwnd, inner);
                 hollow_body = inner.hollow_body;
                 let (sx, sy) = lparam_xy(lparam);
                 let mut pt = POINT { x: sx, y: sy };
@@ -1125,6 +967,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
         WM_ENTERSIZEMOVE => {
             if let Some(inner) = get_inner(hwnd) {
+                cancel_tooltip(hwnd, inner);
                 let mut view = inner.view.borrow_mut();
                 view.in_size_move = true;
                 hide_inactive_docs(&view);
@@ -1149,6 +992,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_SIZE => {
             let kind = wparam.0 as u32;
             if let Some(inner) = get_inner(hwnd) {
+                cancel_tooltip(hwnd, inner);
                 if kind == SIZE_MINIMIZED {
                     let docs: Vec<HWND> = {
                         let mut v = inner.view.borrow_mut();
@@ -1336,21 +1180,88 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let mut should_redraw = false;
             let mut need_track = false;
             let mut hollow_body = false;
+            let mut arm_tooltip = false;
+            let mut hide_tooltip = false;
             if let Some(inner) = get_inner(hwnd) {
                 hollow_body = inner.hollow_body;
                 let (x, y) = lparam_xy(lparam);
                 let (w, _) = client_size(hwnd);
                 let dpi = window_dpi(hwnd);
+
+                // Drag-to-reorder attached tabs (6dp deadzone so normal clicks never reorder).
+                let drag_handled = {
+                    let mut view = inner.view.borrow_mut();
+                    if let Some(mut drag) = view.drag_tab {
+                        let threshold = layout::scale(6, dpi);
+                        if !drag.active && (x - drag.start_x).abs() >= threshold {
+                            drag.active = true;
+                            hide_tooltip = true;
+                        }
+                        if drag.active && w > 0 {
+                            let sl = layout::strip_layout(w, view.titles.len(), dpi, view.scroll_x);
+                            let attached_count = view.detached.iter().filter(|&&d| !d).count();
+                            if attached_count >= 2 {
+                                let rel_x = (x - sl.tabs_left).saturating_add(sl.scroll_x);
+                                let target = (rel_x.max(0) / sl.tab_w.max(1))
+                                    .clamp(0, (attached_count - 1) as i32)
+                                    as usize;
+                                if target != drag.index {
+                                    inner.queue.borrow_mut().push_back(FrameMsg::ReorderTab {
+                                        from: drag.index,
+                                        to: target,
+                                    });
+                                    drag.index = target;
+                                }
+                            }
+                        }
+                        view.drag_tab = Some(drag);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if drag_handled {
+                    if hide_tooltip {
+                        cancel_tooltip(hwnd, inner);
+                    }
+                    return LRESULT(0);
+                }
+
                 let mut view = inner.view.borrow_mut();
                 let hit = layout::hit_test_scrolled(w, view.titles.len(), dpi, view.scroll_x, x, y);
                 if view.hover != hit {
                     view.hover = hit;
                     should_redraw = true;
                 }
+                match hit {
+                    Hit::Tab(i) | Hit::TabClose(i) => {
+                        if view.tooltip_tab != Some(i) {
+                            view.tooltip_tab = Some(i);
+                            hide_tooltip = true;
+                            arm_tooltip = true;
+                        }
+                    }
+                    _ => {
+                        if view.tooltip_tab.is_some() {
+                            view.tooltip_tab = None;
+                            hide_tooltip = true;
+                        }
+                    }
+                }
                 if !view.tracking_leave {
                     view.tracking_leave = true;
                     need_track = true;
                 }
+            }
+            if hide_tooltip {
+                if let Some(inner) = get_inner(hwnd) {
+                    let _ = unsafe { KillTimer(Some(hwnd), TIMER_TOOLTIP) };
+                    inner.tooltip.borrow_mut().hide();
+                }
+            }
+            if arm_tooltip {
+                // SAFETY: one-shot hover tooltip delay on this live frame handle.
+                let _ = unsafe { SetTimer(Some(hwnd), TIMER_TOOLTIP, TOOLTIP_DELAY_MS, None) };
             }
             if need_track {
                 let mut tme = TRACKMOUSEEVENT {
@@ -1368,10 +1279,59 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
 
+        WM_TIMER => {
+            if wparam.0 == TIMER_TOOLTIP {
+                let _ = unsafe { KillTimer(Some(hwnd), TIMER_TOOLTIP) };
+                if let Some(inner) = get_inner(hwnd) {
+                    let payload = {
+                        let v = inner.view.borrow();
+                        if v.drag_tab.is_some() {
+                            None
+                        } else {
+                            v.tooltip_tab.and_then(|idx| {
+                                let text = v.tooltips.get(idx)?.clone();
+                                if text.is_empty() {
+                                    return None;
+                                }
+                                Some((idx, text, v.titles.len(), v.scroll_x))
+                            })
+                        }
+                    };
+                    if let Some((idx, text, tab_count, scroll_x)) = payload {
+                        if let Some(frame_rect) = client_rect_screen(hwnd) {
+                            let dpi = window_dpi(hwnd);
+                            let sl =
+                                layout::strip_layout(frame_rect.width(), tab_count, dpi, scroll_x);
+                            let tab_x0 =
+                                sl.tabs_left + (idx as i32).saturating_mul(sl.tab_w) - sl.scroll_x;
+                            let tab_cx = (tab_x0 + sl.tab_w / 2).clamp(sl.tabs_left, sl.tabs_right);
+                            let anchor_x = frame_rect.left + tab_cx;
+                            let anchor_y = frame_rect.top
+                                + layout::scale(layout::STRIP_HEIGHT_DIP, dpi)
+                                + layout::scale(4, dpi);
+                            let theme = inner
+                                .renderer
+                                .borrow()
+                                .as_ref()
+                                .map(TabStripRenderer::theme)
+                                .unwrap_or(ThemeMode::DarkGray);
+                            inner
+                                .tooltip
+                                .borrow_mut()
+                                .show(&text, anchor_x, anchor_y, dpi, theme);
+                        }
+                    }
+                }
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
         WM_MOUSELEAVE => {
             let mut should_redraw = false;
             let mut hollow_body = false;
             if let Some(inner) = get_inner(hwnd) {
+                cancel_tooltip(hwnd, inner);
                 hollow_body = inner.hollow_body;
                 let mut view = inner.view.borrow_mut();
                 view.tracking_leave = false;
@@ -1390,6 +1350,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let mut should_redraw = false;
             let mut hollow_body = false;
             if let Some(inner) = get_inner(hwnd) {
+                cancel_tooltip(hwnd, inner);
                 hollow_body = inner.hollow_body;
                 let (sx, sy) = lparam_xy(lparam);
                 let mut pt = POINT { x: sx, y: sy };
@@ -1466,6 +1427,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let mut should_redraw = false;
             let mut hollow_body = false;
             if let Some(inner) = get_inner(hwnd) {
+                cancel_tooltip(hwnd, inner);
                 hollow_body = inner.hollow_body;
                 let (x, y) = lparam_xy(lparam);
                 let (w, _) = client_size(hwnd);
@@ -1478,6 +1440,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 match hit {
                     Hit::Tab(i) => {
                         inner.queue.borrow_mut().push_back(FrameMsg::SelectTab(i));
+                        let can_drag = {
+                            let mut v = inner.view.borrow_mut();
+                            let is_attached = !v.detached.get(i).copied().unwrap_or(true);
+                            let attached_count = v.detached.iter().filter(|&&d| !d).count();
+                            if is_attached && attached_count >= 2 {
+                                v.drag_tab = Some(TabDrag {
+                                    index: i,
+                                    start_x: x,
+                                    active: false,
+                                });
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if can_drag {
+                            // SAFETY: captures mouse until WM_LBUTTONUP / WM_CAPTURECHANGED.
+                            unsafe {
+                                SetCapture(hwnd);
+                            }
+                        }
                     }
                     Hit::ScrollLeft | Hit::ScrollRight => {
                         let mut view = inner.view.borrow_mut();
@@ -1526,10 +1509,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
         WM_LBUTTONUP => {
             if let Some(inner) = get_inner(hwnd) {
-                let pressed = inner.view.borrow_mut().pressed_hit.take();
-                if let Some(pressed_hit) = pressed {
+                let (pressed, had_drag) = {
+                    let mut v = inner.view.borrow_mut();
+                    (v.pressed_hit.take(), v.drag_tab.take().is_some())
+                };
+                if had_drag || pressed.is_some() {
                     // SAFETY: balanced ReleaseCapture after SetCapture in WM_LBUTTONDOWN.
                     let _ = unsafe { ReleaseCapture() };
+                }
+                if let Some(pressed_hit) = pressed {
                     let (x, y) = lparam_xy(lparam);
                     let (w, _) = client_size(hwnd);
                     let dpi = window_dpi(hwnd);
@@ -1554,6 +1542,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if let Some(inner) = get_inner(hwnd) {
                 let mut v = inner.view.borrow_mut();
                 v.pressed_hit = None;
+                v.drag_tab = None;
                 if v.hover != Hit::Nothing {
                     v.hover = Hit::Nothing;
                     drop(v);
@@ -1565,6 +1554,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
         WM_MBUTTONDOWN => {
             if let Some(inner) = get_inner(hwnd) {
+                cancel_tooltip(hwnd, inner);
                 let (x, y) = lparam_xy(lparam);
                 let (w, _) = client_size(hwnd);
                 let dpi = window_dpi(hwnd);
@@ -1581,6 +1571,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
 
         WM_RBUTTONUP => {
+            if let Some(inner) = get_inner(hwnd) {
+                cancel_tooltip(hwnd, inner);
+            }
             let (x, y) = lparam_xy(lparam);
             // Read tab hit and drop the RefCell borrow BEFORE TrackPopupMenu, which runs a
             // nested modal message loop that synchronously re-enters wndproc.
@@ -1642,13 +1635,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
 
         WM_NCDESTROY => {
-            clear_window_app_id(hwnd);
+            let _ = unsafe { KillTimer(Some(hwnd), TIMER_TOOLTIP) };
             // SAFETY: reclaim the raw Rc stored during WM_NCCREATE and clear GWLP_USERDATA.
             let ptr =
                 unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as usize as *const FrameInner;
             unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
             if !ptr.is_null() {
-                unsafe { drop(Rc::from_raw(ptr)) };
+                unsafe {
+                    let inner = Rc::from_raw(ptr);
+                    inner.tooltip.borrow_mut().destroy();
+                    drop(inner);
+                }
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
@@ -1732,22 +1729,6 @@ mod tests {
     }
 
     #[test]
-    fn app_user_model_id_matches_office_16_ids() {
-        assert_eq!(
-            app_user_model_id(AppKind::Word),
-            "Microsoft.Office.WINWORD.EXE.15"
-        );
-        assert_eq!(
-            app_user_model_id(AppKind::Excel),
-            "Microsoft.Office.EXCEL.EXE.15"
-        );
-        assert_eq!(
-            app_user_model_id(AppKind::PowerPoint),
-            "Microsoft.Office.POWERPNT.EXE.15"
-        );
-    }
-
-    #[test]
     fn valid_frame_rect_rejects_minimized_sentinel_and_accepts_left_monitor() {
         assert!(!is_valid_frame_rect(Rect {
             left: -32_000,
@@ -1779,15 +1760,5 @@ mod tests {
             right: 0,
             bottom: 1050,
         }));
-    }
-
-    #[test]
-    fn apply_and_clear_window_app_id_round_trips_on_live_frame_without_corruption() {
-        let frame = Frame::create(AppKind::Word).expect("create frame");
-        let store: IPropertyStore =
-            unsafe { SHGetPropertyStoreForWindow(frame.hwnd()) }.expect("property store");
-        let val = unsafe { store.GetValue(&PKEY_AppUserModel_ID) }.expect("get AUMID");
-        assert_eq!(val.to_string(), "Microsoft.Office.WINWORD.EXE.15");
-        drop(frame);
     }
 }

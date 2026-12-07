@@ -141,6 +141,63 @@ impl Model {
         true
     }
 
+    /// Reorders an `Attached` tab within the app's attached slots (`0..attached_count`),
+    /// preserving `group.active` on the same HWND and leaving `Detached` tabs untouched.
+    pub fn reorder_attached(
+        &mut self,
+        app: AppKind,
+        from_attached: usize,
+        to_attached: usize,
+    ) -> bool {
+        let Some(group) = self.group_mut(app) else {
+            return false;
+        };
+        let attached_indices: Vec<usize> = group
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.state == TabState::Attached)
+            .map(|(i, _)| i)
+            .collect();
+        if from_attached >= attached_indices.len()
+            || to_attached >= attached_indices.len()
+            || from_attached == to_attached
+        {
+            return false;
+        }
+        let active_hwnd = group.active.and_then(|i| group.tabs.get(i)).map(|t| t.hwnd);
+        let from_model_idx = attached_indices[from_attached];
+        let moved = group.tabs.remove(from_model_idx);
+
+        // Compute insertion point among the remaining tabs so `moved` lands at attached slot `to_attached`.
+        let insert_idx = if to_attached == 0 {
+            group
+                .tabs
+                .iter()
+                .position(|t| t.state == TabState::Attached)
+                .unwrap_or(0)
+        } else {
+            let mut seen = 0usize;
+            let mut pos = group.tabs.len();
+            for (idx, t) in group.tabs.iter().enumerate() {
+                if t.state == TabState::Attached {
+                    seen += 1;
+                    if seen == to_attached {
+                        pos = idx + 1;
+                        break;
+                    }
+                }
+            }
+            pos
+        };
+        group.tabs.insert(insert_idx, moved);
+
+        if let Some(hwnd) = active_hwnd {
+            group.active = group.tabs.iter().position(|t| t.hwnd == hwnd);
+        }
+        true
+    }
+
     pub fn group(&self, app: AppKind) -> Option<&Group> {
         self.groups.iter().find(|g| g.app == app)
     }
@@ -556,5 +613,36 @@ mod tests {
         assert!(!m.is_empty());
         m.remove(1);
         assert!(m.is_empty());
+    }
+
+    #[test]
+    fn reorder_attached_moves_tabs_and_preserves_active_and_detached() {
+        let mut m = Model::new();
+        m.add(AppKind::Word, tab(1, "A", None));
+        m.add(AppKind::Word, tab(2, "B", None));
+        m.add(AppKind::Word, tab(3, "C", None));
+        m.add(AppKind::Word, tab(4, "D", None));
+        m.detach(2); // detached tab sits at model index 1; attached order is [1(A), 3(C), 4(D)]
+        m.activate(3); // active is hwnd 3
+
+        // Move C (attached 1) -> front (attached 0): attached order becomes [3(C), 1(A), 4(D)]
+        assert!(m.reorder_attached(AppKind::Word, 1, 0));
+        let attached_hwnds: Vec<Hwnd> = m.attached(AppKind::Word).map(|t| t.hwnd).collect();
+        assert_eq!(attached_hwnds, vec![3, 1, 4]);
+        let g = m.group(AppKind::Word).unwrap();
+        assert_eq!(g.tabs[g.active.unwrap()].hwnd, 3);
+
+        // Move C (attached 0) -> end (attached 2): attached order becomes [1(A), 4(D), 3(C)]
+        assert!(m.reorder_attached(AppKind::Word, 0, 2));
+        let attached_hwnds: Vec<Hwnd> = m.attached(AppKind::Word).map(|t| t.hwnd).collect();
+        assert_eq!(attached_hwnds, vec![1, 4, 3]);
+        let g = m.group(AppKind::Word).unwrap();
+        assert_eq!(g.tabs[g.active.unwrap()].hwnd, 3);
+        assert_eq!(m.tab(2).unwrap().state, TabState::Detached);
+
+        // Out-of-bounds and no-op return false
+        assert!(!m.reorder_attached(AppKind::Word, 1, 1));
+        assert!(!m.reorder_attached(AppKind::Word, 0, 3));
+        assert!(!m.reorder_attached(AppKind::Excel, 0, 1));
     }
 }
