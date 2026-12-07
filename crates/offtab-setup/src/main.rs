@@ -211,14 +211,27 @@ fn copy_if_different(src: &Path, dst: &Path) -> Result<(), String> {
     if src == dst {
         return Ok(());
     }
-    fs::copy(src, dst).map_err(|e| {
-        format!(
-            "Không thể sao chép '{}' -> '{}' (hãy đóng Word/Excel/PowerPoint nếu đang mở): {e}",
-            src.display(),
-            dst.display()
-        )
-    })?;
-    Ok(())
+    let mut last_err = None;
+    for attempt in 0..8 {
+        match fs::copy(src, dst) {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                let locked =
+                    e.raw_os_error() == Some(32) || e.kind() == io::ErrorKind::PermissionDenied;
+                last_err = Some(e);
+                if !locked || attempt == 7 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(400));
+            }
+        }
+    }
+    let err = last_err.unwrap();
+    Err(format!(
+        "Không thể sao chép '{}' -> '{}' (hãy đóng hết Word/Excel/PowerPoint hoặc kết thúc tiến trình offtab.exe nếu đang chạy): {err}",
+        src.display(),
+        dst.display()
+    ))
 }
 
 fn run_uninstall() -> ExitCode {
