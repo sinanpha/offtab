@@ -61,9 +61,8 @@ pub fn adopt(
 
     // 3. Re-read current styles (without WS_MAXIMIZE/WS_MINIMIZE) before applying managed
     //    styles and positioning into `doc_rect` in a single SWP_FRAMECHANGED call.
-    //    Keep `WS_EX_APPWINDOW` initially so the active Office window owns the taskbar/dock
-    //    entry directly under the pinned Word/Excel/PowerPoint icon; `sync_group` hides
-    //    inactive tabs from the taskbar so only one button exists per app.
+    //    Ensure `WS_EX_APPWINDOW` is set (and `WS_EX_TOOLWINDOW` cleared) so every attached
+    //    Office document remains visible in Windows Taskbar, docks, and Alt+Tab previews.
     let current = get_styles(hwnd);
     set_styles_and_rect(
         hwnd,
@@ -71,8 +70,7 @@ pub fn adopt(
         is_valid_doc_rect(doc_rect).then_some(doc_rect),
     );
 
-    // 4. Ensure this newly adopted window is registered on the taskbar until `sync_group`
-    //    assigns the single active taskbar entry for the group.
+    // 4. Register this newly adopted window on the taskbar so its preview appears immediately.
     taskbar_set_tab(hwnd, true);
 
     Ok(Tab {
@@ -143,8 +141,9 @@ pub fn release_recycled(tab: &Tab, state: &mut PersistedState) {
 }
 
 /// Ensures an adopted Office window's taskbar/dock visibility matches `visible`.
-/// Only the active tab is visible on the taskbar so pinned Word/Excel/PowerPoint icons
-/// light up natively without duplicate buttons. When `known_matches` is `true`, skips both
+/// In All-Tabs Preview mode, every attached Office tab stays visible (`visible == true`,
+/// `WS_EX_APPWINDOW` set, `WS_EX_TOOLWINDOW` clear) so hovering the taskbar/dock always
+/// displays live previews for 100% of open tabs. When `known_matches` is `true`, skips both
 /// `SetWindowLongPtrW` and the `ITaskbarList` COM RPC if `GWL_EXSTYLE` still matches.
 pub fn sync_taskbar_visible(hwnd: HWND, visible: bool, known_matches: bool) {
     if !is_window(hwnd) {

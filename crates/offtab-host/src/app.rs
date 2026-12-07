@@ -52,8 +52,7 @@ pub struct App {
     ever_had_ipc_client: bool,
     last_moved_fix: BTreeMap<isize, (Rect, Instant)>,
     last_minimized: BTreeMap<AppKind, MinimizeGuard>,
-    taskbar_owner: BTreeMap<AppKind, isize>,
-    taskbar_hidden: BTreeSet<isize>,
+    taskbar_registered: BTreeSet<isize>,
     path_resolver: office_com::PathResolver,
 }
 
@@ -72,16 +71,53 @@ impl App {
             ever_had_ipc_client: false,
             last_moved_fix: BTreeMap::new(),
             last_minimized: BTreeMap::new(),
-            taskbar_owner: BTreeMap::new(),
-            taskbar_hidden: BTreeSet::new(),
+            taskbar_registered: BTreeSet::new(),
             path_resolver: office_com::PathResolver::new(),
         }
     }
 
-    fn clear_taskbar_tracking(&mut self, app: AppKind, raw: isize) {
-        self.taskbar_hidden.remove(&raw);
-        if self.taskbar_owner.get(&app) == Some(&raw) {
-            self.taskbar_owner.remove(&app);
+    fn clear_taskbar_tracking(&mut self, raw: isize) {
+        self.taskbar_registered.remove(&raw);
+    }
+
+    /// Minimizes every attached Office window in `app`'s group politely via
+    /// `WM_SYSCOMMAND(SC_MINIMIZE)` (never `SW_HIDE`, so 100% of tabs remain visible in
+    /// Windows Taskbar, docks, and Alt+Tab previews). Inactive tabs are minimized FIRST
+    /// while `active_doc` still owns foreground, and `active_doc` is minimized LAST so
+    /// Windows hands focus directly to the next non-Office app with zero focus bounce.
+    fn minimize_attached_group(
+        &mut self,
+        app: AppKind,
+        active_doc: HWND,
+        also_minimize_active: bool,
+    ) {
+        self.last_minimized.insert(
+            app,
+            MinimizeGuard {
+                hwnd: active_doc.0 as isize,
+                at: Instant::now(),
+                host_initiated: true,
+            },
+        );
+        if let Some(frame) = self.frames.get(&app) {
+            frame.hide_for_minimize();
+        }
+        let inactive: Vec<HWND> = self
+            .model
+            .attached(app)
+            .map(|t| HWND(t.hwnd as *mut c_void))
+            .filter(|&h| h != active_doc)
+            .collect();
+        for other in inactive {
+            if win::window::is_window(other) && !win::window::is_iconic(other) {
+                win::window::show_minimize(other);
+            }
+        }
+        if also_minimize_active
+            && win::window::is_window(active_doc)
+            && !win::window::is_iconic(active_doc)
+        {
+            win::window::show_minimize(active_doc);
         }
     }
 
@@ -191,7 +227,7 @@ impl App {
             for (hwnd, matched_path) in to_attach {
                 match adopt::adopt(hwnd, app, doc_rect, &mut self.persisted) {
                     Ok(mut tab) => {
-                        self.clear_taskbar_tracking(app, tab.hwnd);
+                        self.clear_taskbar_tracking(tab.hwnd);
                         tab.title = clean_tab_title(&tab.title, matched_path.as_deref(), app);
                         tab.path = matched_path;
                         self.model.add(app, tab);
@@ -373,7 +409,7 @@ impl App {
 
         match adopt::adopt(hwnd, app, doc_rect, &mut self.persisted) {
             Ok(mut tab) => {
-                self.clear_taskbar_tracking(app, raw);
+                self.clear_taskbar_tracking(raw);
                 tab.title = clean_tab_title(&tab.title, matched_path.as_deref(), app);
                 tab.path = matched_path;
                 self.model.add(app, tab);
@@ -436,7 +472,7 @@ impl App {
             return;
         };
         self.last_moved_fix.remove(&raw);
-        self.clear_taskbar_tracking(app, raw);
+        self.clear_taskbar_tracking(raw);
         if tab.state == TabState::Attached {
             adopt::release_recycled(&tab, &mut self.persisted);
         } else {
@@ -467,7 +503,7 @@ impl App {
         // Review Focus #1: never call set_styles on a destroyed handle.
         self.model.remove(raw);
         self.last_moved_fix.remove(&raw);
-        self.clear_taskbar_tracking(app, raw);
+        self.clear_taskbar_tracking(raw);
         self.update_watched_hwnds();
         let before = self.persisted.orphans.len();
         self.persisted.orphans.retain(|o| o.hwnd != raw);
@@ -558,20 +594,10 @@ impl App {
                 .map(|t| HWND(t.hwnd as *mut c_void));
             if let Some(prev) = prev_active_doc {
                 if frame_open && prev != owner_hwnd && win::window::is_iconic(prev) {
-                    // Active tab just minimized externally (e.g. clicked pinned dock/taskbar icon)
-                    // and Windows bounced focus to an inactive visible tab behind it. Hide the strip
-                    // and inactive tabs instead of switching away from the minimized active tab.
-                    if let Some(frame) = self.frames.get(&app) {
-                        frame.hide_for_minimize();
-                    }
-                    self.last_minimized.insert(
-                        app,
-                        MinimizeGuard {
-                            hwnd: prev.0 as isize,
-                            at: Instant::now(),
-                            host_initiated: false,
-                        },
-                    );
+                    // Active tab just minimized externally (e.g. Win+Down or taskbar Minimize)
+                    // and Windows bounced focus to an inactive visible tab behind it. Hide the
+                    // strip and minimize remaining inactive tabs so all tabs stay in preview.
+                    self.minimize_attached_group(app, prev, false);
                     return;
                 }
             }
@@ -653,16 +679,17 @@ impl App {
         if !is_active_attached {
             return;
         }
-        if let Some(frame) = self.frames.get(&app) {
-            frame.hide_for_minimize();
-            self.last_minimized.insert(
-                app,
-                MinimizeGuard {
-                    hwnd: raw,
-                    at: Instant::now(),
-                    host_initiated: false,
-                },
-            );
+        let already_minimizing = self.last_minimized.get(&app).is_some_and(|g| {
+            g.hwnd == raw && g.host_initiated && g.at.elapsed() < Duration::from_millis(500)
+        });
+        if already_minimizing {
+            if let Some(frame) = self.frames.get(&app) {
+                frame.hide_for_minimize();
+            }
+            return;
+        }
+        if self.frames.contains_key(&app) {
+            self.minimize_attached_group(app, hwnd, false);
         }
     }
 
@@ -819,9 +846,8 @@ impl App {
             frame.set_active_doc(None);
             frame.hide();
         }
-        self.taskbar_owner.remove(&AppKind::PowerPoint);
         for tab in &attached {
-            self.taskbar_hidden.remove(&tab.hwnd);
+            self.clear_taskbar_tracking(tab.hwnd);
             adopt::release(tab, &mut self.persisted);
         }
     }
@@ -875,7 +901,7 @@ impl App {
             if let Ok(fresh) =
                 adopt::adopt(hwnd, AppKind::PowerPoint, doc_rect, &mut self.persisted)
             {
-                self.clear_taskbar_tracking(AppKind::PowerPoint, raw);
+                self.clear_taskbar_tracking(raw);
                 if let Some(group) = self.model.group_mut(AppKind::PowerPoint) {
                     if let Some(tab) = group.tabs.iter_mut().find(|t| t.hwnd == raw) {
                         tab.title =
@@ -976,7 +1002,7 @@ impl App {
 
                 match adopt::adopt(hwnd, app, doc_rect, &mut self.persisted) {
                     Ok(mut tab) => {
-                        self.clear_taskbar_tracking(app, raw);
+                        self.clear_taskbar_tracking(raw);
                         let cleaned = clean_tab_title(&title, path.as_deref(), app);
                         if !cleaned.is_empty() {
                             tab.title = cleaned;
@@ -1168,7 +1194,7 @@ impl App {
             for hwnd in dead {
                 self.model.remove(hwnd);
                 self.last_moved_fix.remove(&hwnd);
-                self.clear_taskbar_tracking(app, hwnd);
+                self.clear_taskbar_tracking(hwnd);
                 let before = self.persisted.orphans.len();
                 self.persisted.orphans.retain(|o| o.hwnd != hwnd);
                 if self.persisted.orphans.len() != before {
@@ -1178,7 +1204,7 @@ impl App {
             for hwnd in recycled {
                 if let Some(tab) = self.model.remove(hwnd) {
                     self.last_moved_fix.remove(&hwnd);
-                    self.clear_taskbar_tracking(app, hwnd);
+                    self.clear_taskbar_tracking(hwnd);
                     adopt::release_recycled(&tab, &mut self.persisted);
                 }
             }
@@ -1278,32 +1304,7 @@ impl App {
                     .filter(|t| t.state == TabState::Attached)
                     .map(|t| HWND(t.hwnd as *mut c_void));
                 if let Some(doc) = active_doc.filter(|&h| win::window::is_window(h)) {
-                    // Arm the minimize guard BEFORE hiding `Frame` so any synchronous foreground
-                    // bounce onto `doc` while `SC_MINIMIZE` is in flight cannot undo the minimize.
-                    self.last_minimized.insert(
-                        app,
-                        MinimizeGuard {
-                            hwnd: doc.0 as isize,
-                            at: Instant::now(),
-                            host_initiated: true,
-                        },
-                    );
-                    if let Some(frame) = self.frames.get(&app) {
-                        frame.hide_for_minimize();
-                    }
-                    // Also hide any other attached tabs from `model` in case `Frame`'s cached list lagged.
-                    let inactive: Vec<HWND> = self
-                        .model
-                        .attached(app)
-                        .map(|t| HWND(t.hwnd as *mut c_void))
-                        .filter(|&h| h != doc)
-                        .collect();
-                    for other in inactive {
-                        if win::window::is_window(other) && win::window::is_visible(other) {
-                            win::window::hide_window_async(other);
-                        }
-                    }
-                    win::window::show_minimize(doc);
+                    self.minimize_attached_group(app, doc, true);
                 } else if let Some(frame) = self.frames.get(&app) {
                     // SAFETY: live frame handle fallback when no attached doc exists.
                     let _ = unsafe { ShowWindow(frame.hwnd(), SW_MINIMIZE) };
@@ -1373,8 +1374,12 @@ impl App {
                     if !win::window::is_window(hwnd) {
                         continue;
                     }
-                    if state == TabState::Attached && !win::window::is_visible(hwnd) {
-                        win::window::show_window(hwnd);
+                    if state == TabState::Attached {
+                        if win::window::is_iconic(hwnd) {
+                            win::window::show_restore(hwnd);
+                        } else if !win::window::is_visible(hwnd) {
+                            win::window::show_window(hwnd);
+                        }
                     }
                     adopt::request_close(hwnd);
                 }
@@ -1410,7 +1415,7 @@ impl App {
             return;
         };
 
-        self.clear_taskbar_tracking(app, tab.hwnd);
+        self.clear_taskbar_tracking(tab.hwnd);
         adopt::release(&tab, &mut self.persisted);
         self.model.detach(tab.hwnd);
 
@@ -1455,7 +1460,7 @@ impl App {
 
         match adopt::adopt(hwnd, app, doc_rect, &mut self.persisted) {
             Ok(fresh) => {
-                self.clear_taskbar_tracking(app, raw_hwnd);
+                self.clear_taskbar_tracking(raw_hwnd);
                 // Capture the window's latest standalone style & rect before reattaching.
                 if let Some(group) = self.model.group_mut(app) {
                     if let Some(tab) = group.tabs.iter_mut().find(|t| t.hwnd == raw_hwnd) {
@@ -1559,32 +1564,30 @@ impl App {
             return;
         }
 
-        // Raise & foreground the active tab WITHOUT calling SW_HIDE on inactive tabs:
-        // inactive tabs remain warm right behind the active tab at the same doc_rect so
-        // tab switching is 0ms instant with zero Word DirectComposition surface teardown
-        // and zero desktop wallpaper flash. Inactive tabs are only hidden on minimize/move/resize.
-        // Assign taskbar/dock ownership to the active tab FIRST, then remove inactive tabs from
-        // the taskbar so the pinned Word/Excel/PowerPoint icon stays continuously lit.
+        // All-Tabs Preview Mode: every attached Office window keeps `WS_EX_APPWINDOW`
+        // (and clears `WS_EX_TOOLWINDOW`) and is registered via `ITaskbarList::AddTab`,
+        // so hovering Windows Taskbar or a dock always displays 100% of open tabs.
+        // Non-iconic inactive tabs stay warm directly behind `frame_hwnd` at `doc_rect`
+        // (0ms instant switch, zero wallpaper flash); iconic tabs remain iconic until clicked
+        // (staying visible in previews with zero focus-steal on group restore).
         if let (Some(doc), Some(rect)) = (active_hwnd, doc_rect) {
-            let active_raw = doc.0 as isize;
-            let active_known = self.taskbar_owner.get(&app) == Some(&active_raw)
-                && !self.taskbar_hidden.contains(&active_raw);
-            adopt::sync_taskbar_visible(doc, true, active_known);
-            self.taskbar_owner.insert(app, active_raw);
-            self.taskbar_hidden.remove(&active_raw);
-            for &other in &all_attached {
-                if other != doc {
-                    let other_raw = other.0 as isize;
-                    let hidden_known = self.taskbar_hidden.contains(&other_raw);
-                    adopt::sync_taskbar_visible(other, false, hidden_known);
-                    self.taskbar_hidden.insert(other_raw);
-                    if win::window::is_iconic(other) {
-                        win::window::hide_window_async(other);
-                    }
-                }
+            for &h in &all_attached {
+                let raw = h.0 as isize;
+                let known = self.taskbar_registered.contains(&raw);
+                adopt::sync_taskbar_visible(h, true, known);
+                self.taskbar_registered.insert(raw);
             }
             adopt::activate_tab(doc, rect);
             win::window::place_behind(frame_hwnd, doc);
+            for &other in &all_attached {
+                if other != doc && win::window::is_window(other) && !win::window::is_iconic(other) {
+                    let needs_sync = !win::window::is_visible(other)
+                        || !win::window::get_rect(other).is_some_and(|r| rects_close(r, rect, 2));
+                    if needs_sync {
+                        win::window::show_and_place_behind_async(other, frame_hwnd, rect);
+                    }
+                }
+            }
         }
         frame.redraw();
     }
@@ -1608,13 +1611,12 @@ impl App {
         for hwnd in hwnds {
             if let Some(tab) = self.model.remove(hwnd) {
                 self.last_moved_fix.remove(&hwnd);
-                self.clear_taskbar_tracking(app, hwnd);
+                self.clear_taskbar_tracking(hwnd);
                 if tab.state == TabState::Attached && !already_released_for_slideshow {
                     adopt::release(&tab, &mut self.persisted);
                 }
             }
         }
-        self.taskbar_owner.remove(&app);
         self.frames.remove(&app);
         self.last_minimized.remove(&app);
         self.update_watched_hwnds();
@@ -2064,5 +2066,59 @@ mod tests {
         // Clearing on restore immediately ends suppression.
         app.last_minimized.remove(&AppKind::Word);
         assert!(!app.is_minimize_suppressed(AppKind::Word));
+    }
+
+    #[test]
+    fn minimize_attached_group_arms_guard_and_preserves_tabs_in_model() {
+        let mut app = App::new(false, PersistedState::default());
+        for (hwnd, title) in [(101, "A.docx - Word"), (103, "B.docx - Word")] {
+            app.model.add(
+                AppKind::Word,
+                Tab {
+                    hwnd,
+                    title: title.into(),
+                    path: None,
+                    original: WindowStyles::default(),
+                    original_rect: Rect::default(),
+                    state: TabState::Attached,
+                },
+            );
+        }
+        let doc = HWND(101 as *mut c_void);
+        app.minimize_attached_group(AppKind::Word, doc, true);
+        let guard = app.last_minimized.get(&AppKind::Word).copied().unwrap();
+        assert_eq!(guard.hwnd, 101);
+        assert!(guard.host_initiated);
+        assert!(app.is_minimize_suppressed(AppKind::Word));
+        // on_minimized arriving shortly after host-initiated minimize must not drop or re-arm.
+        app.on_minimized(doc);
+        let guard_after = app.last_minimized.get(&AppKind::Word).copied().unwrap();
+        assert_eq!(guard_after.at, guard.at);
+        assert_eq!(app.model.group(AppKind::Word).unwrap().tabs.len(), 2);
+    }
+
+    #[test]
+    fn taskbar_registered_tracking_clears_on_tab_removal_and_group_release() {
+        let mut app = App::new(false, PersistedState::default());
+        for (hwnd, title) in [(201, "A.docx - Word"), (203, "B.docx - Word")] {
+            app.model.add(
+                AppKind::Word,
+                Tab {
+                    hwnd,
+                    title: title.into(),
+                    path: None,
+                    original: WindowStyles::default(),
+                    original_rect: Rect::default(),
+                    state: TabState::Attached,
+                },
+            );
+            app.taskbar_registered.insert(hwnd);
+        }
+        app.remove_dead_hwnd(201);
+        assert!(!app.taskbar_registered.contains(&201));
+        assert!(app.taskbar_registered.contains(&203));
+
+        app.release_group(AppKind::Word);
+        assert!(app.taskbar_registered.is_empty());
     }
 }

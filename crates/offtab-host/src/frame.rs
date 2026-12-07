@@ -23,9 +23,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, KillTimer,
     LoadCursorW, RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, ShowWindowAsync, TrackPopupMenu, CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW,
-    GWLP_USERDATA, HTCAPTION, HTCLOSE, HTMAXBUTTON, HTMINBUTTON, HWND_TOP, IDC_ARROW, MA_ACTIVATE,
-    MA_NOACTIVATE, MF_STRING, NCCALCSIZE_PARAMS, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED,
+    ShowWindow, TrackPopupMenu, CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA,
+    HTCAPTION, HTCLOSE, HTMAXBUTTON, HTMINBUTTON, HWND_TOP, IDC_ARROW, MA_ACTIVATE, MA_NOACTIVATE,
+    MF_STRING, NCCALCSIZE_PARAMS, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED,
     SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNA, TPM_NONOTIFY,
     TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOWPOS, WM_CAPTURECHANGED, WM_CLOSE, WM_DISPLAYCHANGE,
@@ -245,30 +245,14 @@ impl Frame {
             || !unsafe { IsWindowVisible(self.hwnd).as_bool() }
     }
 
-    /// Hides the tab strip and every inactive attached Office window synchronously when
-    /// minimizing the group. The active Office window is minimized separately (`SW_MINIMIZE`)
-    /// so it remains lit on Windows Taskbar and docks without Windows bouncing focus to `Frame`
-    /// or an inactive tab behind it.
+    /// Hides ONLY the tab strip (`Frame`) synchronously when minimizing the group.
+    /// Attached Office windows are minimized politely via `WM_SYSCOMMAND(SC_MINIMIZE)`
+    /// (never `SW_HIDE`) so every open tab remains visible in Windows Taskbar, docks,
+    /// and Alt+Tab previews.
     pub fn hide_for_minimize(&self) {
-        let inactive_docs: Vec<HWND> = {
-            let mut v = self.inner.view.borrow_mut();
-            v.was_minimized = true;
-            v.attached_docs
-                .iter()
-                .copied()
-                .filter(|&h| Some(h) != v.active_doc)
-                .collect()
-        };
-        // SAFETY: hide the strip first (preserving maximized state) so focus cannot fall back to it.
+        self.inner.view.borrow_mut().was_minimized = true;
+        // SAFETY: hide the strip (preserving maximized state) so focus cannot fall back to it.
         let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
-        for doc in inactive_docs {
-            // SAFETY: synchronous hide ensures inactive tabs are invisible before active_doc minimizes.
-            unsafe {
-                if IsWindow(Some(doc)).as_bool() && IsWindowVisible(doc).as_bool() {
-                    let _ = ShowWindow(doc, SW_HIDE);
-                }
-            }
-        }
     }
 
     /// Restores the frame if it is currently minimized (`IsIconic`) or hidden for minimize.
@@ -714,11 +698,14 @@ fn hide_inactive_docs(view: &ViewState) {
         if Some(h) == view.active_doc {
             continue;
         }
-        // SAFETY: read-only validity/visibility checks + asynchronous hide so inactive tabs
-        // at an old geometry never peek out during drag/resize/unmaximize.
+        // SAFETY: temporarily hide non-iconic inactive tabs ONLY during an active
+        // interactive drag/resize (`WM_ENTERSIZEMOVE` -> `WM_EXITSIZEMOVE`) so they
+        // never peek out or lag; `WM_EXITSIZEMOVE` immediately re-shows them behind
+        // `Frame` at the new `doc_rect`. Already-iconic tabs stay iconic untouched.
         unsafe {
-            if IsWindow(Some(h)).as_bool() && IsWindowVisible(h).as_bool() {
-                let _ = ShowWindowAsync(h, SW_HIDE);
+            if IsWindow(Some(h)).as_bool() && IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool()
+            {
+                crate::win::window::hide_window_async(h);
             }
         }
     }
@@ -734,15 +721,24 @@ fn sync_active_doc_for(
     if unsafe { IsIconic(frame_hwnd).as_bool() } {
         return;
     }
-    let doc = {
+    let (doc, in_size_move, inactive_docs) = {
         let v = inner.view.borrow();
         if v.suppress_doc_sync {
             return;
         }
-        v.active_doc
-    };
-    let Some(doc) = doc else {
-        return;
+        let Some(doc) = v.active_doc else {
+            return;
+        };
+        let inactive = if v.in_size_move {
+            Vec::new()
+        } else {
+            v.attached_docs
+                .iter()
+                .copied()
+                .filter(|&h| h != doc)
+                .collect()
+        };
+        (doc, v.in_size_move, inactive)
     };
     // SAFETY: skip if the Office window has already closed.
     if !unsafe { IsWindow(Some(doc)).as_bool() } {
@@ -765,6 +761,30 @@ fn sync_active_doc_for(
         }
         view.last_doc_rect = Some((doc_raw, doc_rect));
     }
+    let w = doc_rect.width().max(1);
+    let h = doc_rect.height().max(1);
+    // When NOT in an interactive drag/resize, keep every non-iconic inactive tab
+    // synchronized at `doc_rect` directly behind `frame_hwnd` (never `SW_HIDE`) so
+    // Windows Taskbar / docks always display live previews for 100% of open tabs
+    // and inactive tabs never peek out when un-maximizing or snapping.
+    if !in_size_move {
+        for other in inactive_docs {
+            // SAFETY: async show/move behind `frame_hwnd` without stealing focus.
+            unsafe {
+                if IsWindow(Some(other)).as_bool() && !IsIconic(other).as_bool() {
+                    let _ = SetWindowPos(
+                        other,
+                        Some(frame_hwnd),
+                        doc_rect.left,
+                        doc_rect.top,
+                        w,
+                        h,
+                        SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+                    );
+                }
+            }
+        }
+    }
     // Asynchronous cross-process move/resize (SWP_ASYNCWINDOWPOS | SWP_NOZORDER) keeps
     // the tab strip silky smooth during drag/resize without stalling on Office's UI thread.
     // SAFETY: live Office window handle; no SetParent/owner/AttachThreadInput.
@@ -774,8 +794,8 @@ fn sync_active_doc_for(
             None,
             doc_rect.left,
             doc_rect.top,
-            doc_rect.width().max(1),
-            doc_rect.height().max(1),
+            w,
+            h,
             SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
         )
     };
@@ -1002,21 +1022,29 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if let Some(inner) = get_inner(hwnd) {
                 cancel_tooltip(hwnd, inner);
                 if kind == SIZE_MINIMIZED {
-                    let docs: Vec<HWND> = {
+                    let (inactive_docs, active_doc) = {
                         let mut v = inner.view.borrow_mut();
                         v.was_minimized = true;
-                        let mut list = v.attached_docs.clone();
-                        if let Some(active) = v.active_doc {
-                            if !list.contains(&active) {
-                                list.push(active);
+                        let active = v.active_doc;
+                        let inactive: Vec<HWND> = v
+                            .attached_docs
+                            .iter()
+                            .copied()
+                            .filter(|&h| Some(h) != active)
+                            .collect();
+                        (inactive, active)
+                    };
+                    for doc in inactive_docs {
+                        unsafe {
+                            if IsWindow(Some(doc)).as_bool() && !IsIconic(doc).as_bool() {
+                                crate::win::window::show_minimize(doc);
                             }
                         }
-                        list
-                    };
-                    for doc in docs {
+                    }
+                    if let Some(doc) = active_doc {
                         unsafe {
-                            if IsWindow(Some(doc)).as_bool() && IsWindowVisible(doc).as_bool() {
-                                let _ = ShowWindowAsync(doc, SW_HIDE);
+                            if IsWindow(Some(doc)).as_bool() && !IsIconic(doc).as_bool() {
+                                crate::win::window::show_minimize(doc);
                             }
                         }
                     }
@@ -1047,7 +1075,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                                 v.last_doc_rect = None;
                                 v.active_doc
                             } else {
-                                hide_inactive_docs(&v);
                                 None
                             }
                         };
@@ -1096,12 +1123,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if moved_or_sized {
                 if let Some(inner) = get_inner(hwnd) {
                     update_window_region(hwnd, inner);
-                    {
-                        let view = inner.view.borrow();
-                        if !view.in_size_move && !view.suppress_doc_sync {
-                            hide_inactive_docs(&view);
-                        }
-                    }
                     sync_active_doc_for(hwnd, inner, None, false);
                 }
             }
