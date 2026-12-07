@@ -1394,13 +1394,12 @@ impl App {
                             win::window::set_foreground(hwnd);
                         }
                     }
-                    // For Excel with >= 2 attached tabs, reveal the adjacent sibling window behind
-                    // `Frame` BEFORE posting `WM_CLOSE` so Excel 365 sees another `WS_VISIBLE`
-                    // (non-toolwindow) `XLMAIN` workbook window:
-                    // - prevents `WM_CLOSE` from quitting the entire `EXCEL.EXE` process,
-                    // - destroys only this single workbook window cleanly (no empty grey shell),
-                    // - works identically for normal workbooks, dirty prompts ("Save?"), Protected
-                    //   View, and multiple `excel /x` instances.
+                    // For Excel with >= 2 attached tabs:
+                    // 1. Reveal the adjacent sibling `XLMAIN` behind `Frame` first so Excel 365
+                    //    sees another live `WS_VISIBLE` workbook window (destroys the closed
+                    //    `XLMAIN` cleanly with no empty grey shell or bare `"Excel"` title glitch).
+                    // 2. Close ONLY this single workbook / Protected View window via Excel COM
+                    //    (raw `WM_CLOSE` on an OffTab-managed `XLMAIN` quits the entire `EXCEL.EXE`).
                     if app == AppKind::Excel && state == TabState::Attached && attached_count >= 2 {
                         if let Some(sib_raw) = pick_close_sibling(&attached_hwnds, raw_hwnd) {
                             if let Some((frame_hwnd, dr)) = self
@@ -1414,8 +1413,11 @@ impl App {
                                 self.taskbar_hidden.remove(&sib_raw);
                             }
                         }
+                        let raw_title = win::window::window_text(hwnd);
+                        office_com::close_excel_tab(hwnd, raw_title);
+                    } else {
+                        adopt::request_close(hwnd);
                     }
-                    adopt::request_close(hwnd);
                 }
             }
             FrameMsg::NewTab => {
