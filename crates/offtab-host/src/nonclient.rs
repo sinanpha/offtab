@@ -12,15 +12,16 @@ use crate::win::window::get_rect;
 ///
 /// All geometry math stays in `offtab_core::layout` (`nc_hit` and `hit_test`); this
 /// module only maps `NcZone` / `Hit` to Win32 `HT*` constants.
-pub fn hit_test_nc(frame: HWND, pt: POINT, dpi: u32, tab_count: usize) -> LRESULT {
+pub fn hit_test_nc(frame: HWND, pt: POINT, dpi: u32, tab_count: usize, scroll_x: i32) -> LRESULT {
     let Some(bounds) = client_rect_screen(frame).or_else(|| get_rect(frame)) else {
         return LRESULT(HTCLIENT as isize);
     };
     // SAFETY: read-only maximized state query on live handle.
     let maximized = unsafe { IsZoomed(frame).as_bool() };
-    LRESULT(classify_nc(bounds, pt.x, pt.y, tab_count, dpi, maximized) as isize)
+    LRESULT(classify_nc_scrolled(bounds, pt.x, pt.y, tab_count, dpi, maximized, scroll_x) as isize)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn classify_nc(
     frame: Rect,
     x: i32,
@@ -29,9 +30,21 @@ pub(crate) fn classify_nc(
     dpi: u32,
     maximized: bool,
 ) -> u32 {
+    classify_nc_scrolled(frame, x, y, tab_count, dpi, maximized, 0)
+}
+
+pub(crate) fn classify_nc_scrolled(
+    frame: Rect,
+    x: i32,
+    y: i32,
+    tab_count: usize,
+    dpi: u32,
+    maximized: bool,
+    scroll_x: i32,
+) -> u32 {
     if maximized {
         return if y < frame.top + layout::scale(STRIP_HEIGHT_DIP, dpi) {
-            strip_hit_to_nc(frame, x, y, tab_count, dpi)
+            strip_hit_to_nc(frame, x, y, tab_count, dpi, scroll_x)
         } else {
             HTCLIENT
         };
@@ -46,19 +59,21 @@ pub(crate) fn classify_nc(
         NcZone::Right => HTRIGHT,
         NcZone::Top => HTTOP,
         NcZone::Bottom => HTBOTTOM,
-        NcZone::Caption => strip_hit_to_nc(frame, x, y, tab_count, dpi),
+        NcZone::Caption => strip_hit_to_nc(frame, x, y, tab_count, dpi, scroll_x),
         NcZone::Client => HTCLIENT,
     }
 }
 
-fn strip_hit_to_nc(frame: Rect, x: i32, y: i32, tab_count: usize, dpi: u32) -> u32 {
+fn strip_hit_to_nc(frame: Rect, x: i32, y: i32, tab_count: usize, dpi: u32, scroll_x: i32) -> u32 {
     let local_x = x - frame.left;
     let local_y = y - frame.top;
-    match layout::hit_test(frame.width(), tab_count, dpi, local_x, local_y) {
+    match layout::hit_test_scrolled(frame.width(), tab_count, dpi, scroll_x, local_x, local_y) {
         Hit::Minimize => HTMINBUTTON,
         Hit::Maximize => HTMAXBUTTON,
         Hit::CloseGroup => HTCLOSE,
-        Hit::Tab(_) | Hit::TabClose(_) | Hit::NewTab => HTCLIENT,
+        Hit::Tab(_) | Hit::TabClose(_) | Hit::NewTab | Hit::ScrollLeft | Hit::ScrollRight => {
+            HTCLIENT
+        }
         Hit::Caption | Hit::Nothing => HTCAPTION,
     }
 }
@@ -160,6 +175,24 @@ mod tests {
         assert_eq!(
             classify_nc(f, f.left + 12, f.top + 300, 2, 96, false),
             HTCLIENT
+        );
+    }
+
+    #[test]
+    fn overflow_scroll_buttons_map_to_client_when_maximized() {
+        let f = Rect {
+            left: 0,
+            top: 0,
+            right: 1000,
+            bottom: 600,
+        };
+        // 20 tabs overflow at 1000px: `<` is at [0, 28), `>` is at [788, 816), `+` at [816, 862)
+        assert_eq!(classify_nc_scrolled(f, 10, 17, 20, 96, true, 0), HTCLIENT);
+        assert_eq!(classify_nc_scrolled(f, 800, 17, 20, 96, true, 0), HTCLIENT);
+        assert_eq!(classify_nc_scrolled(f, 830, 17, 20, 96, true, 0), HTCLIENT);
+        assert_eq!(
+            classify_nc_scrolled(f, 880, 17, 20, 96, true, 0),
+            HTMINBUTTON
         );
     }
 }

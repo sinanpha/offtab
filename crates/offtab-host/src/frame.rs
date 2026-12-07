@@ -34,17 +34,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
     LoadCursorW, LoadIconW, RegisterClassExW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
     SetWindowPos, ShowWindow, ShowWindowAsync, TrackPopupMenu, CREATESTRUCTW, CS_DBLCLKS,
-    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HICON, HTCLOSE, HTMAXBUTTON, HTMINBUTTON, HWND_TOP,
-    ICON_BIG, ICON_SMALL, IDC_ARROW, IDI_APPLICATION, MA_ACTIVATE, MA_NOACTIVATE, MF_STRING,
-    NCCALCSIZE_PARAMS, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED, SWP_ASYNCWINDOWPOS,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNA, TPM_NONOTIFY, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, WINDOWPOS, WM_CAPTURECHANGED, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST,
-    WM_NCLBUTTONDOWN, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETICON,
-    WM_SETTINGCHANGE, WM_SIZE, WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW,
-    WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
+    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HICON, HTCAPTION, HTCLOSE, HTMAXBUTTON, HTMINBUTTON,
+    HWND_TOP, ICON_BIG, ICON_SMALL, IDC_ARROW, IDI_APPLICATION, MA_ACTIVATE, MA_NOACTIVATE,
+    MF_STRING, NCCALCSIZE_PARAMS, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED,
+    SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNA, TPM_NONOTIFY,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOWPOS, WM_CAPTURECHANGED, WM_CLOSE, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE,
+    WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCMOUSELEAVE,
+    WM_NCMOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE,
+    WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    WS_OVERLAPPEDWINDOW,
 };
 
 use crate::render::TabStripRenderer;
@@ -73,6 +74,7 @@ struct ViewState {
     active: Option<usize>,
     active_doc: Option<HWND>,
     attached_docs: Vec<HWND>,
+    scroll_x: i32,
     hover: Hit,
     pressed_hit: Option<Hit>,
     tracking_leave: bool,
@@ -114,6 +116,7 @@ impl Frame {
                 active: None,
                 active_doc: None,
                 attached_docs: Vec::new(),
+                scroll_x: 0,
                 hover: Hit::Nothing,
                 pressed_hit: None,
                 tracking_leave: false,
@@ -330,10 +333,28 @@ impl Frame {
         detached: Vec<bool>,
         active: Option<usize>,
     ) {
+        let (w, _) = client_size(self.hwnd);
+        let dpi = window_dpi(self.hwnd);
         let mut view = self.inner.view.borrow_mut();
+        let active_or_count_changed = view.active != active || view.titles.len() != titles.len();
         view.titles = titles;
         view.detached = detached;
         view.active = active;
+        if w > 0 {
+            let sl = layout::strip_layout(w, view.titles.len(), dpi, view.scroll_x);
+            view.scroll_x = sl.scroll_x;
+            if active_or_count_changed {
+                if let Some(active_idx) = active {
+                    view.scroll_x = layout::ensure_tab_visible(
+                        w,
+                        view.titles.len(),
+                        dpi,
+                        view.scroll_x,
+                        active_idx,
+                    );
+                }
+            }
+        }
     }
 
     /// Associates the active Office window and every attached Office window in this group
@@ -496,7 +517,12 @@ pub(crate) fn menu_cmd_to_msg(cmd: u32, index: usize) -> Option<FrameMsg> {
 pub(crate) fn should_no_activate_on_click(hit: Hit, active_tab: Option<usize>) -> bool {
     match hit {
         Hit::TabClose(i) | Hit::Tab(i) => active_tab == Some(i),
-        Hit::NewTab | Hit::Minimize | Hit::Maximize | Hit::CloseGroup => true,
+        Hit::NewTab
+        | Hit::ScrollLeft
+        | Hit::ScrollRight
+        | Hit::Minimize
+        | Hit::Maximize
+        | Hit::CloseGroup => true,
         Hit::Caption | Hit::Nothing => false,
     }
 }
@@ -529,7 +555,7 @@ pub(crate) fn hit_to_msg(hit: Hit, middle_button: bool) -> Option<FrameMsg> {
         Hit::Minimize => Some(FrameMsg::Minimize),
         Hit::Maximize => Some(FrameMsg::ToggleMaximize),
         Hit::CloseGroup => Some(FrameMsg::CloseGroup),
-        Hit::Caption | Hit::Nothing => None,
+        Hit::ScrollLeft | Hit::ScrollRight | Hit::Caption | Hit::Nothing => None,
     }
 }
 
@@ -736,11 +762,25 @@ pub(crate) fn client_rect_screen(hwnd: HWND) -> Option<Rect> {
     })
 }
 
-/// The document always spans the full width of the tab strip (no side/bottom inset) so the
-/// left and right edges of the strip and the Office window line up exactly, both maximized
-/// and restored. Resizing a restored group is done from the strip's edges and corners.
-fn frame_border_px(_hwnd: HWND, _hollow_body: bool, _dpi: u32) -> i32 {
-    0
+/// Maximized frames sit 100% edge-to-edge (`0px` border). Restored floating frames draw a
+/// slim `FRAME_BORDER_DIP` matching frame on left/right/bottom so all 8 resize edges & corners
+/// work smoothly via `WM_NCHITTEST` while keeping the document flush inside the frame.
+fn frame_border_px(hwnd: HWND, hollow_body: bool, dpi: u32) -> i32 {
+    if !hollow_body || unsafe { IsZoomed(hwnd).as_bool() } {
+        0
+    } else {
+        layout::scale(layout::FRAME_BORDER_DIP, dpi)
+    }
+}
+
+/// Invalidates the full frame when restored (so side/bottom resize borders repaint cleanly),
+/// or strictly the top strip when maximized.
+fn invalidate_frame(hwnd: HWND, hollow_body: bool) {
+    if hollow_body && !unsafe { IsZoomed(hwnd).as_bool() } {
+        let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+    } else {
+        invalidate_strip(hwnd, hollow_body);
+    }
 }
 
 fn invalidate_strip(hwnd: HWND, hollow_body: bool) {
@@ -944,12 +984,25 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
 
         WM_NCHITTEST => {
-            let tab_count = get_inner(hwnd)
-                .map(|inner| inner.view.borrow().titles.len())
-                .unwrap_or(0);
+            let (tab_count, scroll_x) = get_inner(hwnd)
+                .map(|inner| {
+                    let v = inner.view.borrow();
+                    (v.titles.len(), v.scroll_x)
+                })
+                .unwrap_or((0, 0));
             let (sx, sy) = lparam_xy(lparam);
             let dpi = window_dpi(hwnd);
-            crate::nonclient::hit_test_nc(hwnd, POINT { x: sx, y: sy }, dpi, tab_count)
+            crate::nonclient::hit_test_nc(hwnd, POINT { x: sx, y: sy }, dpi, tab_count, scroll_x)
+        }
+
+        WM_NCLBUTTONDBLCLK => {
+            if wparam.0 as u32 == HTCAPTION {
+                if let Some(inner) = get_inner(hwnd) {
+                    inner.queue.borrow_mut().push_back(FrameMsg::ToggleMaximize);
+                }
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
 
         WM_NCLBUTTONDOWN => {
@@ -983,7 +1036,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let (w, _) = client_size(hwnd);
                 let dpi = window_dpi(hwnd);
                 let mut view = inner.view.borrow_mut();
-                let hit = layout::hit_test(w, view.titles.len(), dpi, pt.x, pt.y);
+                let hit =
+                    layout::hit_test_scrolled(w, view.titles.len(), dpi, view.scroll_x, pt.x, pt.y);
                 if view.hover != hit {
                     view.hover = hit;
                     should_redraw = true;
@@ -1046,6 +1100,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         &v.titles,
                         &v.detached,
                         v.active,
+                        v.scroll_x,
                         dpi,
                         size,
                         border_px,
@@ -1063,7 +1118,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 if let Some(renderer) = inner.renderer.borrow_mut().as_mut() {
                     renderer.refresh_theme();
                 }
-                invalidate_strip(hwnd, inner.hollow_body);
+                invalidate_frame(hwnd, inner.hollow_body);
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
@@ -1086,6 +1141,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
                 update_window_region(hwnd, inner);
                 sync_active_doc_for(hwnd, inner, None, true);
+                invalidate_frame(hwnd, inner.hollow_body);
             }
             LRESULT(0)
         }
@@ -1114,6 +1170,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     }
                 } else if kind == SIZE_RESTORED || kind == SIZE_MAXIMIZED {
                     update_window_region(hwnd, inner);
+                    let (w, _) = client_size(hwnd);
+                    let dpi = window_dpi(hwnd);
+                    if w > 0 {
+                        let mut v = inner.view.borrow_mut();
+                        let sl = layout::strip_layout(w, v.titles.len(), dpi, v.scroll_x);
+                        v.scroll_x = sl.scroll_x;
+                        if let Some(active_idx) = v.active {
+                            v.scroll_x = layout::ensure_tab_visible(
+                                w,
+                                v.titles.len(),
+                                dpi,
+                                v.scroll_x,
+                                active_idx,
+                            );
+                        }
+                    }
                     let suppressed = inner.view.borrow().suppress_doc_sync;
                     if !suppressed {
                         let doc_to_restore = {
@@ -1158,7 +1230,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             sync_active_doc_for(hwnd, inner, None, false);
                         }
                     }
-                    invalidate_strip(hwnd, inner.hollow_body);
+                    invalidate_frame(hwnd, inner.hollow_body);
                 }
             }
             LRESULT(0)
@@ -1202,7 +1274,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if let Some(inner) = get_inner(hwnd) {
                 update_window_region(hwnd, inner);
                 sync_active_doc_for(hwnd, inner, Some(new_dpi.max(1)), true);
-                invalidate_strip(hwnd, inner.hollow_body);
+                invalidate_frame(hwnd, inner.hollow_body);
             }
             LRESULT(0)
         }
@@ -1228,7 +1300,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     if let Some(inner) = get_inner(hwnd) {
                         update_window_region(hwnd, inner);
                         sync_active_doc_for(hwnd, inner, None, true);
-                        invalidate_strip(hwnd, inner.hollow_body);
+                        invalidate_frame(hwnd, inner.hollow_body);
                     }
                 } else {
                     let monitors = crate::win::discover::display_monitors();
@@ -1250,7 +1322,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                                 if let Some(inner) = get_inner(hwnd) {
                                     update_window_region(hwnd, inner);
                                     sync_active_doc_for(hwnd, inner, None, true);
-                                    invalidate_strip(hwnd, inner.hollow_body);
+                                    invalidate_frame(hwnd, inner.hollow_body);
                                 }
                             }
                         }
@@ -1270,7 +1342,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let (w, _) = client_size(hwnd);
                 let dpi = window_dpi(hwnd);
                 let mut view = inner.view.borrow_mut();
-                let hit = layout::hit_test(w, view.titles.len(), dpi, x, y);
+                let hit = layout::hit_test_scrolled(w, view.titles.len(), dpi, view.scroll_x, x, y);
                 if view.hover != hit {
                     view.hover = hit;
                     should_redraw = true;
@@ -1314,15 +1386,61 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
 
+        WM_MOUSEWHEEL => {
+            let mut should_redraw = false;
+            let mut hollow_body = false;
+            if let Some(inner) = get_inner(hwnd) {
+                hollow_body = inner.hollow_body;
+                let (sx, sy) = lparam_xy(lparam);
+                let mut pt = POINT { x: sx, y: sy };
+                if unsafe { ScreenToClient(hwnd, &mut pt).as_bool() } {
+                    let (w, _) = client_size(hwnd);
+                    let dpi = window_dpi(hwnd);
+                    let strip_h = layout::scale(layout::STRIP_HEIGHT_DIP, dpi);
+                    if pt.y >= 0 && pt.y < strip_h && w > 0 {
+                        let delta = ((wparam.0 >> 16) as i16) as i32;
+                        let mut view = inner.view.borrow_mut();
+                        let sl = layout::strip_layout(w, view.titles.len(), dpi, view.scroll_x);
+                        if sl.overflowing && delta != 0 {
+                            let notches = (delta.abs() / 120).max(1);
+                            let step = sl.tab_w.saturating_mul(notches);
+                            let next = if delta > 0 {
+                                sl.scroll_x.saturating_sub(step)
+                            } else {
+                                sl.scroll_x.saturating_add(step)
+                            }
+                            .clamp(0, sl.max_scroll);
+                            if next != view.scroll_x {
+                                view.scroll_x = next;
+                                view.hover = layout::hit_test_scrolled(
+                                    w,
+                                    view.titles.len(),
+                                    dpi,
+                                    view.scroll_x,
+                                    pt.x,
+                                    pt.y,
+                                );
+                                should_redraw = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if should_redraw {
+                invalidate_strip(hwnd, hollow_body);
+            }
+            LRESULT(0)
+        }
+
         WM_MOUSEACTIVATE => {
             // When Office ALREADY owns the foreground, avoid activating `Frame` on clicks to
-            // strip buttons (`×`, `+`, `—`, `□`) or the already-active tab. That prevents Word's
-            // title bar from flashing and lets modal dialogs ("Save your changes?") surface
+            // strip buttons (`×`, `+`, `<`, `>`, `—`, `□`) or the already-active tab. That prevents
+            // Word's title bar from flashing and lets modal dialogs ("Save your changes?") surface
             // immediately with zero foreground bounce.
             if let Some(inner) = get_inner(hwnd) {
-                let (active_doc, active_tab, tab_count) = {
+                let (active_doc, active_tab, tab_count, scroll_x) = {
                     let v = inner.view.borrow();
-                    (v.active_doc, v.active, v.titles.len())
+                    (v.active_doc, v.active, v.titles.len(), v.scroll_x)
                 };
                 // SAFETY: read-only foreground window & cursor position queries.
                 let fg = unsafe { GetForegroundWindow() };
@@ -1333,7 +1451,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     {
                         let (w, _) = client_size(hwnd);
                         let dpi = window_dpi(hwnd);
-                        let hit = layout::hit_test(w, tab_count, dpi, pt.x, pt.y);
+                        let hit =
+                            layout::hit_test_scrolled(w, tab_count, dpi, scroll_x, pt.x, pt.y);
                         if should_no_activate_on_click(hit, active_tab) {
                             return LRESULT(MA_NOACTIVATE as isize);
                         }
@@ -1344,15 +1463,44 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
 
         WM_LBUTTONDOWN => {
+            let mut should_redraw = false;
+            let mut hollow_body = false;
             if let Some(inner) = get_inner(hwnd) {
+                hollow_body = inner.hollow_body;
                 let (x, y) = lparam_xy(lparam);
                 let (w, _) = client_size(hwnd);
                 let dpi = window_dpi(hwnd);
-                let tab_count = inner.view.borrow().titles.len();
-                let hit = layout::hit_test(w, tab_count, dpi, x, y);
+                let (tab_count, scroll_x) = {
+                    let v = inner.view.borrow();
+                    (v.titles.len(), v.scroll_x)
+                };
+                let hit = layout::hit_test_scrolled(w, tab_count, dpi, scroll_x, x, y);
                 match hit {
                     Hit::Tab(i) => {
                         inner.queue.borrow_mut().push_back(FrameMsg::SelectTab(i));
+                    }
+                    Hit::ScrollLeft | Hit::ScrollRight => {
+                        let mut view = inner.view.borrow_mut();
+                        let sl = layout::strip_layout(w, view.titles.len(), dpi, view.scroll_x);
+                        let step = sl.tab_w.max(1);
+                        let next = if hit == Hit::ScrollLeft {
+                            sl.scroll_x.saturating_sub(step)
+                        } else {
+                            sl.scroll_x.saturating_add(step)
+                        }
+                        .clamp(0, sl.max_scroll);
+                        if next != view.scroll_x {
+                            view.scroll_x = next;
+                            view.hover = layout::hit_test_scrolled(
+                                w,
+                                view.titles.len(),
+                                dpi,
+                                view.scroll_x,
+                                x,
+                                y,
+                            );
+                            should_redraw = true;
+                        }
                     }
                     Hit::TabClose(_) | Hit::NewTab => {
                         // Fire CloseTab / NewTab on mouse-up so releasing the mouse button
@@ -1370,6 +1518,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     }
                 }
             }
+            if should_redraw {
+                invalidate_strip(hwnd, hollow_body);
+            }
             LRESULT(0)
         }
 
@@ -1382,8 +1533,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     let (x, y) = lparam_xy(lparam);
                     let (w, _) = client_size(hwnd);
                     let dpi = window_dpi(hwnd);
-                    let tab_count = inner.view.borrow().titles.len();
-                    let hit = layout::hit_test(w, tab_count, dpi, x, y);
+                    let (tab_count, scroll_x) = {
+                        let v = inner.view.borrow();
+                        (v.titles.len(), v.scroll_x)
+                    };
+                    let hit = layout::hit_test_scrolled(w, tab_count, dpi, scroll_x, x, y);
                     if hit == pressed_hit {
                         if let Some(fmsg) = hit_to_msg(hit, false) {
                             inner.queue.borrow_mut().push_back(fmsg);
@@ -1414,8 +1568,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let (x, y) = lparam_xy(lparam);
                 let (w, _) = client_size(hwnd);
                 let dpi = window_dpi(hwnd);
-                let tab_count = inner.view.borrow().titles.len();
-                let hit = layout::hit_test(w, tab_count, dpi, x, y);
+                let (tab_count, scroll_x) = {
+                    let v = inner.view.borrow();
+                    (v.titles.len(), v.scroll_x)
+                };
+                let hit = layout::hit_test_scrolled(w, tab_count, dpi, scroll_x, x, y);
                 if let Some(fmsg) = hit_to_msg(hit, true) {
                     inner.queue.borrow_mut().push_back(fmsg);
                 }
@@ -1431,7 +1588,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let (w, _) = client_size(hwnd);
                 let dpi = window_dpi(hwnd);
                 let view = inner.view.borrow();
-                let hit = layout::hit_test(w, view.titles.len(), dpi, x, y);
+                let hit = layout::hit_test_scrolled(w, view.titles.len(), dpi, view.scroll_x, x, y);
                 match hit {
                     Hit::Tab(i) | Hit::TabClose(i) if i < view.titles.len() => {
                         let is_detached = view.detached.get(i).copied().unwrap_or(false);
@@ -1563,6 +1720,8 @@ mod tests {
         assert!(should_no_activate_on_click(Hit::TabClose(1), Some(1)));
         assert!(should_no_activate_on_click(Hit::Tab(1), Some(1)));
         assert!(should_no_activate_on_click(Hit::NewTab, Some(1)));
+        assert!(should_no_activate_on_click(Hit::ScrollLeft, Some(1)));
+        assert!(should_no_activate_on_click(Hit::ScrollRight, Some(1)));
         assert!(should_no_activate_on_click(Hit::Minimize, Some(1)));
         assert!(should_no_activate_on_click(Hit::Maximize, Some(1)));
         assert!(should_no_activate_on_click(Hit::CloseGroup, Some(1)));

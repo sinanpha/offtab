@@ -296,7 +296,7 @@ fn shared_factories() -> windows::core::Result<Rc<SharedFactories>> {
     })
 }
 
-type ActiveGeoKey = (i32, i32, i32, u32, bool);
+type ActiveGeoKey = (i32, i32, i32, u32, bool, bool);
 
 /// Direct2D + DirectWrite renderer for one application's modern Chrome-style tab strip.
 ///
@@ -382,6 +382,7 @@ impl TabStripRenderer {
         titles: &[String],
         detached: &[bool],
         active: Option<usize>,
+        scroll_x: i32,
         dpi: u32,
         size: (i32, i32),
         border_px: i32,
@@ -408,16 +409,20 @@ impl TabStripRenderer {
 
         // Pre-build/reuse the active tab's Chrome path geometry so hover/redraw frames
         // allocate zero Direct2D path geometry COM objects.
-        let btn = layout::scale(BUTTON_W_DIP, dpi);
-        let tw = layout::tab_width(strip_w, titles.len(), dpi);
-        let n = i32::try_from(titles.len()).unwrap_or(i32::MAX);
-        let plus_left = tw.saturating_mul(n).min(strip_w - 4 * btn).max(0);
+        let sl = layout::strip_layout(strip_w, titles.len(), dpi, scroll_x);
         if let Some(active_idx) = active {
             if active_idx < titles.len() {
-                let x0 = (active_idx as i32).saturating_mul(tw);
-                if x0 < plus_left {
-                    let x1 = x0.saturating_add(tw);
-                    self.ensure_active_geometry(x0, x1, strip_h, dpi, active_idx == 0);
+                let x0 = sl.tabs_left + (active_idx as i32).saturating_mul(sl.tab_w) - sl.scroll_x;
+                let x1 = x0.saturating_add(sl.tab_w);
+                if x1 > sl.tabs_left && x0 < sl.tabs_right {
+                    let align_left_border = !sl.overflowing && border_px > 0 && active_idx == 0;
+                    let geo_x0 = if align_left_border {
+                        x0.max(border_px)
+                    } else {
+                        x0
+                    };
+                    let has_left_flare = !align_left_border && (active_idx > 0 || sl.overflowing);
+                    self.ensure_active_geometry(geo_x0, x1, strip_h, dpi, has_left_flare, true);
                 }
             }
         }
@@ -464,6 +469,8 @@ impl TabStripRenderer {
                 titles,
                 detached,
                 active,
+                sl,
+                border_px,
                 dpi,
                 strip_w,
                 strip_h,
@@ -617,8 +624,16 @@ impl TabStripRenderer {
         Ok(())
     }
 
-    fn ensure_active_geometry(&mut self, x0: i32, x1: i32, strip_h: i32, dpi: u32, is_first: bool) {
-        let key: ActiveGeoKey = (x0, x1, strip_h, dpi, is_first);
+    fn ensure_active_geometry(
+        &mut self,
+        x0: i32,
+        x1: i32,
+        strip_h: i32,
+        dpi: u32,
+        has_left_flare: bool,
+        has_right_flare: bool,
+    ) {
+        let key: ActiveGeoKey = (x0, x1, strip_h, dpi, has_left_flare, has_right_flare);
         if self
             .active_geo_cache
             .as_ref()
@@ -630,14 +645,15 @@ impl TabStripRenderer {
         let top_margin = 4.0 * scale_f;
         let tab_r_top = 8.0 * scale_f;
         let tab_r_flare = 7.0 * scale_f;
-        let left_flare = if is_first { 0.0 } else { tab_r_flare };
+        let left_flare = if has_left_flare { tab_r_flare } else { 0.0 };
+        let right_flare = if has_right_flare { tab_r_flare } else { 0.0 };
         if let Ok(geo) = self.build_chrome_tab_geometry(
             x0 as f32,
             x1 as f32,
             top_margin,
             strip_h as f32,
             tab_r_top,
-            tab_r_flare,
+            right_flare,
             left_flare,
         ) {
             self.active_geo_cache = Some((key, geo));
@@ -742,17 +758,17 @@ fn paint_strip(
     titles: &[String],
     detached: &[bool],
     active: Option<usize>,
+    sl: layout::StripLayout,
+    border_px: i32,
     dpi: u32,
     strip_w: i32,
     strip_h: i32,
     maximized: bool,
 ) -> windows::core::Result<()> {
     let btn = layout::scale(BUTTON_W_DIP, dpi);
-    let tw = layout::tab_width(strip_w, titles.len(), dpi);
+    let tw = sl.tab_w;
     let close_w = layout::scale(TAB_CLOSE_W_DIP, dpi);
-    let n = i32::try_from(titles.len()).unwrap_or(i32::MAX);
-    let tabs_end = tw.saturating_mul(n);
-    let plus_left = tabs_end.min(strip_w - 4 * btn).max(0);
+    let plus_left = sl.plus_left;
     let scale_f = (dpi as f32 / 96.0).max(1.0);
     let stroke = (1.15 * scale_f).max(1.0);
     let strip_hf = strip_h as f32;
@@ -771,9 +787,19 @@ fn paint_strip(
         rt.BeginDraw();
         rt.Clear(Some(&palette.strip_bg));
 
-        // Clip tabs cleanly before the `+` and window control buttons (allow right flare).
-        let clip_right = (plus_left as f32 + tab_r_flare).min((strip_w - 3 * btn) as f32);
-        let tab_clip = rect_f(0.0, 0.0, clip_right.max(0.0), strip_hf);
+        // Clip tabs strictly inside `[tabs_left, tabs_right)` when overflowing, or allow
+        // the active tab's subtle right flare when all tabs fit.
+        let clip_left = if sl.overflowing {
+            sl.tabs_left as f32
+        } else {
+            0.0
+        };
+        let clip_right = if sl.overflowing {
+            sl.tabs_right as f32
+        } else {
+            (plus_left as f32 + tab_r_flare).min((strip_w - 3 * btn) as f32)
+        };
+        let tab_clip = rect_f(clip_left, 0.0, clip_right.max(clip_left), strip_hf);
         rt.PushAxisAlignedClip(&tab_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
         let badge_size = 15.0 * scale_f;
@@ -783,11 +809,14 @@ fn paint_strip(
         let tab_cy = top_margin + (strip_hf - top_margin) * 0.5;
 
         for (i, title) in titles.iter().enumerate() {
-            let x0 = (i as i32).saturating_mul(tw);
-            if x0 >= plus_left {
+            let x0 = sl.tabs_left + (i as i32).saturating_mul(tw) - sl.scroll_x;
+            let x1 = x0.saturating_add(tw);
+            if x1 <= sl.tabs_left {
+                continue;
+            }
+            if x0 >= sl.tabs_right {
                 break;
             }
-            let x1 = x0.saturating_add(tw);
             let x0f = x0 as f32;
             let x1f = x1 as f32;
             let is_active = active == Some(i);
@@ -796,11 +825,22 @@ fn paint_strip(
             let is_close_hover = hover == Hit::TabClose(i);
 
             if is_active {
-                let left_flare = if i == 0 { 0.0 } else { tab_r_flare };
+                let align_left_border = !sl.overflowing && border_px > 0 && i == 0;
+                let left_edge = if align_left_border {
+                    x0.max(border_px) as f32
+                } else if i == 0 && !sl.overflowing {
+                    x0f
+                } else {
+                    x0f - tab_r_flare
+                };
                 if let Some(geo) = active_geo {
                     rt.FillGeometry(geo, &brushes.active_bg, None);
                 }
-                active_span = Some(((x0f - left_flare).max(0.0), x1f + tab_r_flare));
+                let span_l = left_edge.max(clip_left);
+                let span_r = (x1f + tab_r_flare).min(clip_right);
+                if span_r > span_l {
+                    active_span = Some((span_l, span_r));
+                }
             } else if is_tab_hover {
                 let inset_x = 3.5 * scale_f;
                 let inset_y = 4.0 * scale_f;
@@ -921,6 +961,81 @@ fn paint_strip(
         }
 
         rt.PopAxisAlignedClip();
+
+        // Overflow scroll chevrons `<` and `>` rendered cleanly on either side of the tab viewport.
+        if sl.overflowing && sl.scroll_btn_w > 0 {
+            let chev_dx = 2.4 * scale_f;
+            let chev_dy = 4.2 * scale_f;
+            let hover_r = 10.5 * scale_f;
+
+            let can_left = sl.scroll_x > 0;
+            let left_cx = sl.scroll_left_x as f32 + sl.scroll_btn_w as f32 * 0.5;
+            if hover == Hit::ScrollLeft && can_left {
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: pt(left_cx, tab_cy),
+                        radiusX: hover_r,
+                        radiusY: hover_r,
+                    },
+                    &brushes.btn_hover,
+                );
+            }
+            let left_brush = if !can_left {
+                &brushes.text_detached
+            } else if hover == Hit::ScrollLeft {
+                &brushes.text_active
+            } else {
+                &brushes.glyph
+            };
+            rt.DrawLine(
+                pt(left_cx + chev_dx, tab_cy - chev_dy),
+                pt(left_cx - chev_dx, tab_cy),
+                left_brush,
+                stroke,
+                None,
+            );
+            rt.DrawLine(
+                pt(left_cx - chev_dx, tab_cy),
+                pt(left_cx + chev_dx, tab_cy + chev_dy),
+                left_brush,
+                stroke,
+                None,
+            );
+
+            let can_right = sl.scroll_x < sl.max_scroll;
+            let right_cx = sl.scroll_right_x as f32 + sl.scroll_btn_w as f32 * 0.5;
+            if hover == Hit::ScrollRight && can_right {
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: pt(right_cx, tab_cy),
+                        radiusX: hover_r,
+                        radiusY: hover_r,
+                    },
+                    &brushes.btn_hover,
+                );
+            }
+            let right_brush = if !can_right {
+                &brushes.text_detached
+            } else if hover == Hit::ScrollRight {
+                &brushes.text_active
+            } else {
+                &brushes.glyph
+            };
+            rt.DrawLine(
+                pt(right_cx - chev_dx, tab_cy - chev_dy),
+                pt(right_cx + chev_dx, tab_cy),
+                right_brush,
+                stroke,
+                None,
+            );
+            rt.DrawLine(
+                pt(right_cx + chev_dx, tab_cy),
+                pt(right_cx - chev_dx, tab_cy + chev_dy),
+                right_brush,
+                stroke,
+                None,
+            );
+        }
 
         // `+` button right after the last tab with Chrome circular hover highlight.
         let plus_cx = plus_left as f32 + btn as f32 * 0.5;

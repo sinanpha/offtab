@@ -2,9 +2,11 @@
 //! No Win32 types here: coordinates are plain `i32` pixels, DPI-scaled on demand.
 
 pub const STRIP_HEIGHT_DIP: i32 = 34;
-pub const TAB_MIN_W_DIP: i32 = 120;
+pub const TAB_MIN_W_DIP: i32 = 84;
 pub const TAB_MAX_W_DIP: i32 = 240;
 pub const BUTTON_W_DIP: i32 = 46;
+/// Width of the `<` and `>` overflow scroll buttons shown only when tabs overflow.
+pub const SCROLL_BTN_W_DIP: i32 = 28;
 pub const RESIZE_EDGE_DIP: i32 = 8;
 /// Visible side/bottom resize frame thickness when the group is not maximized.
 pub const FRAME_BORDER_DIP: i32 = 5;
@@ -34,12 +36,39 @@ impl Rect {
 pub enum Hit {
     Tab(usize),
     TabClose(usize),
+    ScrollLeft,
+    ScrollRight,
     NewTab,
     Minimize,
     Maximize,
     CloseGroup,
     Caption,
     Nothing,
+}
+
+/// Computed horizontal geometry for the tab strip (both non-overflow and scrollable overflow).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct StripLayout {
+    /// Pixel x where the visible tab viewport begins (`0` when fitting, `scroll_btn_w` when overflowing).
+    pub tabs_left: i32,
+    /// Pixel x where the visible tab viewport ends.
+    pub tabs_right: i32,
+    /// Pixel width of each tab slot.
+    pub tab_w: i32,
+    /// Whether tabs overflow the available width and `<` / `>` scroll buttons are shown.
+    pub overflowing: bool,
+    /// Pixel x of the `<` scroll button (valid when `overflowing`).
+    pub scroll_left_x: i32,
+    /// Pixel x of the `>` scroll button (valid when `overflowing`).
+    pub scroll_right_x: i32,
+    /// Pixel width of each scroll button (`0` when not `overflowing`).
+    pub scroll_btn_w: i32,
+    /// Pixel x of the `+` NewTab button.
+    pub plus_left: i32,
+    /// Clamped horizontal scroll offset in pixels (`0..=max_scroll`).
+    pub scroll_x: i32,
+    /// Maximum valid horizontal scroll offset in pixels (`0` when not `overflowing`).
+    pub max_scroll: i32,
 }
 
 /// Which part of the window frame Windows should treat a point as.
@@ -61,7 +90,12 @@ pub enum NcZone {
 /// `GetDpiForWindow` returns for a dead window) is treated as 1, so no caller
 /// can get a zero tab width and divide by it.
 pub fn scale(dip: i32, dpi: u32) -> i32 {
-    dip * dpi.max(1) as i32 / 96
+    let px = dip * dpi.max(1) as i32 / 96;
+    if dip > 0 {
+        px.max(1)
+    } else {
+        px
+    }
 }
 
 /// The document sits directly below the tab strip.
@@ -88,23 +122,103 @@ pub fn document_rect_with_border(group: Rect, dpi: u32, border_px: i32) -> Rect 
     }
 }
 
+/// Computes full horizontal strip geometry including optional `<` / `>` scroll buttons
+/// when tabs overflow `strip_w - 4 * BUTTON_W_DIP`.
+pub fn strip_layout(strip_w: i32, tab_count: usize, dpi: u32, scroll_x: i32) -> StripLayout {
+    let btn = scale(BUTTON_W_DIP, dpi);
+    let max_tabs_area = (strip_w - 4 * btn).max(0);
+    let min_tw = scale(TAB_MIN_W_DIP, dpi).max(1);
+    let max_tw = scale(TAB_MAX_W_DIP, dpi).max(min_tw);
+    let n = i32::try_from(tab_count).unwrap_or(i32::MAX);
+    let overflowing = n > 0 && min_tw.saturating_mul(n) > max_tabs_area;
+
+    if !overflowing {
+        let tab_w = if n == 0 {
+            max_tw
+        } else {
+            (max_tabs_area / n).clamp(min_tw, max_tw)
+        };
+        let tabs_right = tab_w.saturating_mul(n).min(max_tabs_area);
+        return StripLayout {
+            tabs_left: 0,
+            tabs_right,
+            tab_w,
+            overflowing: false,
+            scroll_left_x: 0,
+            scroll_right_x: 0,
+            scroll_btn_w: 0,
+            plus_left: tabs_right,
+            scroll_x: 0,
+            max_scroll: 0,
+        };
+    }
+
+    let scroll_btn_w = scale(SCROLL_BTN_W_DIP, dpi);
+    let plus_left = max_tabs_area;
+    let scroll_left_x = 0;
+    let scroll_right_x = (plus_left - scroll_btn_w).max(scroll_btn_w);
+    let tabs_left = scroll_btn_w.min(scroll_right_x);
+    let tabs_right = scroll_right_x;
+    let tab_w = min_tw;
+    let viewport_w = (tabs_right - tabs_left).max(0);
+    let max_scroll = (tab_w.saturating_mul(n) - viewport_w).max(0);
+    let clamped_scroll = scroll_x.clamp(0, max_scroll);
+
+    StripLayout {
+        tabs_left,
+        tabs_right,
+        tab_w,
+        overflowing: true,
+        scroll_left_x,
+        scroll_right_x,
+        scroll_btn_w,
+        plus_left,
+        scroll_x: clamped_scroll,
+        max_scroll,
+    }
+}
+
+/// Adjusts `scroll_x` minimally so `tab_index` is fully visible inside the tab viewport.
+pub fn ensure_tab_visible(
+    strip_w: i32,
+    tab_count: usize,
+    dpi: u32,
+    scroll_x: i32,
+    tab_index: usize,
+) -> i32 {
+    let sl = strip_layout(strip_w, tab_count, dpi, scroll_x);
+    if !sl.overflowing || tab_index >= tab_count {
+        return 0;
+    }
+    let tab_start = (tab_index as i32).saturating_mul(sl.tab_w);
+    let tab_end = tab_start.saturating_add(sl.tab_w);
+    let viewport_w = (sl.tabs_right - sl.tabs_left).max(1);
+    if tab_start < sl.scroll_x {
+        tab_start.clamp(0, sl.max_scroll)
+    } else if tab_end > sl.scroll_x + viewport_w {
+        (tab_end - viewport_w).clamp(0, sl.max_scroll)
+    } else {
+        sl.scroll_x
+    }
+}
+
 /// Width of one tab. The three window buttons and the `+` button are reserved
 /// on the right, so tabs never sit under them.
 pub fn tab_width(strip_w: i32, tab_count: usize, dpi: u32) -> i32 {
-    let min = scale(TAB_MIN_W_DIP, dpi);
-    let max = scale(TAB_MAX_W_DIP, dpi);
-    if tab_count == 0 {
-        return max;
-    }
-    let available = (strip_w - scale(4 * BUTTON_W_DIP, dpi)).max(0);
-    let n = i32::try_from(tab_count).unwrap_or(i32::MAX);
-    (available / n).clamp(min, max)
+    strip_layout(strip_w, tab_count, dpi, 0).tab_w
 }
 
-/// Maps a point in the tab strip to the control under it. Checks run in this
-/// order: window buttons (right to left), `+`, then tabs (close button before
-/// the tab body). Anything left over is `Caption`, so the group can be dragged.
-pub fn hit_test(strip_w: i32, tab_count: usize, dpi: u32, x: i32, y: i32) -> Hit {
+/// Maps a point in the tab strip to the control under it, accounting for horizontal scroll
+/// (`scroll_x`). Checks run in this order: window buttons (right to left), `+`, scroll
+/// buttons (`<`/`>` when overflowing), then tabs inside `[tabs_left, tabs_right)`.
+pub fn hit_test_scrolled(
+    strip_w: i32,
+    tab_count: usize,
+    dpi: u32,
+    scroll_x: i32,
+    x: i32,
+    y: i32,
+) -> Hit {
     if x < 0 || x >= strip_w || y < 0 || y >= scale(STRIP_HEIGHT_DIP, dpi) {
         return Hit::Nothing;
     }
@@ -121,29 +235,45 @@ pub fn hit_test(strip_w: i32, tab_count: usize, dpi: u32, x: i32, y: i32) -> Hit
         return Hit::Minimize;
     }
 
-    // `+` sits right after the last tab, but never past the window buttons.
-    let tw = tab_width(strip_w, tab_count, dpi);
-    let n = i32::try_from(tab_count).unwrap_or(i32::MAX);
-    let tabs_end = tw.saturating_mul(n);
-    let plus_left = tabs_end.min(strip_w - 4 * btn);
-    if x >= plus_left && x < plus_left + btn {
+    let sl = strip_layout(strip_w, tab_count, dpi, scroll_x);
+
+    // `+` sits right after the last tab (or after `>` when overflowing), never past window buttons.
+    if x >= sl.plus_left && x < sl.plus_left + btn {
         return Hit::NewTab;
     }
 
-    // Tabs: the close button is the right end of each tab.
-    let index = x / tw;
-    if index < n {
-        let local = x - index * tw;
-        let close_w = scale(TAB_CLOSE_W_DIP, dpi);
-        let index = index as usize;
-        return if local >= tw - close_w {
-            Hit::TabClose(index)
-        } else {
-            Hit::Tab(index)
-        };
+    if sl.overflowing {
+        if x >= sl.scroll_left_x && x < sl.scroll_left_x + sl.scroll_btn_w {
+            return Hit::ScrollLeft;
+        }
+        if x >= sl.scroll_right_x && x < sl.scroll_right_x + sl.scroll_btn_w {
+            return Hit::ScrollRight;
+        }
+    }
+
+    // Tabs clipped strictly inside `[tabs_left, tabs_right)`.
+    let n = i32::try_from(tab_count).unwrap_or(i32::MAX);
+    if x >= sl.tabs_left && x < sl.tabs_right {
+        let rel_x = (x - sl.tabs_left).saturating_add(sl.scroll_x);
+        let index = rel_x / sl.tab_w;
+        if index >= 0 && index < n {
+            let local = rel_x - index * sl.tab_w;
+            let close_w = scale(TAB_CLOSE_W_DIP, dpi);
+            let index = index as usize;
+            return if local >= sl.tab_w - close_w {
+                Hit::TabClose(index)
+            } else {
+                Hit::Tab(index)
+            };
+        }
     }
 
     Hit::Caption
+}
+
+/// Maps a point in an unscrolled tab strip (`scroll_x = 0`) to the control under it.
+pub fn hit_test(strip_w: i32, tab_count: usize, dpi: u32, x: i32, y: i32) -> Hit {
+    hit_test_scrolled(strip_w, tab_count, dpi, 0, x, y)
 }
 
 /// Pulls `group` back onto a monitor. The monitor with the largest overlap is
@@ -269,7 +399,7 @@ mod tests {
     #[test]
     fn tabs_shrink_to_fit_but_not_below_minimum() {
         assert_eq!(tab_width(1000, 2, 96), 240); // thua cho -> rong toi da
-        assert_eq!(tab_width(1000, 20, 96), 120); // chat -> dung toi thieu, cho tran
+        assert_eq!(tab_width(1000, 20, 96), TAB_MIN_W_DIP); // chat -> dung toi thieu, cho tran
     }
 
     #[test]
@@ -397,10 +527,45 @@ mod tests {
 
     #[test]
     fn new_tab_button_stays_clickable_when_tabs_overflow() {
-        // 20 tab x 120 tran; nut + bi chan o strip_w - 4*46 = 816
+        // 20 tab x 84 tran; nut `<` o [0, 28), `>` o [788, 816), `+` o [816, 862)
+        assert_eq!(hit_test(1000, 20, 96, 10, 17), Hit::ScrollLeft);
+        assert_eq!(hit_test(1000, 20, 96, 800, 17), Hit::ScrollRight);
         assert_eq!(hit_test(1000, 20, 96, 816, 17), Hit::NewTab);
-        assert_eq!(hit_test(1000, 20, 96, 815, 17), Hit::TabClose(6));
         assert_eq!(hit_test(1000, 20, 96, 862, 17), Hit::Minimize);
+        // Tab 0 starts right after `<` at x = 28..112
+        assert_eq!(hit_test(1000, 20, 96, 40, 17), Hit::Tab(0));
+        assert_eq!(hit_test(1000, 20, 96, 28 + 84 - 5, 17), Hit::TabClose(0));
+    }
+
+    #[test]
+    fn overflow_scroll_reaches_trailing_tabs_and_auto_scrolls_active() {
+        let sl = strip_layout(1000, 20, 96, 0);
+        assert!(sl.overflowing);
+        assert_eq!(sl.tabs_left, 28);
+        assert_eq!(sl.tabs_right, 816 - 28);
+        assert!(sl.max_scroll > 0);
+
+        // Auto-scrolling to tab 19 scrolls to the right end so tab 19 is clickable
+        let scroll_end = ensure_tab_visible(1000, 20, 96, 0, 19);
+        assert_eq!(scroll_end, sl.max_scroll);
+        assert_eq!(
+            hit_test_scrolled(1000, 20, 96, scroll_end, sl.tabs_right - 40, 17),
+            Hit::Tab(19)
+        );
+        assert_eq!(
+            hit_test_scrolled(1000, 20, 96, scroll_end, sl.tabs_right - 5, 17),
+            Hit::TabClose(19)
+        );
+
+        // Auto-scrolling back to tab 0 scrolls all the way left
+        assert_eq!(ensure_tab_visible(1000, 20, 96, scroll_end, 0), 0);
+
+        // Non-overflowing layout never shows scroll buttons or scrolls
+        let fit = strip_layout(1000, 5, 96, 500);
+        assert!(!fit.overflowing);
+        assert_eq!(fit.scroll_x, 0);
+        assert_eq!(fit.max_scroll, 0);
+        assert_eq!(fit.scroll_btn_w, 0);
     }
 
     #[test]

@@ -9,8 +9,14 @@ use offtab_core::ipc::ClientMsg;
 use offtab_core::layout::{self, Rect, STRIP_HEIGHT_DIP};
 use offtab_core::model::{Group, Model, Tab, TabState};
 use offtab_core::state::{self, GroupGeometry, PersistedState};
-use windows::core::{w, PCWSTR};
+use windows::core::{w, IUnknown, Interface, GUID, PCWSTR};
 use windows::Win32::Foundation::HWND;
+use windows::Win32::System::Com::{
+    CLSIDFromProgID, CoInitializeEx, CoUninitialize, IDispatch, COINIT_APARTMENTTHREADED,
+    DISPATCH_METHOD, DISPATCH_PROPERTYGET, DISPPARAMS,
+};
+use windows::Win32::System::Ole::GetActiveObject;
+use windows::Win32::System::Variant::{VariantClear, VARIANT, VT_DISPATCH};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     IsZoomed, ShowWindow, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL,
@@ -1554,7 +1560,125 @@ pub(crate) fn new_tab_command(app: AppKind) -> (&'static str, Option<&'static st
     }
 }
 
+pub(crate) fn office_com_new_doc_spec(app: AppKind) -> (&'static str, &'static str) {
+    match app {
+        AppKind::Word => ("Word.Application", "Documents"),
+        AppKind::Excel => ("Excel.Application", "Workbooks"),
+        AppKind::PowerPoint => ("PowerPoint.Application", "Presentations"),
+    }
+}
+
+/// HRESULTs returned by Office Automation when a modal dialog or in-cell editor is active.
+/// In those states we should not spawn a duplicate Office process via `ShellExecuteW`.
+pub(crate) fn is_office_busy_hresult(code: i32) -> bool {
+    const RPC_E_CALL_REJECTED: i32 = 0x8001_0001_u32 as i32;
+    const RPC_E_SERVERCALL_RETRYLATER: i32 = 0x8001_010A_u32 as i32;
+    const VBA_E_IGNORE: i32 = 0x800A_C472_u32 as i32;
+    matches!(
+        code,
+        RPC_E_CALL_REJECTED | RPC_E_SERVERCALL_RETRYLATER | VBA_E_IGNORE
+    )
+}
+
+const LOCALE_USER_DEFAULT: u32 = 0x0400;
+
+unsafe fn com_get_dispid(disp: &IDispatch, name: &str) -> Result<i32, i32> {
+    let mut wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let name_ptr = PCWSTR(wide.as_mut_ptr());
+    let mut dispid = 0i32;
+    disp.GetIDsOfNames(
+        &GUID::zeroed(),
+        &name_ptr as *const PCWSTR,
+        1,
+        LOCALE_USER_DEFAULT,
+        &mut dispid,
+    )
+    .map_err(|e| e.code().0)?;
+    Ok(dispid)
+}
+
+/// Asks the running Office instance (via ROT `GetActiveObject`) to create a fresh blank
+/// document/workbook/presentation inside the existing process (`Documents.Add`, `Workbooks.Add`,
+/// `Presentations.Add`), releasing every COM reference immediately before returning.
+fn try_com_new_document(app: AppKind) -> Result<(), i32> {
+    // SAFETY: short-lived STA COM init on a dedicated helper thread, paired with CoUninitialize.
+    let co_init_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+    let result = (|| -> Result<(), i32> {
+        let (prog_id, collection_prop) = office_com_new_doc_spec(app);
+        let prog_w: Vec<u16> = prog_id.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: valid null-terminated ProgID; all COM interfaces are dropped before CoUninitialize.
+        unsafe {
+            let clsid = CLSIDFromProgID(PCWSTR(prog_w.as_ptr())).map_err(|e| e.code().0)?;
+            let mut unk: Option<IUnknown> = None;
+            GetActiveObject(&clsid, None, &mut unk).map_err(|e| e.code().0)?;
+            let app_disp: IDispatch = unk.ok_or(-1)?.cast().map_err(|e| e.code().0)?;
+
+            let prop_dispid = com_get_dispid(&app_disp, collection_prop)?;
+            let mut params = DISPPARAMS::default();
+            let mut col_var = VARIANT::default();
+            let get_res = app_disp.Invoke(
+                prop_dispid,
+                &GUID::zeroed(),
+                LOCALE_USER_DEFAULT,
+                DISPATCH_PROPERTYGET,
+                &mut params,
+                Some(&mut col_var),
+                None,
+                None,
+            );
+            let col_disp = if get_res.is_ok() {
+                let inner = &col_var.Anonymous.Anonymous;
+                if inner.vt == VT_DISPATCH {
+                    inner.Anonymous.pdispVal.as_ref().cloned()
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let _ = VariantClear(&mut col_var);
+            get_res.map_err(|e| e.code().0)?;
+            let col_disp = col_disp.ok_or(-1)?;
+
+            let add_dispid = com_get_dispid(&col_disp, "Add")?;
+            let mut add_params = DISPPARAMS::default();
+            let mut add_res = VARIANT::default();
+            let invoke_res = col_disp.Invoke(
+                add_dispid,
+                &GUID::zeroed(),
+                LOCALE_USER_DEFAULT,
+                DISPATCH_METHOD,
+                &mut add_params,
+                Some(&mut add_res),
+                None,
+                None,
+            );
+            let _ = VariantClear(&mut add_res);
+            invoke_res.map_err(|e| e.code().0)?;
+            Ok(())
+        }
+    })();
+    if co_init_ok {
+        // SAFETY: all COM objects above have been dropped before uninitializing this thread's STA.
+        unsafe { CoUninitialize() };
+    }
+    result
+}
+
 fn spawn_new_document(app: AppKind) {
+    let spawned = std::thread::Builder::new()
+        .name("offtab-new-tab".into())
+        .spawn(move || match try_com_new_document(app) {
+            Ok(()) => {}
+            Err(code) if is_office_busy_hresult(code) => {}
+            Err(_) => shell_execute_new_document(app),
+        });
+    if spawned.is_err() {
+        shell_execute_new_document(app);
+    }
+}
+
+fn shell_execute_new_document(app: AppKind) {
     let (exe, args) = new_tab_command(app);
     let exe_w: Vec<u16> = exe.encode_utf16().chain(std::iter::once(0)).collect();
     let args_w: Option<Vec<u16>> =
@@ -1596,6 +1720,26 @@ mod tests {
         assert_eq!(new_tab_command(AppKind::Word), ("winword.exe", Some("/w")));
         assert_eq!(new_tab_command(AppKind::Excel), ("excel.exe", None));
         assert_eq!(new_tab_command(AppKind::PowerPoint), ("powerpnt.exe", None));
+    }
+
+    #[test]
+    fn office_com_new_doc_spec_and_busy_hresults_match_all_three_apps() {
+        assert_eq!(
+            office_com_new_doc_spec(AppKind::Word),
+            ("Word.Application", "Documents")
+        );
+        assert_eq!(
+            office_com_new_doc_spec(AppKind::Excel),
+            ("Excel.Application", "Workbooks")
+        );
+        assert_eq!(
+            office_com_new_doc_spec(AppKind::PowerPoint),
+            ("PowerPoint.Application", "Presentations")
+        );
+        assert!(is_office_busy_hresult(0x8001_0001_u32 as i32));
+        assert!(is_office_busy_hresult(0x8001_010A_u32 as i32));
+        assert!(is_office_busy_hresult(0x800A_C472_u32 as i32));
+        assert!(!is_office_busy_hresult(0x8004_01E3_u32 as i32)); // MK_E_UNAVAILABLE
     }
 
     #[test]

@@ -43,6 +43,9 @@ pub fn load(path: &Path) -> PersistedState {
 }
 
 /// Writes via `<path>.tmp` then `rename`, so a crash mid-write leaves the old file intact.
+/// Uses `flush()` (not `sync_all()`) so the UI thread never stalls on `FlushFileBuffers`
+/// while still staying atomic and durable across `offtab.exe` process crashes on NTFS.
+/// Retries `rename` briefly if Windows Defender / file indexers hold a transient sharing lock.
 pub fn save(path: &Path, s: &PersistedState) -> std::io::Result<()> {
     let bytes = serde_json::to_vec_pretty(s)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -60,7 +63,7 @@ pub fn save(path: &Path, s: &PersistedState) -> std::io::Result<()> {
     let write_res = (|| -> std::io::Result<()> {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(&bytes)?;
-        f.sync_all()?;
+        f.flush()?;
         Ok(())
     })();
     if let Err(e) = write_res {
@@ -68,7 +71,25 @@ pub fn save(path: &Path, s: &PersistedState) -> std::io::Result<()> {
         return Err(e);
     }
 
-    std::fs::rename(&tmp, path)
+    let mut last_err = None;
+    for attempt in 0..6 {
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                let retryable = e.kind() == std::io::ErrorKind::PermissionDenied
+                    || matches!(e.raw_os_error(), Some(5 | 32));
+                last_err = Some(e);
+                if !retryable || attempt == 5 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&tmp);
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::Other, "state.json rename failed")
+    }))
 }
 
 #[cfg(test)]
