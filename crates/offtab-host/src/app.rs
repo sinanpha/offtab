@@ -229,7 +229,8 @@ impl App {
 
             let mut adopted_in_app = 0usize;
             for (hwnd, matched_path) in to_attach {
-                match adopt::adopt(hwnd, app, doc_rect, &mut self.persisted) {
+                let register_tb = adopted_in_app == 0 && self.taskbar_owner.get(&app).is_none();
+                match adopt::adopt(hwnd, app, doc_rect, register_tb, &mut self.persisted) {
                     Ok(mut tab) => {
                         self.clear_taskbar_tracking(app, tab.hwnd);
                         tab.title = clean_tab_title(&tab.title, matched_path.as_deref(), app);
@@ -412,7 +413,8 @@ impl App {
             return;
         };
 
-        match adopt::adopt(hwnd, app, doc_rect, &mut self.persisted) {
+        let register_tb = self.taskbar_owner.get(&app).is_none();
+        match adopt::adopt(hwnd, app, doc_rect, register_tb, &mut self.persisted) {
             Ok(mut tab) => {
                 self.clear_taskbar_tracking(app, raw);
                 tab.title = clean_tab_title(&tab.title, matched_path.as_deref(), app);
@@ -975,11 +977,16 @@ impl App {
             return;
         };
 
-        for hwnd in live {
+        for (idx, hwnd) in live.into_iter().enumerate() {
             let raw = hwnd.0 as isize;
-            if let Ok(fresh) =
-                adopt::adopt(hwnd, AppKind::PowerPoint, doc_rect, &mut self.persisted)
-            {
+            let register_tb = idx == 0 && self.taskbar_owner.get(&AppKind::PowerPoint).is_none();
+            if let Ok(fresh) = adopt::adopt(
+                hwnd,
+                AppKind::PowerPoint,
+                doc_rect,
+                register_tb,
+                &mut self.persisted,
+            ) {
                 self.clear_taskbar_tracking(AppKind::PowerPoint, raw);
                 if let Some(group) = self.model.group_mut(AppKind::PowerPoint) {
                     if let Some(tab) = group.tabs.iter_mut().find(|t| t.hwnd == raw) {
@@ -1079,7 +1086,8 @@ impl App {
                     return;
                 };
 
-                match adopt::adopt(hwnd, app, doc_rect, &mut self.persisted) {
+                let register_tb = self.taskbar_owner.get(&app).is_none();
+                match adopt::adopt(hwnd, app, doc_rect, register_tb, &mut self.persisted) {
                     Ok(mut tab) => {
                         self.clear_taskbar_tracking(app, raw);
                         let cleaned = clean_tab_title(&title, path.as_deref(), app);
@@ -1355,21 +1363,48 @@ impl App {
                     .map(|(model_idx, tab)| (tab.hwnd, tab.state, active_idx != Some(model_idx)));
                 if let Some((raw_hwnd, state, is_inactive)) = target {
                     let hwnd = HWND(raw_hwnd as *mut c_void);
+                    let attached_hwnds: Vec<isize> =
+                        self.model.attached(app).map(|t| t.hwnd).collect();
+                    let attached_count = attached_hwnds.len();
                     if state == TabState::Attached {
+                        // Layer 1 defense: ensure at least one OTHER attached tab is synchronously
+                        // `WS_VISIBLE == true` behind `Frame` BEFORE closing `hwnd` so Excel never
+                        // thinks `hwnd` is the last visible `XLMAIN` and quits the entire process.
+                        if let Some(&fallback_raw) = attached_hwnds.iter().find(|&&h| h != raw_hwnd)
+                        {
+                            let fallback = HWND(fallback_raw as *mut c_void);
+                            if win::window::is_window(fallback)
+                                && (!win::window::is_visible(fallback)
+                                    || win::window::is_iconic(fallback))
+                            {
+                                if let Some(frame) = self.frames.get(&app) {
+                                    if let Some(dr) = frame.document_rect() {
+                                        adopt::show_tab_behind_frame(fallback, frame.hwnd(), dr);
+                                    }
+                                }
+                            }
+                        }
                         if is_inactive && self.model.activate(raw_hwnd) {
-                            // Make an inactive tab visible and foreground before WM_CLOSE.
+                            // Make an inactive tab visible and foreground before closing.
                             self.sync_group(app);
                         } else if win::window::is_window(hwnd) {
-                            // Always ensure Office owns foreground before WM_CLOSE so its
-                            // modal "Save your changes?" dialog pops up immediately instead
-                            // of flashing Word's title bar.
+                            // Always ensure Office owns foreground before closing so its modal
+                            // "Save your changes?" dialog pops up immediately without flashing.
                             if win::window::is_iconic(hwnd) {
                                 win::window::show_restore(hwnd);
                             }
                             win::window::set_foreground(hwnd);
                         }
                     }
-                    adopt::request_close(hwnd);
+                    // Layer 2 defense: for Excel with >= 2 attached tabs, close ONLY that single
+                    // workbook/Protected View window via Excel COM so `WM_CLOSE` can never quit
+                    // the whole Excel process; closing the last tab uses normal `WM_CLOSE`.
+                    if app == AppKind::Excel && state == TabState::Attached && attached_count >= 2 {
+                        let raw_title = win::window::window_text(hwnd);
+                        office_com::close_excel_tab(hwnd, raw_title);
+                    } else {
+                        adopt::request_close(hwnd);
+                    }
                 }
             }
             FrameMsg::NewTab => {
@@ -1639,7 +1674,8 @@ impl App {
             return;
         };
 
-        match adopt::adopt(hwnd, app, doc_rect, &mut self.persisted) {
+        let register_tb = self.taskbar_owner.get(&app).is_none();
+        match adopt::adopt(hwnd, app, doc_rect, register_tb, &mut self.persisted) {
             Ok(fresh) => {
                 self.clear_taskbar_tracking(app, raw_hwnd);
                 // Capture the window's latest standalone style & rect before reattaching.
@@ -1760,35 +1796,38 @@ impl App {
             return;
         }
 
-        // Chrome-style single-preview ownership: active tab gets `WS_EX_APPWINDOW` +
-        // `ITaskbarList::AddTab`, inactive attached tabs get `WS_EX_TOOLWINDOW` + `DeleteTab`
-        // (keeping them warm behind `active_doc` for 0ms switching without leaking extra
-        // previews into Windows Taskbar / docks / Alt+Tab). Detached windows are standalone
-        // and each shows its own separate preview.
+        // Chrome-style single-preview ownership with zero 2-preview flash:
+        // 1. Cover inactive tabs visually with `doc` FIRST (0px flicker).
+        // 2. Evict inactive tabs from taskbar/dock SECOND via MSDN `SW_HIDE -> +WS_EX_TOOLWINDOW
+        //    -> DeleteTab -> re-show behind Frame` so MyDockFinder/Shell drop them permanently
+        //    while they remain `WS_VISIBLE == true` (0ms tab switch + Excel safe close).
+        // 3. Promote `doc` to the sole taskbar/dock owner THIRD so 2 tabs never overlap on dock.
         if let (Some(doc), Some(rect)) = (active_hwnd, doc_rect) {
-            let active_raw = doc.0 as isize;
-            let active_known = self.taskbar_owner.get(&app) == Some(&active_raw)
-                && !self.taskbar_hidden.contains(&active_raw);
-            adopt::sync_taskbar_visible(doc, true, active_known);
-            self.taskbar_owner.insert(app, active_raw);
-            self.taskbar_hidden.remove(&active_raw);
-            for &other in &all_attached {
-                if other != doc {
-                    let other_raw = other.0 as isize;
-                    let hidden_known = self.taskbar_hidden.contains(&other_raw);
-                    adopt::sync_taskbar_visible(other, false, hidden_known);
-                    self.taskbar_hidden.insert(other_raw);
-                    if win::window::is_iconic(other) {
-                        win::window::hide_window_async(other);
-                    }
-                }
-            }
             if take_foreground && !dragging_tab {
                 adopt::activate_tab(doc, rect);
                 win::window::place_behind(frame_hwnd, doc);
             } else {
                 adopt::show_tab_behind_frame(doc, frame_hwnd, rect);
             }
+            for &other in &all_attached {
+                if other != doc {
+                    let other_raw = other.0 as isize;
+                    let hidden_known = self.taskbar_hidden.contains(&other_raw);
+                    if win::window::is_iconic(other) {
+                        adopt::sync_taskbar_visible(other, false, hidden_known);
+                        win::window::hide_window_async(other);
+                    } else {
+                        adopt::hide_from_taskbar_keep_warm(other, frame_hwnd, rect, hidden_known);
+                    }
+                    self.taskbar_hidden.insert(other_raw);
+                }
+            }
+            let active_raw = doc.0 as isize;
+            let active_known = self.taskbar_owner.get(&app) == Some(&active_raw)
+                && !self.taskbar_hidden.contains(&active_raw);
+            adopt::sync_taskbar_visible(doc, true, active_known);
+            self.taskbar_owner.insert(app, active_raw);
+            self.taskbar_hidden.remove(&active_raw);
         }
         frame.redraw();
     }

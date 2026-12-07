@@ -817,10 +817,13 @@ fn hide_inactive_docs(view: &ViewState) {
         if Some(h) == view.active_doc {
             continue;
         }
-        // SAFETY: read-only validity/visibility checks + asynchronous hide so inactive tabs
-        // at an old geometry never peek out during drag/resize/unmaximize.
+        // SAFETY: temporarily hide non-iconic inactive tabs ONLY during an active
+        // interactive drag/resize (`WM_ENTERSIZEMOVE` -> `WM_EXITSIZEMOVE`) so they
+        // never peek out or lag; `WM_EXITSIZEMOVE` immediately re-shows them behind
+        // `Frame` at the new `doc_rect` (they already carry `WS_EX_TOOLWINDOW`).
         unsafe {
-            if IsWindow(Some(h)).as_bool() && IsWindowVisible(h).as_bool() {
+            if IsWindow(Some(h)).as_bool() && IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool()
+            {
                 crate::win::window::hide_window_async(h);
             }
         }
@@ -837,15 +840,24 @@ fn sync_active_doc_for(
     if unsafe { IsIconic(frame_hwnd).as_bool() } {
         return;
     }
-    let doc = {
+    let (doc, in_size_move, inactive_docs) = {
         let v = inner.view.borrow();
         if v.suppress_doc_sync {
             return;
         }
-        v.active_doc
-    };
-    let Some(doc) = doc else {
-        return;
+        let Some(doc) = v.active_doc else {
+            return;
+        };
+        let inactive = if v.in_size_move {
+            Vec::new()
+        } else {
+            v.attached_docs
+                .iter()
+                .copied()
+                .filter(|&h| h != doc)
+                .collect()
+        };
+        (doc, v.in_size_move, inactive)
     };
     // SAFETY: skip if the Office window has already closed.
     if !unsafe { IsWindow(Some(doc)).as_bool() } {
@@ -868,6 +880,30 @@ fn sync_active_doc_for(
         }
         view.last_doc_rect = Some((doc_raw, doc_rect));
     }
+    let w = doc_rect.width().max(1);
+    let h = doc_rect.height().max(1);
+    // Keep non-iconic inactive tabs visible (`WS_VISIBLE == true`) and synced directly
+    // behind `frame_hwnd` at `doc_rect` (they already carry `WS_EX_TOOLWINDOW`, so Shell/
+    // docks ignore them, zero peeking out on unmaximize/snap, and Excel never mistakes
+    // `WM_CLOSE` on 1 workbook for quitting the entire application).
+    if !in_size_move {
+        for other in inactive_docs {
+            // SAFETY: async show/move behind `frame_hwnd` without stealing focus.
+            unsafe {
+                if IsWindow(Some(other)).as_bool() && !IsIconic(other).as_bool() {
+                    let _ = SetWindowPos(
+                        other,
+                        Some(frame_hwnd),
+                        doc_rect.left,
+                        doc_rect.top,
+                        w,
+                        h,
+                        SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+                    );
+                }
+            }
+        }
+    }
     // Asynchronous cross-process move/resize (SWP_ASYNCWINDOWPOS | SWP_NOZORDER) keeps
     // the tab strip silky smooth during drag/resize without stalling on Office's UI thread.
     // SAFETY: live Office window handle; no SetParent/owner/AttachThreadInput.
@@ -877,8 +913,8 @@ fn sync_active_doc_for(
             None,
             doc_rect.left,
             doc_rect.top,
-            doc_rect.width().max(1),
-            doc_rect.height().max(1),
+            w,
+            h,
             SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
         )
     };
@@ -1151,7 +1187,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                                 v.last_doc_rect = None;
                                 v.active_doc
                             } else {
-                                hide_inactive_docs(&v);
                                 None
                             }
                         };
@@ -1200,12 +1235,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if moved_or_sized {
                 if let Some(inner) = get_inner(hwnd) {
                     update_window_region(hwnd, inner);
-                    {
-                        let view = inner.view.borrow();
-                        if !view.in_size_move && !view.suppress_doc_sync {
-                            hide_inactive_docs(&view);
-                        }
-                    }
                     sync_active_doc_for(hwnd, inner, None, false);
                 }
             }

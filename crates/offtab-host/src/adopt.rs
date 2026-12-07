@@ -8,8 +8,8 @@ use offtab_core::state::{self, Orphan, PersistedState};
 use offtab_core::style::{self, WindowStyles};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
-    SetWindowPos, HWND_TOP, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_SHOWWINDOW, WS_MAXIMIZE,
-    WS_VISIBLE,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_TOP, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WS_MAXIMIZE, WS_VISIBLE,
 };
 
 use crate::paths;
@@ -17,7 +17,8 @@ use crate::restore::taskbar_set_tab;
 use crate::win::window::{
     get_rect, get_restore_rect, get_styles, is_iconic, is_visible, is_window, is_zoomed,
     post_close, raise_and_position, set_ex_style_only, set_foreground, set_rect, set_styles,
-    set_styles_and_rect, show_maximize, show_normal, show_restore, show_window, window_text,
+    set_styles_and_rect, show_and_place_behind_async, show_maximize, show_normal, show_restore,
+    show_window, window_text,
 };
 
 /// Rejects Windows' minimized `(-32000, -32000)` sentinel and degenerate tiny rects while
@@ -36,6 +37,7 @@ pub fn adopt(
     hwnd: HWND,
     app: AppKind,
     doc_rect: Rect,
+    register_taskbar: bool,
     state: &mut PersistedState,
 ) -> std::io::Result<Tab> {
     let raw_hwnd = hwnd.0 as isize;
@@ -64,19 +66,24 @@ pub fn adopt(
 
     // 3. Re-read current styles (without WS_MAXIMIZE/WS_MINIMIZE) before applying managed
     //    styles and positioning into `doc_rect` in a single SWP_FRAMECHANGED call.
-    //    Keep `WS_EX_APPWINDOW` initially so the active Office window owns the taskbar/dock
-    //    entry directly under the pinned Word/Excel/PowerPoint icon; `sync_group` sets
-    //    `WS_EX_TOOLWINDOW` on inactive attached tabs so only one preview shows per group.
+    //    Only register on the taskbar immediately when `register_taskbar` is true (first tab
+    //    of the group); otherwise `sync_group_inner` hides the old tab FIRST before promoting
+    //    this tab so docks never flash 2 previews simultaneously.
     let current = get_styles(hwnd);
+    let managed = if register_taskbar {
+        style::with_taskbar_entry(style::managed(current), true)
+    } else {
+        style::managed(current)
+    };
     set_styles_and_rect(
         hwnd,
-        style::with_taskbar_entry(style::managed(current), true),
+        managed,
         is_valid_doc_rect(doc_rect).then_some(doc_rect),
     );
 
-    // 4. Register this newly adopted window on the taskbar until `sync_group` assigns
-    //    the single active taskbar/dock preview for the group (Chrome-style).
-    taskbar_set_tab(hwnd, true);
+    if register_taskbar {
+        taskbar_set_tab(hwnd, true);
+    }
 
     Ok(Tab {
         hwnd: raw_hwnd,
@@ -215,6 +222,75 @@ pub fn sync_taskbar_visible(hwnd: HWND, visible: bool, known_matches: bool) {
     }
     if !known_matches || style_changed {
         taskbar_set_tab(hwnd, visible);
+    }
+}
+
+/// Applies `WS_EX_TOOLWINDOW` (and clears `WS_EX_APPWINDOW`) to an inactive attached tab
+/// using the MSDN-compliant `SW_HIDE -> SetWindowLongPtrW -> DeleteTab -> re-show behind Frame`
+/// sequence:
+/// 1. `SW_HIDE` fires `EVENT_OBJECT_HIDE` / `HSHELL_WINDOWDESTROYED` so both `explorer.exe`
+///    and third-party docks (MyDockFinder/WinDock) immediately evict `hwnd` from their preview
+///    cache (eliminating the 2-preview flash on hover).
+/// 2. Re-showing `hwnd` directly behind `frame_hwnd` at `doc_rect` happens AFTER
+///    `WS_EX_TOOLWINDOW` is already set, so Shell/docks ignore the re-show while `hwnd` stays
+///    warm (`WS_VISIBLE == true`) for 0ms tab switches and Excel never treats `WM_CLOSE` on
+///    1 workbook as quitting the entire application.
+pub fn hide_from_taskbar_keep_warm(
+    hwnd: HWND,
+    frame_hwnd: HWND,
+    doc_rect: Rect,
+    known_hidden: bool,
+) {
+    if !is_window(hwnd) {
+        return;
+    }
+    let current = get_styles(hwnd);
+    let desired = style::with_taskbar_entry(current, false);
+    let style_changed = desired.ex_style != current.ex_style;
+    if style_changed {
+        if is_visible(hwnd) {
+            // SAFETY: active_doc already covers `doc_rect` opaquely; synchronous SW_HIDE notifies
+            // Shell/docks before applying WS_EX_TOOLWINDOW.
+            let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+        }
+        // SAFETY: apply WS_EX_TOOLWINDOW while hidden per MSDN taskbar guidance.
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desired.ex_style as _);
+        }
+        taskbar_set_tab(hwnd, false);
+        if !is_iconic(hwnd) && is_valid_doc_rect(doc_rect) {
+            let w = doc_rect.width().max(1);
+            let h = doc_rect.height().max(1);
+            // SAFETY: re-show behind `frame_hwnd` AFTER WS_EX_TOOLWINDOW is set (no focus steal).
+            let _ = unsafe {
+                SetWindowPos(
+                    hwnd,
+                    Some(frame_hwnd),
+                    doc_rect.left,
+                    doc_rect.top,
+                    w,
+                    h,
+                    SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                )
+            };
+        }
+        return;
+    }
+
+    if !known_hidden {
+        taskbar_set_tab(hwnd, false);
+    }
+    if !is_iconic(hwnd) && is_valid_doc_rect(doc_rect) {
+        let pos_ok = is_visible(hwnd)
+            && get_rect(hwnd).is_some_and(|r| {
+                (r.left - doc_rect.left).abs() <= 2
+                    && (r.top - doc_rect.top).abs() <= 2
+                    && (r.right - doc_rect.right).abs() <= 2
+                    && (r.bottom - doc_rect.bottom).abs() <= 2
+            });
+        if !pos_ok {
+            show_and_place_behind_async(hwnd, frame_hwnd, doc_rect);
+        }
     }
 }
 

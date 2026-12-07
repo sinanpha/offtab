@@ -5,14 +5,16 @@
 //! references that could block `WINWORD.EXE` / `EXCEL.EXE` / `POWERPNT.EXE` from exiting.
 
 use std::collections::BTreeSet;
+use std::ffi::c_void;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use offtab_core::app::AppKind;
+use offtab_core::filter;
 use windows::core::{w, IUnknown, Interface, GUID, PCWSTR};
-use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{
     CLSIDFromProgID, CoInitializeEx, CoUninitialize, IDispatch, COINIT_APARTMENTTHREADED,
     DISPATCH_METHOD, DISPATCH_PROPERTYGET, DISPPARAMS,
@@ -153,6 +155,143 @@ pub fn spawn_new_document(app: AppKind) {
     if spawned.is_err() {
         shell_execute_new_document(app);
     }
+}
+
+/// Pure matcher linking a Protected View `XLMAIN` window title (e.g.
+/// `"2026_Forecast&PO_Nam_10.2026_update - Protected View - Excel"`) to a
+/// `ProtectedViewWindow`'s `Caption` or `SourceName` (which often carries `.xlsx`).
+pub(crate) fn matches_protected_view_title(
+    raw_title: &str,
+    caption: Option<&str>,
+    source_name: Option<&str>,
+) -> bool {
+    let Some(doc_name) = filter::extract_document_name(raw_title, AppKind::Excel) else {
+        return false;
+    };
+    let doc_lc = doc_name.trim().to_lowercase();
+    if doc_lc.is_empty() {
+        return false;
+    }
+    let doc_stem = doc_lc
+        .rsplit_once('.')
+        .map(|(s, _)| s)
+        .unwrap_or(doc_lc.as_str());
+
+    let matches_candidate = |cand: &str| -> bool {
+        let c = cand.trim().to_lowercase();
+        if c.is_empty() {
+            return false;
+        }
+        let c_stem = c.rsplit_once('.').map(|(s, _)| s).unwrap_or(c.as_str());
+        c == doc_lc || c == doc_stem || c_stem == doc_lc || c_stem == doc_stem
+    };
+
+    caption.is_some_and(matches_candidate) || source_name.is_some_and(matches_candidate)
+}
+
+/// Closes a single Excel tab (normal workbook OR Protected View window) via Excel COM
+/// `Window.Close()` / `ProtectedViewWindow.Close()` on a short-lived STA helper thread so
+/// closing 1 of `>= 2` Excel tabs NEVER triggers Excel's full `Application.Quit()`.
+/// Falls back to polite `WM_CLOSE` if COM cannot match the window.
+pub fn close_excel_tab(hwnd: HWND, raw_title: String) {
+    let raw_hwnd = hwnd.0 as isize;
+    let spawned = std::thread::Builder::new()
+        .name("offtab-close-excel".into())
+        .spawn(move || {
+            let h = HWND(raw_hwnd as *mut c_void);
+            match try_com_close_excel_window(raw_hwnd, &raw_title) {
+                Ok(true) => {}
+                Ok(false) | Err(_) => {
+                    if crate::win::window::is_window(h) {
+                        crate::win::window::post_close(h);
+                    }
+                }
+            }
+        });
+    if spawned.is_err() && crate::win::window::is_window(hwnd) {
+        crate::win::window::post_close(hwnd);
+    }
+}
+
+fn try_com_close_excel_window(target_hwnd: isize, raw_title: &str) -> Result<bool, i32> {
+    // SAFETY: short-lived STA COM init on helper thread, paired with CoUninitialize below.
+    let co_init_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+    let result = (|| -> Result<bool, i32> {
+        let prog_w: Vec<u16> = "Excel.Application"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: all COM interfaces & VARIANTs are dropped/cleared inside this scope.
+        unsafe {
+            let clsid = CLSIDFromProgID(PCWSTR(prog_w.as_ptr())).map_err(|e| e.code().0)?;
+            let mut unk: Option<IUnknown> = None;
+            GetActiveObject(&clsid, None, &mut unk).map_err(|e| e.code().0)?;
+            let app_disp: IDispatch = unk.ok_or(-1)?.cast().map_err(|e| e.code().0)?;
+
+            // 1. Standard Excel workbook windows: match exact HWND in Application.Windows.
+            if let Some(windows_disp) = get_dispatch_prop(&app_disp, "Windows") {
+                if let Some(count) = get_i32_prop(&windows_disp, "Count") {
+                    for index in 1..=count.min(256) {
+                        let Some(win_disp) = get_item_dispatch(&windows_disp, index) else {
+                            continue;
+                        };
+                        if get_i32_prop(&win_disp, "Hwnd") == Some(target_hwnd as i32) {
+                            invoke_zero_arg_method(&win_disp, "Close")?;
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+
+            // 2. Protected View windows: match by Caption / SourceName in ProtectedViewWindows.
+            if let Some(pv_windows) = get_dispatch_prop(&app_disp, "ProtectedViewWindows") {
+                if let Some(count) = get_i32_prop(&pv_windows, "Count") {
+                    let is_pv_title = raw_title.to_ascii_lowercase().contains("protected view");
+                    for index in 1..=count.min(256) {
+                        let Some(pv_disp) = get_item_dispatch(&pv_windows, index) else {
+                            continue;
+                        };
+                        let caption = get_string_prop(&pv_disp, "Caption");
+                        let source_name = get_string_prop(&pv_disp, "SourceName");
+                        if matches_protected_view_title(
+                            raw_title,
+                            caption.as_deref(),
+                            source_name.as_deref(),
+                        ) || (count == 1 && is_pv_title)
+                        {
+                            invoke_zero_arg_method(&pv_disp, "Close")?;
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+
+            Ok(false)
+        }
+    })();
+    if co_init_ok {
+        // SAFETY: all COM objects above have been dropped before uninitializing this thread's STA.
+        unsafe { CoUninitialize() };
+    }
+    result
+}
+
+unsafe fn invoke_zero_arg_method(disp: &IDispatch, name: &str) -> Result<(), i32> {
+    let dispid = com_get_dispid(disp, name)?;
+    let mut params = DISPPARAMS::default();
+    let mut res = VARIANT::default();
+    let invoke_res = disp.Invoke(
+        dispid,
+        &GUID::zeroed(),
+        LOCALE_USER_DEFAULT,
+        DISPATCH_METHOD,
+        &mut params,
+        Some(&mut res),
+        None,
+        None,
+    );
+    let _ = VariantClear(&mut res);
+    invoke_res.map_err(|e| e.code().0)
 }
 
 /// Queries all open document windows (HWND, caption, absolute `FullName` path) from the
@@ -449,5 +588,31 @@ mod tests {
         assert!(is_office_busy_hresult(0x8001_010A_u32 as i32));
         assert!(is_office_busy_hresult(0x800A_C472_u32 as i32));
         assert!(!is_office_busy_hresult(0x8004_01E3_u32 as i32));
+    }
+
+    #[test]
+    fn protected_view_title_matcher_handles_xlsx_extension_and_rejects_other_workbooks() {
+        let title = "2026_Forecast&PO_Nam_10.2026_update - Protected View - Excel";
+        assert!(matches_protected_view_title(
+            title,
+            Some("2026_Forecast&PO_Nam_10.2026_update.xlsx"),
+            None,
+        ));
+        assert!(matches_protected_view_title(
+            title,
+            None,
+            Some("2026_Forecast&PO_Nam_10.2026_update.xlsx"),
+        ));
+        assert!(matches_protected_view_title(
+            title,
+            Some("2026_Forecast&PO_Nam_10.2026_update"),
+            None,
+        ));
+        assert!(!matches_protected_view_title(
+            title,
+            Some("order_dong_da_11.26.xlsx"),
+            Some("order_dong_da_11.26.xlsx"),
+        ));
+        assert!(!matches_protected_view_title("Excel", Some("Book1"), None));
     }
 }
