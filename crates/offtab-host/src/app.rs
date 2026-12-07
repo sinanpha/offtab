@@ -644,6 +644,21 @@ impl App {
                     // Lift the tab strip right behind the Office window (and behind its dialogs).
                     win::window::place_behind(frame.hwnd(), owner_hwnd);
                 }
+                // Re-hide any inactive attached tabs that were temporarily revealed (e.g., an
+                // Excel sibling shown before `WM_CLOSE` when the user clicked Cancel on "Save?").
+                let visible_inactive: Vec<isize> = self
+                    .model
+                    .attached(app)
+                    .map(|t| t.hwnd)
+                    .filter(|&raw| {
+                        raw != owner_hwnd.0 as isize
+                            && win::window::is_visible(HWND(raw as *mut c_void))
+                    })
+                    .collect();
+                for other_raw in visible_inactive {
+                    adopt::hide_inactive_tab(HWND(other_raw as *mut c_void), false);
+                    self.taskbar_hidden.insert(other_raw);
+                }
             }
             return;
         }
@@ -1379,25 +1394,28 @@ impl App {
                             win::window::set_foreground(hwnd);
                         }
                     }
-                    // For Excel with >= 2 attached tabs, close ONLY that single workbook or
-                    // Protected View window via Excel COM so hidden tabs stay hidden (zero
-                    // extra dock preview if Cancel is clicked) and Excel never quits all tabs.
-                    // Only if COM fails does `close_excel_tab` reveal `fallback` before WM_CLOSE.
+                    // For Excel with >= 2 attached tabs, reveal the adjacent sibling window behind
+                    // `Frame` BEFORE posting `WM_CLOSE` so Excel 365 sees another `WS_VISIBLE`
+                    // (non-toolwindow) `XLMAIN` workbook window:
+                    // - prevents `WM_CLOSE` from quitting the entire `EXCEL.EXE` process,
+                    // - destroys only this single workbook window cleanly (no empty grey shell),
+                    // - works identically for normal workbooks, dirty prompts ("Save?"), Protected
+                    //   View, and multiple `excel /x` instances.
                     if app == AppKind::Excel && state == TabState::Attached && attached_count >= 2 {
-                        let fallback =
-                            attached_hwnds
-                                .iter()
-                                .find(|&&h| h != raw_hwnd)
-                                .and_then(|&fb_raw| {
-                                    let frame = self.frames.get(&app)?;
-                                    let dr = frame.document_rect()?;
-                                    Some((HWND(fb_raw as *mut c_void), frame.hwnd(), dr))
-                                });
-                        let raw_title = win::window::window_text(hwnd);
-                        office_com::close_excel_tab(hwnd, raw_title, fallback);
-                    } else {
-                        adopt::request_close(hwnd);
+                        if let Some(sib_raw) = pick_close_sibling(&attached_hwnds, raw_hwnd) {
+                            if let Some((frame_hwnd, dr)) = self
+                                .frames
+                                .get(&app)
+                                .and_then(|f| f.document_rect().map(|dr| (f.hwnd(), dr)))
+                            {
+                                let sib = HWND(sib_raw as *mut c_void);
+                                adopt::show_tab_behind_frame(sib, frame_hwnd, dr);
+                                crate::restore::taskbar_set_tab(sib, false);
+                                self.taskbar_hidden.remove(&sib_raw);
+                            }
+                        }
                     }
+                    adopt::request_close(hwnd);
                 }
             }
             FrameMsg::NewTab => {
@@ -1857,6 +1875,17 @@ impl App {
         for app in self.model.apps() {
             self.release_group(app);
         }
+    }
+}
+
+pub(crate) fn pick_close_sibling(attached_hwnds: &[isize], closing_hwnd: isize) -> Option<isize> {
+    if attached_hwnds.len() < 2 {
+        return None;
+    }
+    match attached_hwnds.iter().position(|&h| h == closing_hwnd) {
+        Some(pos) if pos > 0 => Some(attached_hwnds[pos - 1]),
+        Some(_) => Some(attached_hwnds[1]),
+        None => attached_hwnds.first().copied(),
     }
 }
 
@@ -2394,5 +2423,15 @@ mod tests {
         assert!(app.model.reorder_attached(AppKind::Word, from, 0));
         let after: Vec<isize> = app.model.attached(AppKind::Word).map(|t| t.hwnd).collect();
         assert_eq!(after, vec![305, 301, 303]);
+    }
+
+    #[test]
+    fn pick_close_sibling_selects_left_neighbor_or_right_for_first_tab() {
+        assert_eq!(pick_close_sibling(&[], 10), None);
+        assert_eq!(pick_close_sibling(&[10], 10), None);
+        assert_eq!(pick_close_sibling(&[10, 20, 30], 10), Some(20));
+        assert_eq!(pick_close_sibling(&[10, 20, 30], 20), Some(10));
+        assert_eq!(pick_close_sibling(&[10, 20, 30], 30), Some(20));
+        assert_eq!(pick_close_sibling(&[10, 20], 99), Some(10));
     }
 }
