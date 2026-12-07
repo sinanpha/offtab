@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use offtab_core::app::AppKind;
 use offtab_core::filter;
+use offtab_core::layout::Rect;
 use windows::core::{w, IUnknown, Interface, GUID, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{
@@ -192,9 +193,11 @@ pub(crate) fn matches_protected_view_title(
 /// Closes a single Excel tab (normal workbook OR Protected View window) via Excel COM
 /// `Window.Close()` / `ProtectedViewWindow.Close()` on a short-lived STA helper thread so
 /// closing 1 of `>= 2` Excel tabs NEVER triggers Excel's full `Application.Quit()`.
-/// Falls back to polite `WM_CLOSE` if COM cannot match the window.
-pub fn close_excel_tab(hwnd: HWND, raw_title: String) {
+/// Only if COM cannot match the window does it synchronously reveal `fallback` behind
+/// `Frame` and fall back to polite `WM_CLOSE`.
+pub fn close_excel_tab(hwnd: HWND, raw_title: String, fallback: Option<(HWND, HWND, Rect)>) {
     let raw_hwnd = hwnd.0 as isize;
+    let fallback_raw = fallback.map(|(fb, fr, dr)| (fb.0 as isize, fr.0 as isize, dr));
     let spawned = std::thread::Builder::new()
         .name("offtab-close-excel".into())
         .spawn(move || {
@@ -202,6 +205,13 @@ pub fn close_excel_tab(hwnd: HWND, raw_title: String) {
             match try_com_close_excel_window(raw_hwnd, &raw_title) {
                 Ok(true) => {}
                 Ok(false) | Err(_) => {
+                    if let Some((fb_raw, frame_raw, dr)) = fallback_raw {
+                        crate::adopt::show_tab_behind_frame(
+                            HWND(fb_raw as *mut c_void),
+                            HWND(frame_raw as *mut c_void),
+                            dr,
+                        );
+                    }
                     if crate::win::window::is_window(h) {
                         crate::win::window::post_close(h);
                     }
@@ -209,6 +219,9 @@ pub fn close_excel_tab(hwnd: HWND, raw_title: String) {
             }
         });
     if spawned.is_err() && crate::win::window::is_window(hwnd) {
+        if let Some((fb, fr, dr)) = fallback {
+            crate::adopt::show_tab_behind_frame(fb, fr, dr);
+        }
         crate::win::window::post_close(hwnd);
     }
 }

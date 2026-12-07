@@ -1367,23 +1367,6 @@ impl App {
                         self.model.attached(app).map(|t| t.hwnd).collect();
                     let attached_count = attached_hwnds.len();
                     if state == TabState::Attached {
-                        // Layer 1 defense: ensure at least one OTHER attached tab is synchronously
-                        // `WS_VISIBLE == true` behind `Frame` BEFORE closing `hwnd` so Excel never
-                        // thinks `hwnd` is the last visible `XLMAIN` and quits the entire process.
-                        if let Some(&fallback_raw) = attached_hwnds.iter().find(|&&h| h != raw_hwnd)
-                        {
-                            let fallback = HWND(fallback_raw as *mut c_void);
-                            if win::window::is_window(fallback)
-                                && (!win::window::is_visible(fallback)
-                                    || win::window::is_iconic(fallback))
-                            {
-                                if let Some(frame) = self.frames.get(&app) {
-                                    if let Some(dr) = frame.document_rect() {
-                                        adopt::show_tab_behind_frame(fallback, frame.hwnd(), dr);
-                                    }
-                                }
-                            }
-                        }
                         if is_inactive && self.model.activate(raw_hwnd) {
                             // Make an inactive tab visible and foreground before closing.
                             self.sync_group(app);
@@ -1396,12 +1379,22 @@ impl App {
                             win::window::set_foreground(hwnd);
                         }
                     }
-                    // Layer 2 defense: for Excel with >= 2 attached tabs, close ONLY that single
-                    // workbook/Protected View window via Excel COM so `WM_CLOSE` can never quit
-                    // the whole Excel process; closing the last tab uses normal `WM_CLOSE`.
+                    // For Excel with >= 2 attached tabs, close ONLY that single workbook or
+                    // Protected View window via Excel COM so hidden tabs stay hidden (zero
+                    // extra dock preview if Cancel is clicked) and Excel never quits all tabs.
+                    // Only if COM fails does `close_excel_tab` reveal `fallback` before WM_CLOSE.
                     if app == AppKind::Excel && state == TabState::Attached && attached_count >= 2 {
+                        let fallback =
+                            attached_hwnds
+                                .iter()
+                                .find(|&&h| h != raw_hwnd)
+                                .and_then(|&fb_raw| {
+                                    let frame = self.frames.get(&app)?;
+                                    let dr = frame.document_rect()?;
+                                    Some((HWND(fb_raw as *mut c_void), frame.hwnd(), dr))
+                                });
                         let raw_title = win::window::window_text(hwnd);
-                        office_com::close_excel_tab(hwnd, raw_title);
+                        office_com::close_excel_tab(hwnd, raw_title, fallback);
                     } else {
                         adopt::request_close(hwnd);
                     }
@@ -1796,12 +1789,12 @@ impl App {
             return;
         }
 
-        // Chrome-style single-preview ownership with zero 2-preview flash:
-        // 1. Cover inactive tabs visually with `doc` FIRST (0px flicker).
-        // 2. Evict inactive tabs from taskbar/dock SECOND via MSDN `SW_HIDE -> +WS_EX_TOOLWINDOW
-        //    -> DeleteTab -> re-show behind Frame` so MyDockFinder/Shell drop them permanently
-        //    while they remain `WS_VISIBLE == true` (0ms tab switch + Excel safe close).
-        // 3. Promote `doc` to the sole taskbar/dock owner THIRD so 2 tabs never overlap on dock.
+        // Chrome-style single-preview ownership with zero 2-preview flash and zero
+        // `WS_EX_TOOLWINDOW` mutations on Office windows (keeping Excel's Ribbon intact!):
+        // 1. Raise & show `doc` at `rect` FIRST (covers old active tab -> 0px wallpaper flash).
+        // 2. Synchronously `SW_HIDE` + `DeleteTab` every inactive attached tab SECOND so ONLY 1
+        //    `WS_VISIBLE` window exists per tabbed group (zero stale dock previews, zero peek).
+        // 3. Ensure `doc` owns the single taskbar/dock preview (`WS_EX_APPWINDOW` + `AddTab`).
         if let (Some(doc), Some(rect)) = (active_hwnd, doc_rect) {
             if take_foreground && !dragging_tab {
                 adopt::activate_tab(doc, rect);
@@ -1813,12 +1806,7 @@ impl App {
                 if other != doc {
                     let other_raw = other.0 as isize;
                     let hidden_known = self.taskbar_hidden.contains(&other_raw);
-                    if win::window::is_iconic(other) {
-                        adopt::sync_taskbar_visible(other, false, hidden_known);
-                        win::window::hide_window_async(other);
-                    } else {
-                        adopt::hide_from_taskbar_keep_warm(other, frame_hwnd, rect, hidden_known);
-                    }
+                    adopt::hide_inactive_tab(other, hidden_known);
                     self.taskbar_hidden.insert(other_raw);
                 }
             }

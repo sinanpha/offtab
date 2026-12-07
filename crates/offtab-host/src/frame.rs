@@ -840,24 +840,15 @@ fn sync_active_doc_for(
     if unsafe { IsIconic(frame_hwnd).as_bool() } {
         return;
     }
-    let (doc, in_size_move, inactive_docs) = {
+    let doc = {
         let v = inner.view.borrow();
         if v.suppress_doc_sync {
             return;
         }
-        let Some(doc) = v.active_doc else {
-            return;
-        };
-        let inactive = if v.in_size_move {
-            Vec::new()
-        } else {
-            v.attached_docs
-                .iter()
-                .copied()
-                .filter(|&h| h != doc)
-                .collect()
-        };
-        (doc, v.in_size_move, inactive)
+        v.active_doc
+    };
+    let Some(doc) = doc else {
+        return;
     };
     // SAFETY: skip if the Office window has already closed.
     if !unsafe { IsWindow(Some(doc)).as_bool() } {
@@ -880,32 +871,9 @@ fn sync_active_doc_for(
         }
         view.last_doc_rect = Some((doc_raw, doc_rect));
     }
-    let w = doc_rect.width().max(1);
-    let h = doc_rect.height().max(1);
-    // Keep non-iconic inactive tabs visible (`WS_VISIBLE == true`) and synced directly
-    // behind `frame_hwnd` at `doc_rect` (they already carry `WS_EX_TOOLWINDOW`, so Shell/
-    // docks ignore them, zero peeking out on unmaximize/snap, and Excel never mistakes
-    // `WM_CLOSE` on 1 workbook for quitting the entire application).
-    if !in_size_move {
-        for other in inactive_docs {
-            // SAFETY: async show/move behind `frame_hwnd` without stealing focus.
-            unsafe {
-                if IsWindow(Some(other)).as_bool() && !IsIconic(other).as_bool() {
-                    let _ = SetWindowPos(
-                        other,
-                        Some(frame_hwnd),
-                        doc_rect.left,
-                        doc_rect.top,
-                        w,
-                        h,
-                        SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
-                    );
-                }
-            }
-        }
-    }
     // Asynchronous cross-process move/resize (SWP_ASYNCWINDOWPOS | SWP_NOZORDER) keeps
     // the tab strip silky smooth during drag/resize without stalling on Office's UI thread.
+    // Inactive attached tabs are already `SW_HIDE`, so only `active_doc` needs positioning.
     // SAFETY: live Office window handle; no SetParent/owner/AttachThreadInput.
     let _ = unsafe {
         SetWindowPos(
@@ -913,8 +881,8 @@ fn sync_active_doc_for(
             None,
             doc_rect.left,
             doc_rect.top,
-            w,
-            h,
+            doc_rect.width().max(1),
+            doc_rect.height().max(1),
             SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
         )
     };
