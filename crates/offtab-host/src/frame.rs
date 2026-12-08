@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::Once;
 
 use offtab_core::app::AppKind;
@@ -16,24 +17,26 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT,
+    GetCapture, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TME_NONCLIENT,
+    TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
+    GetAncestor, GetClassNameW, GetClientRect, GetCursorPos, SendMessageW, WindowFromPoint,
+    GA_ROOT, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, KillTimer,
     LoadCursorW, RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, TrackPopupMenu, CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA,
-    HTCAPTION, HTCLOSE, HTMAXBUTTON, HTMINBUTTON, IDC_ARROW, MA_ACTIVATE, MA_NOACTIVATE, MF_STRING,
+    HTCAPTION, HTCLOSE, HTMAXBUTTON, HTMINBUTTON, IDC_ARROW, MA_NOACTIVATE, MF_STRING,
     NCCALCSIZE_PARAMS, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED, SWP_ASYNCWINDOWPOS,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE,
-    SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNA, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOWPOS,
-    WM_CAPTURECHANGED, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND,
+    SW_SHOWMAXIMIZED, SW_SHOWNA, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOWPOS,
+    WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND,
     WM_EXITSIZEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK,
     WM_NCLBUTTONDOWN, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE,
     WM_SIZE, WM_TIMER, WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW,
-    WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
 };
 
 use crate::render::{TabStripRenderer, ThemeMode};
@@ -109,6 +112,9 @@ struct ViewState {
     suppress_doc_sync: bool,
     last_doc_rect: Option<(isize, Rect)>,
     last_rgn_key: Option<(i32, i32, i32, i32, i32, i32)>,
+    /// Office window to hand the foreground back to on button-up, for strip clicks that
+    /// must not leave keyboard focus on the strip (see `WM_LBUTTONDOWN`).
+    refocus_on_up: Option<HWND>,
 }
 
 struct FrameInner {
@@ -155,6 +161,7 @@ impl Frame {
                 suppress_doc_sync: false,
                 last_doc_rect: None,
                 last_rgn_key: None,
+                refocus_on_up: None,
             }),
             renderer: RefCell::new(None),
             tooltip: RefCell::new(TooltipPopup::new()),
@@ -171,8 +178,13 @@ impl Frame {
         // WM_NCCALCSIZE for drag/resize/maximize. In hollow host mode, use WS_EX_TOOLWINDOW so
         // `Frame` never creates a duplicate taskbar/dock button — the active Office document
         // itself owns the single taskbar/dock entry under the real pinned Word/Excel/PPT icon.
+        // WS_EX_NOACTIVATE: a click never makes a strip the foreground window. All strips
+        // share one thread, and a click that activates this thread raises whichever strip is
+        // its active window — another app's strip, which then took the click ("+" on Excel
+        // opened a Word document). The Office document keeps the focus; capture for tab drags
+        // still works while the button is held.
         let ex_style = if hollow_body {
-            WS_EX_TOOLWINDOW
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
         } else {
             WS_EX_APPWINDOW
         };
@@ -288,7 +300,11 @@ impl Frame {
             // SAFETY: synchronous SWP_HIDEWINDOW ensures inactive tabs are invisible before
             // active_doc minimizes without sending WM_SHOWWINDOW(FALSE) to Excel's NetUI chrome.
             unsafe {
-                if IsWindow(Some(doc)).as_bool() && IsWindowVisible(doc).as_bool() {
+                // Cloaked tabs are already invisible and off the taskbar: keep them rendered.
+                if IsWindow(Some(doc)).as_bool()
+                    && IsWindowVisible(doc).as_bool()
+                    && !crate::cloak::is_cloaked(doc)
+                {
                     crate::win::window::hide_window_pos(doc);
                 }
             }
@@ -411,8 +427,10 @@ impl Frame {
     }
 
     pub fn show(&self) {
-        // SAFETY: live window handle.
-        let _ = unsafe { ShowWindow(self.hwnd, SW_SHOW) };
+        // SAFETY: live window handle. SW_SHOWNA: the Office document keeps the focus, and the
+        // strip does not become its thread's active window (which would make the first click
+        // on it skip WM_MOUSEACTIVATE and steal the foreground).
+        let _ = unsafe { ShowWindow(self.hwnd, SW_SHOWNA) };
         update_window_region(self.hwnd, &self.inner);
         self.redraw();
     }
@@ -553,33 +571,85 @@ pub(crate) fn menu_cmd_to_msg(cmd: u32, index: usize) -> Option<FrameMsg> {
     }
 }
 
-pub(crate) fn should_no_activate_on_click(
-    hit: Hit,
-    active_tab: Option<usize>,
-    can_drag_tabs: bool,
-) -> bool {
-    match hit {
-        Hit::TabClose(i) => active_tab == Some(i),
-        // When >= 2 attached tabs exist, clicking even the active tab must return MA_ACTIVATE
-        // so `Frame` owns foreground for `SetCapture` during Chrome-style drag-to-reorder and
-        // drag-to-detach across the desktop; `FinishTabDrag` returns focus on WM_LBUTTONUP.
-        Hit::Tab(i) => !can_drag_tabs && active_tab == Some(i),
-        Hit::NewTab
-        | Hit::ScrollLeft
-        | Hit::ScrollRight
-        | Hit::Minimize
-        | Hit::Maximize
-        | Hit::CloseGroup => true,
-        Hit::Caption | Hit::Nothing => false,
+/// Strip clicks whose action does not itself hand the foreground to an Office window (a tab
+/// click activates its document, `—`/`□` handle focus themselves). For these, the foreground
+/// goes back to the document on button-up, so the keyboard never stays on the strip and a
+/// click coming from another app brings this Office group forward.
+pub(crate) fn needs_refocus_after_click(hit: Hit) -> bool {
+    matches!(
+        hit,
+        Hit::NewTab | Hit::TabClose(_) | Hit::ScrollLeft | Hit::ScrollRight
+    )
+}
+
+/// All frames share the host UI thread, so a mouse capture left behind on one frame (its
+/// button-up lost) silently routes the NEXT click over ANY frame to it: clicking Excel's "+"
+/// then opened a Word document. A button-down never legitimately arrives for a point outside
+/// this frame, so when it does, drop the stale capture and hand the click to the frame that
+/// is really under the cursor. Returns `true` when the message was not for this frame.
+fn reroute_stray_click(hwnd: HWND, msg: u32, wparam: WPARAM) -> bool {
+    let mut pt = POINT::default();
+    // SAFETY: read-only cursor, hit-test and class queries on live handles.
+    unsafe {
+        if GetCursorPos(&mut pt).is_err() {
+            return false;
+        }
+        let under = WindowFromPoint(pt);
+        if under.0.is_null() {
+            return false;
+        }
+        let root = GetAncestor(under, GA_ROOT);
+        if root.0.is_null() || root == hwnd {
+            return false;
+        }
+        // Only another frame can receive our click this way; anything else (tooltip, Office)
+        // is left to the normal path.
+        let mut buf = [0u16; 64];
+        let len = GetClassNameW(root, &mut buf) as usize;
+        if !String::from_utf16_lossy(&buf[..len]).starts_with("OffTabFrame") {
+            return false;
+        }
+        if GetCapture() == hwnd {
+            let _ = ReleaseCapture();
+        }
+        if ScreenToClient(root, &mut pt).as_bool() {
+            let lp = ((pt.y as u16 as isize) << 16) | (pt.x as u16 as isize);
+            let _ = SendMessageW(root, msg, Some(wparam), Some(LPARAM(lp)));
+        }
+    }
+    true
+}
+
+/// Last foreground window owned by another process (Office, or whatever app the user was in).
+static LAST_EXTERNAL_FG: AtomicIsize = AtomicIsize::new(0);
+
+fn is_own_process(hwnd: HWND) -> bool {
+    let mut pid = 0u32;
+    // SAFETY: read-only PID lookup on a window handle.
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    pid != 0 && pid == std::process::id()
+}
+
+/// Records every foreground change (fed from the `EVENT_SYSTEM_FOREGROUND` hook) so a strip
+/// click can tell which window the user was really in.
+pub fn note_foreground(hwnd: HWND) {
+    if !hwnd.0.is_null() && !is_own_process(hwnd) {
+        LAST_EXTERNAL_FG.store(hwnd.0 as isize, Ordering::Relaxed);
     }
 }
 
-/// Hits that must NEVER activate `Frame` on click, even when Office does not currently own
-/// the foreground (e.g. after hovering a dock/taskbar preview or clicking from another app).
-/// Activating `Frame` right before `hide_for_minimize()` causes Windows to bounce foreground
-/// onto the active Office doc before async `SC_MINIMIZE` runs, immediately undoing the minimize.
-pub(crate) fn should_always_no_activate(hit: Hit) -> bool {
-    matches!(hit, Hit::Minimize)
+/// The window the user was in when they clicked the strip. Inside a click on a window of a
+/// background thread, Windows has already handed the foreground queue to this thread (with
+/// no active window yet), so `GetForegroundWindow()` returns NULL there; fall back to the
+/// last foreground window seen from another process.
+fn click_foreground() -> HWND {
+    // SAFETY: read-only foreground window query.
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.0.is_null() || is_own_process(fg) {
+        HWND(LAST_EXTERNAL_FG.load(Ordering::Relaxed) as *mut c_void)
+    } else {
+        fg
+    }
 }
 
 fn same_process(a: HWND, b: HWND) -> bool {
@@ -822,7 +892,10 @@ fn hide_inactive_docs(view: &ViewState) {
         // never peek out or lag; `WM_EXITSIZEMOVE` immediately re-shows them behind
         // `Frame` at the new `doc_rect` (they already carry `WS_EX_TOOLWINDOW`).
         unsafe {
-            if IsWindow(Some(h)).as_bool() && IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool()
+            if IsWindow(Some(h)).as_bool()
+                && IsWindowVisible(h).as_bool()
+                && !IsIconic(h).as_bool()
+                && !crate::cloak::is_cloaked(h)
             {
                 crate::win::window::hide_window_async(h);
             }
@@ -886,6 +959,23 @@ fn sync_active_doc_for(
             SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
         )
     };
+    // Keep cloaked inactive tabs sized to the new document rect (once the drag ends), so
+    // uncloaking them later shows an already re-laid-out window instead of a resize repaint.
+    let cloaked_docs: Vec<HWND> = {
+        let v = inner.view.borrow();
+        if v.in_size_move {
+            Vec::new()
+        } else {
+            v.attached_docs
+                .iter()
+                .copied()
+                .filter(|&h| h != doc && crate::cloak::is_cloaked(h))
+                .collect()
+        }
+    };
+    for h in cloaked_docs {
+        crate::win::window::set_rect_async(h, doc_rect);
+    }
 }
 
 fn lparam_xy(lparam: LPARAM) -> (i32, i32) {
@@ -1038,6 +1128,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
 
+        WM_ACTIVATE => {
+            // SAFETY: read-only foreground query for the diagnostic trace.
+            let fg = unsafe { GetForegroundWindow() };
+            crate::trace::log(format_args!(
+                "WM_ACTIVATE frame={:?} state={} other={:?} fg={:?}",
+                hwnd.0,
+                wparam.0 & 0xFFFF,
+                lparam.0,
+                fg.0
+            ));
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
         WM_ERASEBKGND => LRESULT(1),
 
         WM_PAINT => {
@@ -1123,7 +1226,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     };
                     for doc in docs {
                         unsafe {
-                            if IsWindow(Some(doc)).as_bool() && IsWindowVisible(doc).as_bool() {
+                            if IsWindow(Some(doc)).as_bool()
+                                && IsWindowVisible(doc).as_bool()
+                                && !crate::cloak::is_cloaked(doc)
+                            {
                                 crate::win::window::hide_window_async(doc);
                             }
                         }
@@ -1277,6 +1383,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
 
         WM_MOUSEMOVE => {
+            // A capture is only ever taken on a button-down (tab press / drag). If it is still
+            // held while no button is down, its button-up was lost; drop it now so the next
+            // click over another frame (all frames share this thread) is not routed here.
+            const MK_ANY_BUTTON: usize = 0x0001 | 0x0002 | 0x0010; // MK_LBUTTON | MK_RBUTTON | MK_MBUTTON
+            if wparam.0 & MK_ANY_BUTTON == 0
+                && unsafe { GetCapture() } == hwnd
+            {
+                crate::trace::log(format_args!("stale capture released on {:?}", hwnd.0));
+                // SAFETY: releases a capture this thread holds; WM_CAPTURECHANGED resets state.
+                let _ = unsafe { ReleaseCapture() };
+            }
             let mut should_redraw = false;
             let mut need_track = false;
             let mut hollow_body = false;
@@ -1559,47 +1676,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
 
         WM_MOUSEACTIVATE => {
-            // Avoid activating `Frame` unconditionally on `—` Minimize (so hiding `Frame` never
-            // bounces foreground back onto the active doc before async `SC_MINIMIZE` runs), and
-            // when Office ALREADY owns the foreground, avoid activating `Frame` on strip buttons
-            // (`×`, `+`, `<`, `>`, `—`, `□`) or the already-active tab so Word's title bar never
-            // flashes and modal dialogs ("Save your changes?") surface with zero bounce.
-            if let Some(inner) = get_inner(hwnd) {
-                let (active_doc, active_tab, tab_count, scroll_x, can_drag_tabs) = {
-                    let v = inner.view.borrow();
-                    let attached_count = v.detached.iter().filter(|&&d| !d).count();
-                    (
-                        v.active_doc,
-                        v.active,
-                        v.titles.len(),
-                        v.scroll_x,
-                        attached_count >= 2,
-                    )
-                };
-                let mut pt = POINT::default();
-                // SAFETY: read-only cursor position & client-coordinate queries.
-                if unsafe { GetCursorPos(&mut pt).is_ok() }
-                    && unsafe { ScreenToClient(hwnd, &mut pt).as_bool() }
-                {
-                    let (w, _) = client_size(hwnd);
-                    let dpi = window_dpi(hwnd);
-                    let hit = layout::hit_test_scrolled(w, tab_count, dpi, scroll_x, pt.x, pt.y);
-                    if should_always_no_activate(hit) {
-                        return LRESULT(MA_NOACTIVATE as isize);
-                    }
-                    // SAFETY: read-only foreground window query.
-                    let fg = unsafe { GetForegroundWindow() };
-                    if active_doc.is_some_and(|doc| same_process(fg, doc))
-                        && should_no_activate_on_click(hit, active_tab, can_drag_tabs)
-                    {
-                        return LRESULT(MA_NOACTIVATE as isize);
-                    }
-                }
-            }
-            LRESULT(MA_ACTIVATE as isize)
+            // A strip is never activated by a click (see WS_EX_NOACTIVATE at creation): all
+            // strips share this thread, and activating one raises it above the strip the user
+            // actually clicked. The Office document keeps the keyboard; every strip action that
+            // needs a document in front activates that document itself. Tab drags still get
+            // their mouse capture while the button is held.
+            crate::trace::log(format_args!(
+                "MOUSEACTIVATE frame={:?} fg={:?} -> NOACTIVATE",
+                hwnd.0,
+                click_foreground().0
+            ));
+            LRESULT(MA_NOACTIVATE as isize)
         }
 
         WM_LBUTTONDOWN => {
+            if reroute_stray_click(hwnd, msg, wparam) {
+                return LRESULT(0);
+            }
             let mut should_redraw = false;
             let mut hollow_body = false;
             if let Some(inner) = get_inner(hwnd) {
@@ -1613,6 +1706,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     (v.titles.len(), v.scroll_x)
                 };
                 let hit = layout::hit_test_scrolled(w, tab_count, dpi, scroll_x, x, y);
+                {
+                    // Strip buttons ("+", "×", scroll arrows) must not leave the keyboard on the
+                    // strip: on button-up, hand the foreground to the Office window of this
+                    // group the user was in (its dialog or document), or to the active document
+                    // when the click came from another app.
+                    let mut v = inner.view.borrow_mut();
+                    let fg = click_foreground();
+                    v.refocus_on_up = if needs_refocus_after_click(hit) {
+                        match v.active_doc {
+                            Some(doc) if same_process(fg, doc) => Some(fg),
+                            other => other,
+                        }
+                    } else {
+                        None
+                    };
+                }
                 match hit {
                     Hit::Tab(i) => {
                         inner.queue.borrow_mut().push_back(FrameMsg::SelectTab(i));
@@ -1687,6 +1796,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
         WM_LBUTTONUP => {
             if let Some(inner) = get_inner(hwnd) {
+                let refocus = inner.view.borrow_mut().refocus_on_up.take();
+                if let Some(doc) = refocus {
+                    // SAFETY: read-only queries, then a foreground switch this thread is
+                    // entitled to (it received the click). Skipped when this Office app already
+                    // owns the foreground (its own dialog or new document wins).
+                    unsafe {
+                        let fg = GetForegroundWindow();
+                        if IsWindow(Some(doc)).as_bool() && !same_process(fg, doc) {
+                            let ok = SetForegroundWindow(doc).as_bool();
+                            crate::trace::log(format_args!(
+                                "refocus after strip click {:?} ok={ok}",
+                                doc.0
+                            ));
+                        }
+                    }
+                }
                 let (pressed, drag, had_drop_ind) = {
                     let mut v = inner.view.borrow_mut();
                     (
@@ -1779,6 +1904,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
 
         WM_MBUTTONDOWN => {
+            if reroute_stray_click(hwnd, msg, wparam) {
+                return LRESULT(0);
+            }
             if let Some(inner) = get_inner(hwnd) {
                 cancel_tooltip(hwnd, inner);
                 let (x, y) = lparam_xy(lparam);
@@ -1842,6 +1970,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             )
                         };
                         let _ = unsafe { DestroyMenu(menu) };
+                        // The menu needed the strip in front; hand the keyboard back to the
+                        // Office document so the strip does not stay its thread's active window.
+                        let active_doc = get_inner(hwnd).and_then(|i| i.view.borrow().active_doc);
+                        if let Some(doc) = active_doc {
+                            // SAFETY: read-only queries plus a foreground switch this thread owns.
+                            unsafe {
+                                if GetForegroundWindow() == hwnd && IsWindow(Some(doc)).as_bool() {
+                                    let _ = SetForegroundWindow(doc);
+                                }
+                            }
+                        }
                         if let Some(fmsg) = menu_cmd_to_msg(chosen.0 as u32, index) {
                             if let Some(inner) = get_inner(hwnd) {
                                 inner.queue.borrow_mut().push_back(fmsg);
@@ -1939,45 +2078,19 @@ mod tests {
     }
 
     #[test]
-    fn no_activate_applies_to_active_tab_and_buttons_but_not_inactive_tabs_or_caption() {
-        // Single-tab group (can_drag_tabs = false): active tab stays MA_NOACTIVATE.
-        assert!(should_no_activate_on_click(
-            Hit::TabClose(1),
-            Some(1),
-            false
-        ));
-        assert!(should_no_activate_on_click(Hit::Tab(1), Some(1), false));
-        // Multi-tab group (can_drag_tabs = true): active tab activates Frame so SetCapture works
-        // for drag-to-reorder and tear-off detach; TabClose still stays MA_NOACTIVATE.
-        assert!(should_no_activate_on_click(Hit::TabClose(1), Some(1), true));
-        assert!(!should_no_activate_on_click(Hit::Tab(1), Some(1), true));
-
-        assert!(should_no_activate_on_click(Hit::NewTab, Some(1), true));
-        assert!(should_no_activate_on_click(Hit::ScrollLeft, Some(1), true));
-        assert!(should_no_activate_on_click(Hit::ScrollRight, Some(1), true));
-        assert!(should_no_activate_on_click(Hit::Minimize, Some(1), true));
-        assert!(should_no_activate_on_click(Hit::Maximize, Some(1), true));
-        assert!(should_no_activate_on_click(Hit::CloseGroup, Some(1), true));
-        assert!(!should_no_activate_on_click(Hit::Tab(0), Some(1), true));
-        assert!(!should_no_activate_on_click(
-            Hit::TabClose(0),
-            Some(1),
-            true
-        ));
-        assert!(!should_no_activate_on_click(Hit::Caption, Some(1), true));
-        assert!(!should_no_activate_on_click(Hit::Nothing, Some(1), true));
-    }
-
-    #[test]
-    fn always_no_activate_only_applies_to_minimize() {
-        assert!(should_always_no_activate(Hit::Minimize));
-        assert!(!should_always_no_activate(Hit::Maximize));
-        assert!(!should_always_no_activate(Hit::CloseGroup));
-        assert!(!should_always_no_activate(Hit::Tab(0)));
-        assert!(!should_always_no_activate(Hit::TabClose(0)));
-        assert!(!should_always_no_activate(Hit::NewTab));
-        assert!(!should_always_no_activate(Hit::Caption));
-        assert!(!should_always_no_activate(Hit::Nothing));
+    fn refocus_after_click_only_for_buttons_that_do_not_focus_a_document() {
+        assert!(needs_refocus_after_click(Hit::NewTab));
+        assert!(needs_refocus_after_click(Hit::TabClose(0)));
+        assert!(needs_refocus_after_click(Hit::TabClose(3)));
+        assert!(needs_refocus_after_click(Hit::ScrollLeft));
+        assert!(needs_refocus_after_click(Hit::ScrollRight));
+        // A tab click activates its document; `—` / `□` / `×` (group) handle focus themselves.
+        assert!(!needs_refocus_after_click(Hit::Tab(0)));
+        assert!(!needs_refocus_after_click(Hit::Minimize));
+        assert!(!needs_refocus_after_click(Hit::Maximize));
+        assert!(!needs_refocus_after_click(Hit::CloseGroup));
+        assert!(!needs_refocus_after_click(Hit::Caption));
+        assert!(!needs_refocus_after_click(Hit::Nothing));
     }
 
     #[test]

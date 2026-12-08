@@ -40,6 +40,7 @@ pub struct AddinClient {
     pid: u32,
     tx: Option<Sender<WorkerCmd>>,
     handle: Option<JoinHandle<()>>,
+    sink: Option<crate::sink::CloakSink>,
 }
 
 fn current_session_pipe_name() -> String {
@@ -59,7 +60,12 @@ impl AddinClient {
         host_exe: Option<PathBuf>,
         initial_windows: Vec<OfficeWindowInfo>,
     ) -> Self {
-        Self::start_with_pipe(app, current_session_pipe_name(), host_exe, initial_windows)
+        // Sink first, so it already exists when the host starts switching tabs.
+        let sink = crate::sink::CloakSink::start(app);
+        let mut client =
+            Self::start_with_pipe(app, current_session_pipe_name(), host_exe, initial_windows);
+        client.sink = sink;
+        client
     }
 
     pub(crate) fn start_with_pipe(
@@ -85,6 +91,7 @@ impl AddinClient {
             pid,
             tx: Some(tx),
             handle: Some(handle),
+            sink: None,
         }
     }
 
@@ -107,6 +114,10 @@ impl AddinClient {
         }
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
+        }
+        // Stopping the sink uncloaks every window this process cloaked.
+        if let Some(mut sink) = self.sink.take() {
+            sink.shutdown();
         }
     }
 }
@@ -131,8 +142,10 @@ fn run_worker(
     };
 
     // Đọc Welcome đầu tiên từ host (host luôn gửi Welcome ngay sau ConnectNamedPipe).
-    if read_frame::<_, HostMsg>(&mut pipe).is_err() {
-        return;
+    match read_frame::<_, HostMsg>(&mut pipe) {
+        Ok(HostMsg::Welcome { host_pid }) => crate::sink::set_host_pid(host_pid),
+        Ok(_) => {}
+        Err(_) => return,
     }
 
     if write_frame(&mut pipe, &ClientMsg::Hello { app, pid }).is_err() {

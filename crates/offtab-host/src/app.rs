@@ -15,6 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::adopt;
+use crate::cloak;
 use crate::frame::{Frame, FrameMsg};
 use crate::ipc::IpcEvent;
 use crate::office_com;
@@ -56,7 +57,40 @@ pub struct App {
     taskbar_hidden: BTreeSet<isize>,
     path_resolver: office_com::PathResolver,
     excel_closer: office_com::ExcelCloser,
+    saved_checker: office_com::SavedChecker,
+    /// Visible Office windows still titled with a bare app name (e.g. PowerPoint's Start
+    /// screen). Re-checked on a fast timer because PowerPoint renames them into documents
+    /// without raising `EVENT_OBJECT_NAMECHANGE`.
+    pending_bare: BTreeSet<isize>,
+    /// Parked bare-title windows cloaked on arrival (a new document of an open group, still
+    /// titled just "Excel"/"Word"), with the cloak time so the first-paint wait counts from it.
+    precloaked_at: BTreeMap<isize, Instant>,
+    /// Frames to keep glued right behind a document that just became foreground. Office
+    /// raises its window to the top ~200ms AFTER `EVENT_SYSTEM_FOREGROUND` is delivered, so a
+    /// single `place_behind` at event time can leave the strip buried under another app's
+    /// frame (another group's tab strip then shows on top of this document).
+    zfix: Vec<(AppKind, isize, Instant)>,
+    /// Newly opened documents kept DWM-cloaked while they paint for the first time, with the
+    /// active tab they will replace. Excel shows a brand-new workbook window immediately and
+    /// paints it in stages (white, grey body, grid, Ribbon) for ~200ms; revealing it only once
+    /// painted turns "+" / File > Open into one instant switch instead of a visible build-up.
+    reveal: Vec<PendingReveal>,
 }
+
+struct PendingReveal {
+    app: AppKind,
+    hwnd: isize,
+    /// Active tab when the new window appeared; if the user switches elsewhere meanwhile, the
+    /// new tab simply stays an ordinary (concealed) inactive tab.
+    prev_active: isize,
+    since: Instant,
+}
+
+/// Minimum time a new document stays cloaked so its first paint (Ribbon included) completes.
+const REVEAL_MIN: Duration = Duration::from_millis(260);
+
+/// How long after a foreground change the strip keeps being re-glued to its document.
+const ZFIX_WINDOW: Duration = Duration::from_millis(600);
 
 impl App {
     pub fn new(sandbox_only: bool, persisted: PersistedState) -> Self {
@@ -77,7 +111,32 @@ impl App {
             taskbar_hidden: BTreeSet::new(),
             path_resolver: office_com::PathResolver::new(),
             excel_closer: office_com::ExcelCloser::new(),
+            saved_checker: office_com::SavedChecker::new(),
+            pending_bare: BTreeSet::new(),
+            precloaked_at: BTreeMap::new(),
+            zfix: Vec::new(),
+            reveal: Vec::new(),
         }
+    }
+
+    /// Conceals an inactive attached tab. Excel tabs are DWM-cloaked through the add-in sink
+    /// (instant, flash-free switching); everything else, or Excel without a sink, falls back
+    /// to `adopt::hide_inactive_tab`.
+    fn conceal_inactive_tab(
+        taskbar_hidden: &mut BTreeSet<isize>,
+        app: AppKind,
+        other: HWND,
+        active: HWND,
+        doc_rect: Option<Rect>,
+    ) {
+        let other_raw = other.0 as isize;
+        let cloaked = app == AppKind::Excel
+            && doc_rect.is_some_and(|dr| adopt::cloak_inactive_tab(other, active, dr));
+        if !cloaked {
+            let hidden_known = taskbar_hidden.contains(&other_raw);
+            adopt::hide_inactive_tab(other, hidden_known);
+        }
+        taskbar_hidden.insert(other_raw);
     }
 
     fn clear_taskbar_tracking(&mut self, app: AppKind, raw: isize) {
@@ -115,7 +174,11 @@ impl App {
             .filter(|&h| h != active_doc)
             .collect();
         for other in inactive {
-            if win::window::is_window(other) && win::window::is_visible(other) {
+            // Cloaked tabs are already invisible and off the taskbar: keep them rendered.
+            if win::window::is_window(other)
+                && win::window::is_visible(other)
+                && !cloak::is_cloaked(other)
+            {
                 win::window::hide_window_async(other);
             }
         }
@@ -250,7 +313,7 @@ impl App {
                 self.update_watched_hwnds();
                 self.sync_group(app);
                 if !self.sandbox_only {
-                    self.path_resolver.request(app);
+                    self.path_resolver.request(app, self.com_hints(app));
                 }
                 adopted_total += adopted_in_app;
             } else {
@@ -320,6 +383,10 @@ impl App {
 
     /// Handles a `WatchEvent` delivered by `watch::install` on the UI thread.
     pub fn handle_watch_event(&mut self, ev: WatchEvent) {
+        crate::trace::log(format_args!("watch {ev:?}"));
+        if let WatchEvent::Foreground(hwnd) = ev {
+            crate::frame::note_foreground(hwnd);
+        }
         match ev {
             WatchEvent::Appeared(hwnd) => self.on_window_appeared(hwnd),
             WatchEvent::Hidden(hwnd) => self.on_window_hidden(hwnd),
@@ -362,7 +429,7 @@ impl App {
             if changed {
                 self.refresh_strip(app);
                 if !self.sandbox_only {
-                    self.path_resolver.request(app);
+                    self.path_resolver.request(app, self.com_hints(app));
                 }
             }
             return;
@@ -378,9 +445,14 @@ impl App {
             return;
         }
         let facts = win::discover::window_facts(hwnd);
+        if filter::is_pending_bare_window(&facts) {
+            self.park_bare(app, raw);
+            return;
+        }
         if !filter::is_document_window(&facts) {
             return;
         }
+        self.pending_bare.remove(&raw);
         let matched_path = if self.sandbox_only {
             let sandbox_dir = paths::sandbox_dir().to_string_lossy().into_owned();
             let sandbox_files = paths::sandbox_files();
@@ -415,23 +487,51 @@ impl App {
             return;
         };
 
+        // An open group with a visible active tab: keep showing that tab while the new window
+        // paints its first frame behind a DWM cloak (see `reveal`).
+        let prev_active = self.reveal_candidate_prev(app);
+        let cloaked_since = self.precloaked_at.remove(&raw);
+        let pre_cloaked =
+            prev_active.is_some() && (cloaked_since.is_some() || cloak::request(hwnd, true));
+
         let register_tb = self.taskbar_owner.get(&app).is_none();
         match adopt::adopt(hwnd, app, doc_rect, register_tb, &mut self.persisted) {
             Ok(mut tab) => {
                 self.clear_taskbar_tracking(app, raw);
                 tab.title = clean_tab_title(&tab.title, matched_path.as_deref(), app);
                 tab.path = matched_path;
+                // Older add-ins only cloak caption-stripped windows: retry now that it is.
+                let cloaked = prev_active.is_some() && (pre_cloaked || cloak::request(hwnd, true));
+                if let (true, Some(prev)) = (cloaked, prev_active) {
+                    self.model.add(app, tab);
+                    self.update_watched_hwnds();
+                    self.refresh_strip(app);
+                    self.reveal.retain(|r| r.app != app);
+                    self.reveal.push(PendingReveal {
+                        app,
+                        hwnd: raw,
+                        prev_active: prev,
+                        since: cloaked_since.unwrap_or_else(Instant::now),
+                    });
+                    if !self.sandbox_only && self.model.tab(raw).is_some_and(|t| t.path.is_none()) {
+                        self.path_resolver.request(app, self.com_hints(app));
+                    }
+                    return;
+                }
                 self.model.add(app, tab);
                 // Spec §7.2: newly opened document becomes the active tab.
                 self.model.activate(raw);
                 self.update_watched_hwnds();
                 self.sync_group(app);
                 if !self.sandbox_only && self.model.tab(raw).is_some_and(|t| t.path.is_none()) {
-                    self.path_resolver.request(app);
+                    self.path_resolver.request(app, self.com_hints(app));
                 }
             }
             Err(e) => {
                 eprintln!("không nhận được cửa sổ mới HWND 0x{:X} ({e})", raw);
+                if pre_cloaked || cloaked_since.is_some() {
+                    cloak::uncloak_if_cloaked(hwnd);
+                }
                 if created_new && self.model.group(app).is_none() {
                     self.frames.remove(&app);
                 }
@@ -482,6 +582,13 @@ impl App {
         };
         self.last_moved_fix.remove(&raw);
         self.clear_taskbar_tracking(app, raw);
+        // Show the next tab FIRST: restoring the recycled window's styles and saving
+        // state.json below waits on Office (busy closing), and until the next tab is up the
+        // app behind shows through the hollow frame (~100ms when closing a Word tab).
+        let group_left = self.model.group(app).is_some() && self.model.attached(app).next().is_some();
+        if group_left {
+            self.sync_group(app);
+        }
         if tab.state == TabState::Attached {
             adopt::release_recycled(&tab, &mut self.persisted);
         } else {
@@ -492,12 +599,10 @@ impl App {
             }
         }
         self.update_watched_hwnds();
-        if self.model.group(app).is_none() || self.model.attached(app).next().is_none() {
+        if !group_left {
             self.persist_group_geometry(app);
             self.frames.remove(&app);
             self.last_minimized.remove(&app);
-        } else {
-            self.sync_group(app);
         }
     }
 
@@ -591,6 +696,11 @@ impl App {
             if app == AppKind::PowerPoint && self.ppt_slideshow_suspended {
                 return;
             }
+            // Office focuses a new document the moment it shows it; it stays cloaked until
+            // painted, so keep the current tab on screen instead of switching early.
+            if self.reveal.iter().any(|r| r.hwnd == owner_hwnd.0 as isize) {
+                return;
+            }
             let frame_open = self
                 .frames
                 .get(&app)
@@ -636,6 +746,8 @@ impl App {
             if needs_switch {
                 self.model.activate(owner_hwnd.0 as isize);
             }
+            self.zfix.retain(|&(a, _, _)| a != app);
+            self.zfix.push((app, owner_hwnd.0 as isize, Instant::now()));
             if frame_was_minimized || owner_hidden || needs_switch {
                 self.sync_group(app);
                 if hwnd != owner_hwnd && win::window::is_window(hwnd) {
@@ -646,20 +758,33 @@ impl App {
                     // Lift the tab strip right behind the Office window (and behind its dialogs).
                     win::window::place_behind(frame.hwnd(), owner_hwnd);
                 }
-                // Re-hide any inactive attached tabs that were temporarily revealed (e.g., an
-                // Excel sibling shown before `WM_CLOSE` when the user clicked Cancel on "Save?").
+                // Re-hide any inactive attached tabs that were temporarily revealed (e.g., a
+                // sibling shown before closing a tab, when the user clicked Cancel on "Save?").
+                // Not while the foreground is a dialog of this document (the "Save?" prompt
+                // itself): that sibling must stay ready underneath for when the tab goes away.
+                let owner_itself = hwnd == owner_hwnd;
                 let visible_inactive: Vec<isize> = self
                     .model
                     .attached(app)
                     .map(|t| t.hwnd)
                     .filter(|&raw| {
-                        raw != owner_hwnd.0 as isize
-                            && win::window::is_visible(HWND(raw as *mut c_void))
+                        let h = HWND(raw as *mut c_void);
+                        owner_itself
+                            && raw != owner_hwnd.0 as isize
+                            && win::window::is_visible(h)
+                            && !cloak::is_cloaked(h)
                     })
                     .collect();
+                let doc_rect = self.frames.get(&app).and_then(|f| f.document_rect());
                 for other_raw in visible_inactive {
-                    adopt::hide_inactive_tab(HWND(other_raw as *mut c_void), false);
-                    self.taskbar_hidden.insert(other_raw);
+                    self.taskbar_hidden.remove(&other_raw);
+                    Self::conceal_inactive_tab(
+                        &mut self.taskbar_hidden,
+                        app,
+                        HWND(other_raw as *mut c_void),
+                        owner_hwnd,
+                        doc_rect,
+                    );
                 }
             }
             return;
@@ -1052,6 +1177,9 @@ impl App {
                 if filter::is_bare_app_title(&title)
                     && filter::is_bare_app_title(&win::window::window_text(hwnd))
                 {
+                    if filter::is_pending_bare_window(&win::discover::window_facts(hwnd)) {
+                        self.park_bare(app, raw);
+                    }
                     return;
                 }
                 if self.sandbox_only {
@@ -1192,6 +1320,9 @@ impl App {
     /// (enabling `:2` numbering, full-path tooltips, and remembered detached tabs even for
     /// documents opened after Office startup or renamed via `Save As`).
     pub fn poll_resolved_paths(&mut self) {
+        for (app, raw_hwnd, saved) in self.saved_checker.drain() {
+            self.on_saved_state(app, raw_hwnd, saved);
+        }
         for (app, windows) in self.path_resolver.drain() {
             let mut strip_changed = false;
             let mut to_auto_detach = Vec::new();
@@ -1244,6 +1375,254 @@ impl App {
         }
     }
 
+    /// Re-checks parked bare-title Office windows and adopts the ones that turned into
+    /// documents in place (PowerPoint Start screen -> `"Presentation1 - PowerPoint"`).
+    pub fn poll_pending_bare(&mut self) {
+        if self.pending_bare.is_empty() {
+            return;
+        }
+        let parked: Vec<isize> = self.pending_bare.iter().copied().collect();
+        for raw in parked {
+            let hwnd = HWND(raw as *mut c_void);
+            let is_window = win::window::is_window(hwnd);
+            let action = filter::pending_bare_action(
+                is_window,
+                is_window && win::window::is_visible(hwnd),
+                self.model.app_of(raw).is_some(),
+                &win::window::window_text(hwnd),
+            );
+            match action {
+                filter::PendingBare::Keep => {}
+                filter::PendingBare::Drop => {
+                    self.pending_bare.remove(&raw);
+                    self.forget_precloak(raw);
+                }
+                filter::PendingBare::Adopt => {
+                    self.pending_bare.remove(&raw);
+                    self.on_window_appeared(hwnd);
+                    // Not adopted after all (filtered out): never leave it invisible.
+                    if self.model.app_of(raw).is_none() {
+                        self.forget_precloak(raw);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Re-glues each recently focused group's strip right behind its document until Office
+    /// has finished raising it (see `zfix`). `place_behind` is a no-op when already in place.
+    pub fn poll_zfix(&mut self) {
+        if self.zfix.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        self.zfix
+            .retain(|&(_, _, at)| now.duration_since(at) < ZFIX_WINDOW);
+        for &(app, owner_raw, _) in &self.zfix {
+            let owner = HWND(owner_raw as *mut c_void);
+            let Some(frame) = self.frames.get(&app) else {
+                continue;
+            };
+            if frame.is_minimized_group()
+                || win::window::is_iconic(frame.hwnd())
+                || !win::window::is_window(owner)
+                || !win::window::is_visible(owner)
+                || win::window::is_iconic(owner)
+            {
+                continue;
+            }
+            // Only while this document still owns the foreground: never fight a switch away.
+            let fg = win::window::foreground();
+            if self.find_managed_owner(fg).map(|(_, o)| o) != Some(owner) {
+                continue;
+            }
+            win::window::place_behind(frame.hwnd(), owner);
+        }
+    }
+
+    /// Closes a tab after making sure the user can see it (activating it if inactive), so a
+    /// "Save changes?" prompt appears over the right document. Removal from `Model` happens
+    /// later, on HIDE/NAMECHANGE/DESTROY, because the user may click Cancel.
+    fn close_tab_shown(
+        &mut self,
+        app: AppKind,
+        raw_hwnd: isize,
+        state: TabState,
+        is_inactive: bool,
+    ) {
+        let hwnd = HWND(raw_hwnd as *mut c_void);
+        let attached_hwnds: Vec<isize> = self.model.attached(app).map(|t| t.hwnd).collect();
+        let attached_count = attached_hwnds.len();
+        if state == TabState::Attached {
+            if is_inactive && self.model.activate(raw_hwnd) {
+                // Make an inactive tab visible and foreground before closing.
+                self.sync_group(app);
+            } else if win::window::is_window(hwnd) {
+                // Always ensure Office owns foreground before closing so its modal
+                // "Save your changes?" dialog pops up immediately without flashing.
+                if win::window::is_iconic(hwnd) {
+                    win::window::show_restore(hwnd);
+                }
+                win::window::set_foreground(hwnd);
+            }
+        }
+        // With >= 2 attached tabs, reveal the tab that becomes active next behind `Frame`
+        // first, so when Office hides the closing window there is no gap where the app
+        // behind shows through (and Excel 365 sees another live workbook window, so it
+        // destroys the closed `XLMAIN` cleanly with no grey shell or bare "Excel" title).
+        // Excel then closes ONLY this workbook / Protected View window via COM (a raw
+        // `WM_CLOSE` on an OffTab-managed `XLMAIN` quits the entire `EXCEL.EXE`).
+        if state == TabState::Attached && attached_count >= 2 {
+            if let Some(sib_raw) = pick_close_sibling(&attached_hwnds, raw_hwnd) {
+                if let Some((frame_hwnd, dr)) = self
+                    .frames
+                    .get(&app)
+                    .and_then(|f| f.document_rect().map(|dr| (f.hwnd(), dr)))
+                {
+                    let sib = HWND(sib_raw as *mut c_void);
+                    adopt::show_tab_behind_frame(sib, frame_hwnd, dr);
+                    crate::restore::taskbar_set_tab(sib, false);
+                    self.taskbar_hidden.remove(&sib_raw);
+                    // Keep the closing tab frontmost so any "Save changes?" modal
+                    // appears over it rather than behind the revealed sibling.
+                    if win::window::is_window(hwnd) {
+                        win::window::set_foreground(hwnd);
+                    }
+                }
+            }
+        }
+        if app == AppKind::Excel && state == TabState::Attached && attached_count >= 2 {
+            let raw_title = win::window::window_text(hwnd);
+            self.excel_closer.close_tab(hwnd, raw_title);
+        } else {
+            adopt::request_close(hwnd);
+        }
+    }
+
+    /// Result of a background `Saved` check for an inactive tab the user asked to close.
+    fn on_saved_state(&mut self, app: AppKind, raw_hwnd: isize, saved: office_com::SavedState) {
+        let hwnd = HWND(raw_hwnd as *mut c_void);
+        let Some(tab) = self.model.tab(raw_hwnd) else {
+            return;
+        };
+        if tab.state != TabState::Attached || !win::window::is_window(hwnd) {
+            return;
+        }
+        let still_inactive = self
+            .model
+            .group(app)
+            .and_then(|g| g.active.and_then(|i| g.tabs.get(i)))
+            .is_some_and(|t| t.hwnd != raw_hwnd);
+        if saved == office_com::SavedState::Saved && still_inactive {
+            // Nothing to save: close it where it is; the current tab stays on screen.
+            if app == AppKind::Excel {
+                let raw_title = win::window::window_text(hwnd);
+                self.excel_closer.close_tab(hwnd, raw_title);
+            } else {
+                adopt::request_close(hwnd);
+            }
+            return;
+        }
+        self.close_tab_shown(app, raw_hwnd, TabState::Attached, still_inactive);
+    }
+
+    /// Parks a bare-title window until Office names its document. If it is a new document of
+    /// an open group, cloak it right away so its staged first paint is never visible.
+    fn park_bare(&mut self, app: AppKind, raw: isize) {
+        self.pending_bare.insert(raw);
+        if self.precloaked_at.contains_key(&raw) || self.reveal_candidate_prev(app).is_none() {
+            return;
+        }
+        if cloak::request(HWND(raw as *mut c_void), true) {
+            self.precloaked_at.insert(raw, Instant::now());
+        }
+    }
+
+    /// Drops a pre-cloak record and makes the window visible again if it is still cloaked.
+    fn forget_precloak(&mut self, raw: isize) {
+        if self.precloaked_at.remove(&raw).is_some() {
+            let hwnd = HWND(raw as *mut c_void);
+            if win::window::is_window(hwnd) {
+                cloak::uncloak_if_cloaked(hwnd);
+            }
+        }
+    }
+
+    /// Windows of `app`'s tabs, so COM calls reach the instances that own them.
+    fn com_hints(&self, app: AppKind) -> Vec<isize> {
+        self.model
+            .group(app)
+            .map(|g| g.tabs.iter().map(|t| t.hwnd).collect())
+            .unwrap_or_default()
+    }
+
+    /// Active attached tab to keep on screen while a new window of `app` paints, if the group
+    /// is open and that tab is really visible; `None` means adopt and show immediately.
+    fn reveal_candidate_prev(&self, app: AppKind) -> Option<isize> {
+        let frame = self.frames.get(&app)?;
+        if frame.is_minimized_group() || win::window::is_iconic(frame.hwnd()) {
+            return None;
+        }
+        let active = self
+            .model
+            .group(app)
+            .and_then(|g| g.active.and_then(|i| g.tabs.get(i)))
+            .filter(|t| t.state == TabState::Attached)?;
+        let h = HWND(active.hwnd as *mut c_void);
+        (win::window::is_window(h)
+            && win::window::is_visible(h)
+            && !win::window::is_iconic(h)
+            && !cloak::is_cloaked(h))
+        .then_some(active.hwnd)
+    }
+
+    /// Swaps in each newly opened document once it has had `REVEAL_MIN` to paint: one
+    /// instant uncloak of the new tab plus cloak of the old one, exactly like a tab switch.
+    pub fn poll_reveal(&mut self) {
+        if self.reveal.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let (due, waiting): (Vec<PendingReveal>, Vec<PendingReveal>) = self
+            .reveal
+            .drain(..)
+            .partition(|r| now.duration_since(r.since) >= REVEAL_MIN);
+        self.reveal = waiting;
+        for r in due {
+            let hwnd = HWND(r.hwnd as *mut c_void);
+            let still_tab = self
+                .model
+                .tab(r.hwnd)
+                .is_some_and(|t| t.state == TabState::Attached);
+            if !win::window::is_window(hwnd) || !still_tab {
+                continue;
+            }
+            let active_now = self
+                .model
+                .group(r.app)
+                .and_then(|g| g.active.and_then(|i| g.tabs.get(i)))
+                .map(|t| t.hwnd);
+            if active_now == Some(r.prev_active) {
+                self.model.activate(r.hwnd);
+            }
+            // Either reveals the new tab or (user switched meanwhile) keeps it concealed.
+            self.sync_group(r.app);
+        }
+    }
+
+    /// Fast re-check timer period, or `None` when nothing needs it (zero extra wakeups).
+    /// 25ms while a strip is being re-glued after a focus change; 150ms while a bare-title
+    /// window is parked.
+    pub fn fast_poll_interval(&self) -> Option<u32> {
+        if !self.zfix.is_empty() || !self.reveal.is_empty() || !self.precloaked_at.is_empty() {
+            Some(25)
+        } else if !self.pending_bare.is_empty() {
+            Some(150)
+        } else {
+            None
+        }
+    }
+
     pub fn has_ipc_clients(&self) -> bool {
         !self.connected_clients.is_empty()
     }
@@ -1279,6 +1658,49 @@ impl App {
 
     /// Removes tabs whose Office `HWND` is no longer a valid window, clears their orphan
     /// records from `state.json`, and drops any app frame whose group became empty.
+    /// Safety net for z-order changes Windows sends no foreground event for (an app that is
+    /// already foreground being raised again, a restore racing another app's restore): the
+    /// strip of the foreground document must be the first visible window below it, or the
+    /// user sees another app's strip on top of this document and clicks land there.
+    pub fn check_strip_zorder(&mut self) {
+        let fg = win::window::foreground();
+        let Some((app, owner)) = self.find_managed_owner(fg) else {
+            return;
+        };
+        // Only the document itself (not its dialogs), and not while a new tab is being revealed.
+        if fg != owner || self.reveal.iter().any(|r| r.hwnd == owner.0 as isize) {
+            return;
+        }
+        let Some(frame) = self.frames.get(&app) else {
+            return;
+        };
+        let frame_hwnd = frame.hwnd();
+        if frame.is_minimized_group()
+            || win::window::is_iconic(frame_hwnd)
+            || !win::window::is_visible(frame_hwnd)
+            || win::window::is_iconic(owner)
+        {
+            return;
+        }
+        let group: Vec<isize> = self.model.attached(app).map(|t| t.hwnd).collect();
+        let mut cur = win::window::next_in_zorder(owner);
+        for _ in 0..64 {
+            if cur.0.is_null() || cur == frame_hwnd {
+                return;
+            }
+            let own_tab = group.contains(&(cur.0 as isize));
+            if !own_tab && win::window::is_visible(cur) && !cloak::is_cloaked(cur) {
+                break;
+            }
+            cur = win::window::next_in_zorder(cur);
+        }
+        crate::trace::log(format_args!(
+            "strip {app:?} not behind foreground {:?} (found {:?}); re-gluing",
+            owner.0, cur.0
+        ));
+        self.on_foreground(owner);
+    }
+
     pub fn prune_closed_tabs(&mut self) {
         self.reconcile_ppt_slideshow();
         let mut orphans_changed = false;
@@ -1366,6 +1788,7 @@ impl App {
 
     /// Handles a user interaction from one app's tab strip frame.
     pub fn handle(&mut self, app: AppKind, msg: FrameMsg) {
+        crate::trace::log(format_args!("frame msg {app:?} {msg:?}"));
         match msg {
             FrameMsg::SelectTab(visual_index) => {
                 let target = self
@@ -1391,56 +1814,24 @@ impl App {
                     .tab_at_visual_index(app, visual_index)
                     .map(|(model_idx, tab)| (tab.hwnd, tab.state, active_idx != Some(model_idx)));
                 if let Some((raw_hwnd, state, is_inactive)) = target {
-                    let hwnd = HWND(raw_hwnd as *mut c_void);
-                    let attached_hwnds: Vec<isize> =
-                        self.model.attached(app).map(|t| t.hwnd).collect();
-                    let attached_count = attached_hwnds.len();
-                    if state == TabState::Attached {
-                        if is_inactive && self.model.activate(raw_hwnd) {
-                            // Make an inactive tab visible and foreground before closing.
-                            self.sync_group(app);
-                        } else if win::window::is_window(hwnd) {
-                            // Always ensure Office owns foreground before closing so its modal
-                            // "Save your changes?" dialog pops up immediately without flashing.
-                            if win::window::is_iconic(hwnd) {
-                                win::window::show_restore(hwnd);
-                            }
-                            win::window::set_foreground(hwnd);
-                        }
-                    }
-                    // For Excel with >= 2 attached tabs:
-                    // 1. Reveal the adjacent sibling `XLMAIN` behind `Frame` first so Excel 365
-                    //    sees another live `WS_VISIBLE` workbook window (destroys the closed
-                    //    `XLMAIN` cleanly with no empty grey shell or bare `"Excel"` title glitch).
-                    // 2. Close ONLY this single workbook / Protected View window via Excel COM
-                    //    (raw `WM_CLOSE` on an OffTab-managed `XLMAIN` quits the entire `EXCEL.EXE`).
-                    if app == AppKind::Excel && state == TabState::Attached && attached_count >= 2 {
-                        if let Some(sib_raw) = pick_close_sibling(&attached_hwnds, raw_hwnd) {
-                            if let Some((frame_hwnd, dr)) = self
-                                .frames
-                                .get(&app)
-                                .and_then(|f| f.document_rect().map(|dr| (f.hwnd(), dr)))
-                            {
-                                let sib = HWND(sib_raw as *mut c_void);
-                                adopt::show_tab_behind_frame(sib, frame_hwnd, dr);
-                                crate::restore::taskbar_set_tab(sib, false);
-                                self.taskbar_hidden.remove(&sib_raw);
-                                // Keep the closing tab frontmost so any "Save changes?" modal
-                                // appears over it rather than behind the revealed sibling.
-                                if win::window::is_window(hwnd) {
-                                    win::window::set_foreground(hwnd);
-                                }
-                            }
-                        }
-                        let raw_title = win::window::window_text(hwnd);
-                        self.excel_closer.close_tab(hwnd, raw_title);
+                    if state == TabState::Attached && is_inactive {
+                        // Ask Office first: an inactive tab with nothing to save closes in the
+                        // background (see `on_saved_state`); only an unsaved one is shown.
+                        self.saved_checker.request(app, raw_hwnd);
                     } else {
-                        adopt::request_close(hwnd);
+                        self.close_tab_shown(app, raw_hwnd, state, is_inactive);
                     }
                 }
             }
             FrameMsg::NewTab => {
-                office_com::spawn_new_document(app);
+                // Target the instance the user sees (prefer the active tab's window).
+                let hint = self
+                    .model
+                    .group(app)
+                    .and_then(|g| g.active.and_then(|i| g.tabs.get(i)))
+                    .map(|t| t.hwnd)
+                    .or_else(|| self.com_hints(app).first().copied());
+                office_com::spawn_new_document(app, hint);
             }
             FrameMsg::Minimize => {
                 let active_doc = self
@@ -1521,6 +1912,8 @@ impl App {
                         continue;
                     }
                     if state == TabState::Attached {
+                        // Any "Save changes?" prompt must appear over a visible document.
+                        cloak::uncloak_if_cloaked(hwnd);
                         if win::window::is_iconic(hwnd) {
                             win::window::show_restore(hwnd);
                         } else if !win::window::is_visible(hwnd) {
@@ -1615,6 +2008,16 @@ impl App {
         }
         let hwnd = HWND(raw_hwnd as *mut c_void);
         if win::window::is_window(hwnd) {
+            // The window follows the cursor at the document's full size, so a drop low on the
+            // screen leaves its status bar and sheet tabs off-screen: pull it fully back on.
+            if !win::window::is_iconic(hwnd) && !win::window::is_zoomed(hwnd) {
+                if let Some(r) = win::window::get_rect(hwnd) {
+                    let fitted = layout::clamp_to_monitors(r, &win::discover::display_monitors());
+                    if fitted != r {
+                        win::window::set_rect_async(hwnd, fitted);
+                    }
+                }
+            }
             win::window::set_foreground(hwnd);
         }
     }
@@ -1738,7 +2141,7 @@ impl App {
                 self.update_watched_hwnds();
                 self.sync_group(app);
                 if !self.sandbox_only && path.is_none() {
-                    self.path_resolver.request(app);
+                    self.path_resolver.request(app, self.com_hints(app));
                 }
             }
             Err(e) => {
@@ -1844,10 +2247,13 @@ impl App {
             }
             for &other in &all_attached {
                 if other != doc {
-                    let other_raw = other.0 as isize;
-                    let hidden_known = self.taskbar_hidden.contains(&other_raw);
-                    adopt::hide_inactive_tab(other, hidden_known);
-                    self.taskbar_hidden.insert(other_raw);
+                    Self::conceal_inactive_tab(
+                        &mut self.taskbar_hidden,
+                        app,
+                        other,
+                        doc,
+                        Some(rect),
+                    );
                 }
             }
             let active_raw = doc.0 as isize;
@@ -1903,9 +2309,11 @@ pub(crate) fn pick_close_sibling(attached_hwnds: &[isize], closing_hwnd: isize) 
     if attached_hwnds.len() < 2 {
         return None;
     }
+    // Same neighbour `Model::remove` activates next: the right one, or the left one when
+    // closing the last tab. Revealing any other tab would flash it before the real switch.
     match attached_hwnds.iter().position(|&h| h == closing_hwnd) {
-        Some(pos) if pos > 0 => Some(attached_hwnds[pos - 1]),
-        Some(_) => Some(attached_hwnds[1]),
+        Some(pos) if pos + 1 < attached_hwnds.len() => Some(attached_hwnds[pos + 1]),
+        Some(pos) => Some(attached_hwnds[pos - 1]),
         None => attached_hwnds.first().copied(),
     }
 }
@@ -2447,11 +2855,11 @@ mod tests {
     }
 
     #[test]
-    fn pick_close_sibling_selects_left_neighbor_or_right_for_first_tab() {
+    fn pick_close_sibling_matches_the_tab_model_activates_next() {
         assert_eq!(pick_close_sibling(&[], 10), None);
         assert_eq!(pick_close_sibling(&[10], 10), None);
         assert_eq!(pick_close_sibling(&[10, 20, 30], 10), Some(20));
-        assert_eq!(pick_close_sibling(&[10, 20, 30], 20), Some(10));
+        assert_eq!(pick_close_sibling(&[10, 20, 30], 20), Some(30));
         assert_eq!(pick_close_sibling(&[10, 20, 30], 30), Some(20));
         assert_eq!(pick_close_sibling(&[10, 20], 99), Some(10));
     }

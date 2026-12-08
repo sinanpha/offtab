@@ -1,5 +1,6 @@
 mod adopt;
 mod app;
+mod cloak;
 mod frame;
 mod ipc;
 mod nonclient;
@@ -8,6 +9,7 @@ mod paths;
 mod render;
 mod restore;
 mod tooltip;
+mod trace;
 mod watch;
 mod win;
 
@@ -172,6 +174,9 @@ fn run_host(
     let startup_deadline = Instant::now() + Duration::from_secs(15);
     // SAFETY: thread-owned timer (hwnd = None) delivering WM_TIMER every 1s.
     let idle_timer_id = unsafe { SetTimer(None, 0, 1000, None) };
+    // Fast re-check timer, alive only while `App::fast_poll_interval` asks for it.
+    let mut fast_timer_id: usize = 0;
+    let mut fast_interval: Option<u32> = None;
 
     let mut msg = MSG::default();
     // SAFETY: standard Win32 message loop for the host UI thread.
@@ -196,7 +201,25 @@ fn run_host(
         }
         app.poll_resolved_paths();
         if is_timer {
-            app.prune_closed_tabs();
+            if msg.wParam.0 != fast_timer_id || fast_timer_id == 0 {
+                app.prune_closed_tabs();
+                app.check_strip_zorder();
+            }
+            app.poll_pending_bare();
+        }
+        app.poll_zfix();
+        app.poll_reveal();
+        let want = app.fast_poll_interval();
+        if want != fast_interval {
+            if fast_timer_id != 0 {
+                let _ = unsafe { KillTimer(None, fast_timer_id) };
+                fast_timer_id = 0;
+            }
+            if let Some(ms) = want {
+                // SAFETY: thread-owned timer (hwnd = None), killed as soon as it is not needed.
+                fast_timer_id = unsafe { SetTimer(None, 0, ms, None) };
+            }
+            fast_interval = want;
         }
         let still_active = app.poll_frames();
         if from_addin {
@@ -212,6 +235,9 @@ fn run_host(
 
     if idle_timer_id != 0 {
         let _ = unsafe { KillTimer(None, idle_timer_id) };
+    }
+    if fast_timer_id != 0 {
+        let _ = unsafe { KillTimer(None, fast_timer_id) };
     }
     // Unhook before releasing windows on exit so release changes do not feed back into hooks.
     drop(watch_handle);

@@ -38,6 +38,41 @@ pub fn is_document_window(f: &WindowFacts) -> bool {
     !is_bare_app_title(&f.title)
 }
 
+/// Returns `true` for a visible, unowned, medium-integrity Office window whose title is still
+/// bare (e.g. PowerPoint's Start screen titled `"PowerPoint"`). Such a window may turn into a
+/// document in place (`"Presentation1 - PowerPoint"`) WITHOUT raising
+/// `EVENT_OBJECT_NAMECHANGE`, so the host must keep re-checking it.
+pub fn is_pending_bare_window(f: &WindowFacts) -> bool {
+    f.visible && f.owner_is_null && !f.low_integrity && is_bare_app_title(&f.title)
+}
+
+/// What to do with a window that was parked as "pending bare" on a periodic re-check.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PendingBare {
+    /// The window is gone, hidden, or already tracked: stop watching it.
+    Drop,
+    /// Still a bare title: keep watching.
+    Keep,
+    /// The title became a document title: run the normal adoption path now.
+    Adopt,
+}
+
+/// Decides the next step for a parked bare-title window.
+pub fn pending_bare_action(
+    is_window: bool,
+    visible: bool,
+    tracked: bool,
+    title: &str,
+) -> PendingBare {
+    if !is_window || !visible || tracked {
+        PendingBare::Drop
+    } else if is_bare_app_title(title) {
+        PendingBare::Keep
+    } else {
+        PendingBare::Adopt
+    }
+}
+
 /// Extracts the document name (filename or stem) from an Office window title, stripping
 /// the trailing app name, Office status suffixes (Compatibility Mode, Read-Only, etc.),
 /// and multi-window `:N` suffixes.
@@ -172,6 +207,43 @@ mod tests {
     #[test]
     fn a_real_document_window_is_accepted() {
         assert!(is_document_window(&real_doc()));
+    }
+
+    #[test]
+    fn powerpoint_start_screen_is_parked_as_pending_bare() {
+        let start = WindowFacts {
+            title: "PowerPoint".into(),
+            ..real_doc()
+        };
+        assert!(is_pending_bare_window(&start));
+        assert!(!is_document_window(&start));
+        assert!(!is_pending_bare_window(&real_doc()));
+        // Hidden pooled windows (Word recycles them) and owned dialogs are never parked.
+        assert!(!is_pending_bare_window(&WindowFacts {
+            visible: false,
+            ..start.clone()
+        }));
+        assert!(!is_pending_bare_window(&WindowFacts {
+            owner_is_null: false,
+            ..start.clone()
+        }));
+        assert!(!is_pending_bare_window(&WindowFacts {
+            low_integrity: true,
+            ..start
+        }));
+    }
+
+    #[test]
+    fn pending_bare_adopts_once_title_becomes_a_document() {
+        use PendingBare::*;
+        assert_eq!(pending_bare_action(true, true, false, "PowerPoint"), Keep);
+        assert_eq!(
+            pending_bare_action(true, true, false, "Presentation1 - PowerPoint"),
+            Adopt
+        );
+        assert_eq!(pending_bare_action(false, true, false, "X - Excel"), Drop);
+        assert_eq!(pending_bare_action(true, false, false, "X - Excel"), Drop);
+        assert_eq!(pending_bare_action(true, true, true, "X - Excel"), Drop);
     }
 
     #[test]

@@ -8,6 +8,7 @@
 mod com;
 mod office;
 mod pipe_client;
+mod sink;
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};

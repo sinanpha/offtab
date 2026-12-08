@@ -42,6 +42,8 @@ pub fn restore_all() -> Outcome {
         failed: 0,
     };
     for (hwnd, _kind, title) in windows {
+        // A tab cloaked by a still-running add-in must become visible again too.
+        crate::cloak::uncloak_if_cloaked(hwnd);
         let current = get_styles(hwnd);
         if !needs_restore(current) {
             continue;
@@ -89,7 +91,11 @@ pub fn restore_orphans(state: &mut PersistedState) -> Outcome {
             .as_deref()
             .and_then(AppKind::from_window_class)
             .is_some();
-        if !is_office || !needs_restore(get_styles(hwnd)) {
+        if !is_office {
+            continue;
+        }
+        crate::cloak::uncloak_if_cloaked(hwnd);
+        if !needs_restore(get_styles(hwnd)) {
             continue;
         }
 

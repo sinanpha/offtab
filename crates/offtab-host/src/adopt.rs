@@ -11,6 +11,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowPos, HWND_TOP, SWP_FRAMECHANGED, SWP_NOACTIVATE, WS_MAXIMIZE, WS_VISIBLE,
 };
 
+use crate::cloak;
 use crate::paths;
 use crate::restore::taskbar_set_tab;
 use crate::win::window::{
@@ -93,6 +94,7 @@ pub fn adopt(
 pub fn release(tab: &Tab, state: &mut PersistedState) {
     let hwnd = HWND(tab.hwnd as *mut c_void);
     if is_window(hwnd) {
+        cloak::uncloak_if_cloaked(hwnd);
         if is_iconic(hwnd) {
             show_restore(hwnd);
         }
@@ -134,6 +136,7 @@ pub fn release(tab: &Tab, state: &mut PersistedState) {
 pub fn release_at(tab: &Tab, rect: Rect, activate: bool, state: &mut PersistedState) {
     let hwnd = HWND(tab.hwnd as *mut c_void);
     if is_window(hwnd) {
+        cloak::uncloak_if_cloaked(hwnd);
         if is_iconic(hwnd) {
             show_restore(hwnd);
         }
@@ -179,6 +182,8 @@ pub fn release_at(tab: &Tab, rect: Rect, activate: bool, state: &mut PersistedSt
 pub fn release_recycled(tab: &Tab, state: &mut PersistedState) {
     let hwnd = HWND(tab.hwnd as *mut c_void);
     if is_window(hwnd) {
+        // Office may reuse this pooled window for the next document: it must not stay cloaked.
+        cloak::uncloak_if_cloaked(hwnd);
         // Preserve the window's live WS_VISIBLE bit so we NEVER resurrect Word's hidden
         // recycled pool window into a visible zombie window that blocks process exit.
         let current = get_styles(hwnd);
@@ -263,7 +268,58 @@ pub fn activate_tab(hwnd: HWND, doc_rect: Rect) {
             && (r.bottom - doc_rect.bottom).abs() <= 1
     });
     raise_and_position(hwnd, doc_rect, vis, pos_ok);
+    // A cloaked tab is already rendered at `doc_rect`: uncloaking shows it instantly.
+    cloak::uncloak_if_cloaked(hwnd);
     set_foreground(hwnd);
+}
+
+/// Conceals an inactive attached tab by DWM-cloaking it through the add-in sink instead of
+/// hiding it. The window stays `WS_VISIBLE`, positioned under `active` at `doc_rect`, and keeps
+/// its rendered surface, so switching back is an instant uncloak with no repaint (Excel 365
+/// rebuilds its NetUI Ribbon after every re-show, flashing a see-through Ribbon for
+/// 100–450ms). Cloaked windows are skipped by the taskbar and Alt+Tab, preserving the single
+/// preview. Returns `false` (caller falls back to `hide_inactive_tab`) when no sink answers.
+pub fn cloak_inactive_tab(hwnd: HWND, active: HWND, doc_rect: Rect) -> bool {
+    if !is_window(hwnd) || !is_valid_doc_rect(doc_rect) {
+        return false;
+    }
+    let was_cloaked = cloak::is_cloaked(hwnd);
+    if !was_cloaked && !cloak::request(hwnd, true) {
+        return false;
+    }
+    if is_iconic(hwnd) {
+        show_restore(hwnd);
+    }
+    let pos_ok = get_rect(hwnd).is_some_and(|r| {
+        (r.left - doc_rect.left).abs() <= 1
+            && (r.top - doc_rect.top).abs() <= 1
+            && (r.right - doc_rect.right).abs() <= 1
+            && (r.bottom - doc_rect.bottom).abs() <= 1
+    });
+    let visible = is_visible(hwnd);
+    if !visible || !pos_ok {
+        // SAFETY: moves a live (now cloaked, so invisible) Office window under `active`.
+        let _ = unsafe {
+            SetWindowPos(
+                hwnd,
+                Some(active),
+                doc_rect.left,
+                doc_rect.top,
+                doc_rect.width().max(1),
+                doc_rect.height().max(1),
+                SWP_NOACTIVATE,
+            )
+        };
+    }
+    if !visible {
+        // Shown while cloaked: Office renders it off-screen-equivalent, ready for the next switch.
+        show_window_na(hwnd);
+        place_behind(hwnd, active);
+    }
+    if !was_cloaked {
+        taskbar_set_tab(hwnd, false);
+    }
+    true
 }
 
 /// Displays `hwnd` directly behind `frame_hwnd` at `doc_rect` WITHOUT calling
@@ -295,6 +351,7 @@ pub fn show_tab_behind_frame(hwnd: HWND, frame_hwnd: HWND, doc_rect: Rect) {
         show_window_na(hwnd);
         place_behind(hwnd, frame_hwnd);
     }
+    cloak::uncloak_if_cloaked(hwnd);
 }
 
 /// Politely asks an Office document window to close via `WM_CLOSE`.

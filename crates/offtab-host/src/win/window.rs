@@ -13,6 +13,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TRANSPARENT,
 };
 
+/// The window directly below `hwnd` in the z-order (null at the bottom).
+pub fn next_in_zorder(hwnd: HWND) -> HWND {
+    // SAFETY: read-only z-order query; an error maps to null.
+    unsafe { GetWindow(hwnd, GW_HWNDNEXT) }.unwrap_or_default()
+}
+
 pub fn is_window(hwnd: HWND) -> bool {
     // SAFETY: read-only handle validity check; safe for any handle value including null/stale.
     unsafe { IsWindow(Some(hwnd)).as_bool() }
@@ -48,6 +54,12 @@ pub fn is_iconic(hwnd: HWND) -> bool {
 pub fn is_zoomed(hwnd: HWND) -> bool {
     // SAFETY: read-only maximized state query.
     unsafe { IsZoomed(hwnd).as_bool() }
+}
+
+/// Current foreground window (may be null).
+pub fn foreground() -> HWND {
+    // SAFETY: no arguments; returns a possibly-null handle.
+    unsafe { GetForegroundWindow() }
 }
 
 pub fn is_foreground(hwnd: HWND) -> bool {
@@ -307,7 +319,8 @@ pub fn set_rect_async(hwnd: HWND, r: Rect) {
 
 pub fn set_foreground(hwnd: HWND) {
     // SAFETY: standard cross-process foreground switch (never SetFocus / AttachThreadInput).
-    let _ = unsafe { SetForegroundWindow(hwnd) };
+    let ok = unsafe { SetForegroundWindow(hwnd) }.as_bool();
+    crate::trace::log(format_args!("set_foreground {:?} ok={ok}", hwnd.0));
 }
 
 pub fn post_close(hwnd: HWND) {

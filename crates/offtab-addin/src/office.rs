@@ -11,7 +11,9 @@ use offtab_core::app::AppKind;
 use offtab_core::style::{default_restored, needs_restore, WindowStyles};
 use windows::core::{BOOL, BSTR, GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, MAX_PATH};
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
+use windows::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWINDOWATTRIBUTE,
+};
 use windows::Win32::System::Com::{IDispatch, DISPATCH_PROPERTYGET, DISPPARAMS};
 
 const LOCALE_USER_DEFAULT: u32 = 0x0400;
@@ -304,6 +306,8 @@ pub fn restore_current_process_windows(app: AppKind) -> usize {
         BOOL(1)
     }
 
+    // Never leave a cloaked (invisible) document behind when the host is gone.
+    uncloak_all_process_windows(app);
     let mut ctx = Ctx {
         pid: unsafe { GetCurrentProcessId() },
         class_name: app.window_class(),
@@ -317,6 +321,80 @@ pub fn restore_current_process_windows(app: AppKind) -> usize {
 
 #[allow(dead_code)]
 fn _keep_pwstr_import(_: PWSTR) {}
+
+const DWMWA_CLOAK: i32 = 13;
+const DWMWA_CLOAKED: i32 = 14;
+/// `DWMWA_CLOAKED` bit meaning "cloaked by the owning app" (as opposed to the Shell cloaking
+/// windows on another virtual desktop, which must never be touched).
+const DWM_CLOAKED_APP: u32 = 0x1;
+
+/// Cloaks or uncloaks `hwnd`. Only succeeds for windows of the calling process.
+pub fn set_cloak(hwnd: HWND, cloak: bool) -> bool {
+    let value: BOOL = cloak.into();
+    // SAFETY: `value` lives for the call; DWM copies the 4-byte attribute value.
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWINDOWATTRIBUTE(DWMWA_CLOAK),
+            &value as *const BOOL as *const c_void,
+            std::mem::size_of::<BOOL>() as u32,
+        )
+        .is_ok()
+    }
+}
+
+fn is_app_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked = 0u32;
+    // SAFETY: `cloaked` is a valid 4-byte out buffer for the duration of the call.
+    let ok = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWINDOWATTRIBUTE(DWMWA_CLOAKED),
+            &mut cloaked as *mut u32 as *mut c_void,
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok()
+    };
+    ok && cloaked & DWM_CLOAKED_APP != 0
+}
+
+/// Uncloaks every app-cloaked top-level `app` window of this process. Safe to call any
+/// number of times; returns how many windows were made visible again.
+pub fn uncloak_all_process_windows(app: AppKind) -> usize {
+    struct Ctx {
+        pid: u32,
+        class_name: &'static str,
+        uncloaked: usize,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut Ctx);
+        let mut win_pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut win_pid));
+        if win_pid != ctx.pid {
+            return BOOL(1);
+        }
+        let mut class_buf = [0u16; 64];
+        let len = GetClassNameW(hwnd, &mut class_buf) as usize;
+        if !eq_ascii_utf16(&class_buf[..len], ctx.class_name) {
+            return BOOL(1);
+        }
+        if is_app_cloaked(hwnd) && set_cloak(hwnd, false) {
+            ctx.uncloaked += 1;
+        }
+        BOOL(1)
+    }
+
+    let mut ctx = Ctx {
+        pid: unsafe { GetCurrentProcessId() },
+        class_name: app.window_class(),
+        uncloaked: 0,
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut Ctx as isize));
+    }
+    ctx.uncloaked
+}
 
 /// Removes Windows 11's rounded corners and 1px DWM border from Office document windows of
 /// this process while OffTab manages them (caption stripped), so their left/right edges sit
@@ -417,6 +495,10 @@ impl DwmChrome {
             if unsafe { IsWindow(Some(hwnd)).as_bool() } {
                 set_dwm_u32(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT);
                 set_dwm_u32(hwnd, DWMWA_BORDER_COLOR, DWMWA_COLOR_DEFAULT);
+                // A window OffTab released must never stay invisible.
+                if is_app_cloaked(hwnd) {
+                    set_cloak(hwnd, false);
+                }
             }
         }
     }
@@ -429,6 +511,10 @@ impl Drop for DwmChrome {
             if unsafe { IsWindow(Some(hwnd)).as_bool() } {
                 set_dwm_u32(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT);
                 set_dwm_u32(hwnd, DWMWA_BORDER_COLOR, DWMWA_COLOR_DEFAULT);
+                // A window OffTab released must never stay invisible.
+                if is_app_cloaked(hwnd) {
+                    set_cloak(hwnd, false);
+                }
             }
         }
     }
