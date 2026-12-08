@@ -9,7 +9,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW,
     RemovePropW, SetForegroundWindow, SetPropW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     ShowWindowAsync, GA_ROOTOWNER, GUITHREADINFO, GUI_INMOVESIZE, GWL_EXSTYLE, GWL_STYLE,
-    GW_HWNDNEXT, GW_OWNER, HWND_TOP, SC_MINIMIZE, SHOW_WINDOW_CMD, SWP_ASYNCWINDOWPOS,
+    GW_HWNDNEXT, GW_HWNDPREV, GW_OWNER, HWND_TOP, SC_MINIMIZE, SHOW_WINDOW_CMD, SWP_ASYNCWINDOWPOS,
     SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNA, SW_SHOWNORMAL, WINDOWPLACEMENT, WM_CLOSE,
     WM_SYSCOMMAND, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
@@ -234,6 +234,32 @@ pub fn place_behind(hwnd: HWND, after: HWND) {
         return;
     }
     // SAFETY: pure Z-order adjustment on live handles; never changes parent/owner.
+    let _ = unsafe {
+        SetWindowPos(
+            hwnd,
+            Some(after),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+    };
+}
+
+/// Puts `hwnd` (one of OffTab's own windows) directly above `target` in Z-order without
+/// activating, moving or resizing it. Does nothing when it already is.
+pub fn place_above(hwnd: HWND, target: HWND) {
+    // SAFETY: read-only Z-order neighbour query.
+    if unsafe { GetWindow(hwnd, GW_HWNDNEXT) }.ok() == Some(target) {
+        return;
+    }
+    // SAFETY: read-only Z-order neighbour query.
+    let after = match unsafe { GetWindow(target, GW_HWNDPREV) } {
+        Ok(prev) if !prev.0.is_null() && prev != hwnd => prev,
+        _ => HWND_TOP,
+    };
+    // SAFETY: pure Z-order change on live handles; never changes parent/owner/activation.
     let _ = unsafe {
         SetWindowPos(
             hwnd,

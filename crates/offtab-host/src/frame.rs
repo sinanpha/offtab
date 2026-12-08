@@ -27,16 +27,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, RegisterClassExW, SendMessageW,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu,
     WindowFromPoint, CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GA_ROOT, GWLP_USERDATA,
-    HTCAPTION, HTCLOSE, HTMAXBUTTON, HTMINBUTTON, IDC_ARROW, MA_NOACTIVATE, MF_STRING,
-    NCCALCSIZE_PARAMS, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED, SWP_ASYNCWINDOWPOS,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE,
-    SW_SHOWMAXIMIZED, SW_SHOWNA, SW_SHOWNOACTIVATE, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    WINDOWPOS, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY,
-    WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_PAINT,
-    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WM_WINDOWPOSCHANGED, WNDCLASSEXW,
-    WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
+    HTCAPTION, HTCLOSE, HTMAXBUTTON, HTMINBUTTON, IDC_ARROW, MA_NOACTIVATE, MF_GRAYED,
+    MF_SEPARATOR, MF_STRING, NCCALCSIZE_PARAMS, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED,
+    SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SW_HIDE, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNA, SW_SHOWNOACTIVATE, TPM_NONOTIFY,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOWPOS, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN,
+    WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NCRBUTTONUP, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE,
+    WM_SIZE, WM_TIMER, WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
 };
 
 use crate::preview::{PreviewCard, TabPreview};
@@ -46,6 +47,7 @@ use crate::render::{TabStripRenderer, ThemeMode};
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const CMD_DETACH: u32 = 1;
 const CMD_REATTACH: u32 = 2;
+const CMD_MERGE_ALL: u32 = 3;
 const TIMER_TOOLTIP: usize = 1;
 const TOOLTIP_DELAY_MS: u32 = 450;
 /// Delay before the hover card follows the mouse to the next tab while it is showing.
@@ -62,6 +64,8 @@ pub enum FrameMsg {
     CloseGroup,
     Detach(usize),
     Reattach(usize),
+    /// Bring every window of this app back into the group (detached tabs and stray windows).
+    MergeAll,
     ReorderTab {
         from: usize,
         to: usize,
@@ -97,6 +101,8 @@ struct TabDrag {
 struct ViewState {
     titles: Vec<String>,
     previews: Vec<TabPreview>,
+    /// Detached tabs of this group (standalone windows, not on the strip).
+    detached_count: usize,
     detached: Vec<bool>,
     active: Option<usize>,
     active_doc: Option<HWND>,
@@ -146,6 +152,7 @@ impl Frame {
             view: RefCell::new(ViewState {
                 titles: Vec::new(),
                 previews: Vec::new(),
+                detached_count: 0,
                 detached: Vec::new(),
                 active: None,
                 active_doc: None,
@@ -450,6 +457,11 @@ impl Frame {
         self.inner.view.borrow_mut().previews = previews;
     }
 
+    /// How many of this group's tabs are detached windows (enables "merge all").
+    pub fn set_detached_count(&self, n: usize) {
+        self.inner.view.borrow_mut().detached_count = n;
+    }
+
     /// Associates the active Office window and every attached Office window in this group
     /// without moving them immediately (caller positions/activates the active tab explicitly).
     pub fn set_group_docs(&self, active: Option<HWND>, attached: Vec<HWND>) {
@@ -610,10 +622,85 @@ fn cancel_tooltip(hwnd: HWND, inner: &FrameInner) {
     inner.tooltip.borrow_mut().hide();
 }
 
+/// Shows the strip's context menu at screen point `pt`: "Tách ra" / "Nhập lại" for the tab
+/// `tab` (visual index, detached?) when there is one, and "Gộp tất cả cửa sổ vào đây", enabled
+/// when the group has detached windows. Queues the chosen action.
+fn show_strip_menu(hwnd: HWND, tab: Option<(usize, bool)>, pt: POINT) {
+    let any_detached = get_inner(hwnd).is_some_and(|inner| {
+        let v = inner.view.borrow();
+        v.detached_count > 0 || v.detached.iter().any(|&d| d)
+    });
+    let index = tab.map_or(0, |(i, _)| i);
+    // SAFETY: creates a short-lived popup menu and destroys it immediately after.
+    let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
+        return;
+    };
+    if let Some((_, is_detached)) = tab {
+        let (cmd_id, label) = if is_detached {
+            (CMD_REATTACH as usize, w!("Nhập lại"))
+        } else {
+            (CMD_DETACH as usize, w!("Tách ra"))
+        };
+        // SAFETY: appends to the menu created above.
+        unsafe {
+            let _ = AppendMenuW(menu, MF_STRING, cmd_id, label);
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        }
+    }
+    let merge_flags = if any_detached {
+        MF_STRING
+    } else {
+        MF_STRING | MF_GRAYED
+    };
+    // SAFETY: appends to the menu created above.
+    let _ = unsafe {
+        AppendMenuW(
+            menu,
+            merge_flags,
+            CMD_MERGE_ALL as usize,
+            w!("Gộp tất cả cửa sổ vào đây"),
+        )
+    };
+    // Required by Win32 so clicking outside the popup menu dismisses it.
+    // SAFETY: foreground switch to this thread's own window.
+    let _ = unsafe { SetForegroundWindow(hwnd) };
+    // SAFETY: modal menu on a live menu and owner window.
+    let chosen = unsafe {
+        TrackPopupMenu(
+            menu,
+            TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+            pt.x,
+            pt.y,
+            Some(0),
+            hwnd,
+            None,
+        )
+    };
+    // SAFETY: destroys the menu created above.
+    let _ = unsafe { DestroyMenu(menu) };
+    // The menu needed the strip in front; hand the keyboard back to the Office document so
+    // the strip does not stay its thread's active window.
+    let active_doc = get_inner(hwnd).and_then(|i| i.view.borrow().active_doc);
+    if let Some(doc) = active_doc {
+        // SAFETY: read-only queries plus a foreground switch this thread owns.
+        unsafe {
+            if GetForegroundWindow() == hwnd && IsWindow(Some(doc)).as_bool() {
+                let _ = SetForegroundWindow(doc);
+            }
+        }
+    }
+    if let Some(fmsg) = menu_cmd_to_msg(chosen.0 as u32, index) {
+        if let Some(inner) = get_inner(hwnd) {
+            inner.queue.borrow_mut().push_back(fmsg);
+        }
+    }
+}
+
 pub(crate) fn menu_cmd_to_msg(cmd: u32, index: usize) -> Option<FrameMsg> {
     match cmd {
         CMD_DETACH => Some(FrameMsg::Detach(index)),
         CMD_REATTACH => Some(FrameMsg::Reattach(index)),
+        CMD_MERGE_ALL => Some(FrameMsg::MergeAll),
         _ => None,
     }
 }
@@ -1999,56 +2086,31 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 match hit {
                     Hit::Tab(i) | Hit::TabClose(i) if i < view.titles.len() => {
                         let is_detached = view.detached.get(i).copied().unwrap_or(false);
-                        Some((i, is_detached))
+                        Some(Some((i, is_detached)))
                     }
+                    // Empty strip space: only the group-wide entry.
+                    Hit::Nothing | Hit::Caption => Some(None),
                     _ => None,
                 }
             });
-            if let Some((index, is_detached)) = target {
+            if let Some(tab) = target {
                 let mut pt = POINT { x, y };
                 // SAFETY: converts client point to screen coordinates for TrackPopupMenu.
                 if unsafe { ClientToScreen(hwnd, &mut pt).as_bool() } {
-                    // SAFETY: creates a short-lived popup menu and destroys it immediately after.
-                    if let Ok(menu) = unsafe { CreatePopupMenu() } {
-                        let (cmd_id, label) = if is_detached {
-                            (CMD_REATTACH as usize, w!("Nhập lại"))
-                        } else {
-                            (CMD_DETACH as usize, w!("Tách ra"))
-                        };
-                        let _ = unsafe { AppendMenuW(menu, MF_STRING, cmd_id, label) };
-                        // Required by Win32 so clicking outside the popup menu dismisses it.
-                        let _ = unsafe { SetForegroundWindow(hwnd) };
-                        let chosen = unsafe {
-                            TrackPopupMenu(
-                                menu,
-                                TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
-                                pt.x,
-                                pt.y,
-                                Some(0),
-                                hwnd,
-                                None,
-                            )
-                        };
-                        let _ = unsafe { DestroyMenu(menu) };
-                        // The menu needed the strip in front; hand the keyboard back to the
-                        // Office document so the strip does not stay its thread's active window.
-                        let active_doc = get_inner(hwnd).and_then(|i| i.view.borrow().active_doc);
-                        if let Some(doc) = active_doc {
-                            // SAFETY: read-only queries plus a foreground switch this thread owns.
-                            unsafe {
-                                if GetForegroundWindow() == hwnd && IsWindow(Some(doc)).as_bool() {
-                                    let _ = SetForegroundWindow(doc);
-                                }
-                            }
-                        }
-                        if let Some(fmsg) = menu_cmd_to_msg(chosen.0 as u32, index) {
-                            if let Some(inner) = get_inner(hwnd) {
-                                inner.queue.borrow_mut().push_back(fmsg);
-                            }
-                        }
-                    }
+                    show_strip_menu(hwnd, tab, pt);
                 }
             }
+            LRESULT(0)
+        }
+
+        // Empty strip space is reported as the caption (so it drags the group), which makes a
+        // right-click there non-client: offer the group menu instead of the system menu.
+        WM_NCRBUTTONUP if wparam.0 as u32 == HTCAPTION => {
+            if let Some(inner) = get_inner(hwnd) {
+                cancel_tooltip(hwnd, inner);
+            }
+            let (x, y) = lparam_xy(lparam);
+            show_strip_menu(hwnd, None, POINT { x, y });
             LRESULT(0)
         }
 
@@ -2133,6 +2195,7 @@ mod tests {
             menu_cmd_to_msg(CMD_REATTACH, 1),
             Some(FrameMsg::Reattach(1))
         );
+        assert_eq!(menu_cmd_to_msg(CMD_MERGE_ALL, 0), Some(FrameMsg::MergeAll));
         assert_eq!(menu_cmd_to_msg(0, 0), None);
         assert_eq!(menu_cmd_to_msg(99, 0), None);
     }

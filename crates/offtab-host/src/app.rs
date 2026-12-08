@@ -56,6 +56,9 @@ pub struct App {
     /// The active document the user is dragging / resizing by its own title bar or edges (seen
     /// in its move / size loop), until its `MoveSizeEnd` is handled.
     doc_dragging: Option<isize>,
+    /// A detached window being dragged over the strip, which the strip was raised above so
+    /// its drop indicator shows; put back below its document if the drop goes elsewhere.
+    strip_raised_for: Option<isize>,
     /// Last time the group was fitted to a Snap zone of a document: (doc, zone, when).
     last_zone_fill: Option<(isize, Rect, Instant)>,
     last_minimized: BTreeMap<AppKind, MinimizeGuard>,
@@ -113,6 +116,7 @@ impl App {
             ever_had_ipc_client: false,
             last_moved_fix: BTreeMap::new(),
             doc_dragging: None,
+            strip_raised_for: None,
             last_zone_fill: None,
             last_minimized: BTreeMap::new(),
             taskbar_owner: BTreeMap::new(),
@@ -909,6 +913,13 @@ impl App {
                     None
                 };
                 frame.set_drop_indicator(slot);
+                // Like Chrome: while a window hovers the strip, the strip (a hollow frame, so
+                // only the strip itself) comes above that window so the drop slot is visible.
+                // Office raises the window it moves on every step, so raise again each time.
+                if slot.is_some() {
+                    win::window::place_above(frame.hwnd(), hwnd);
+                    self.strip_raised_for = Some(raw);
+                }
             }
             return;
         }
@@ -1063,8 +1074,16 @@ impl App {
         } else {
             None
         };
+        let raised = self.strip_raised_for.take() == Some(raw);
         if let Some(slot) = drop_slot {
             self.reattach_tab_by_hwnd(app, raw, Some(slot));
+        } else if raised {
+            // Dropped elsewhere: the strip goes back below its own document again.
+            if let Some(frame) = self.frames.get(&app) {
+                if let Some(doc) = frame.active_doc() {
+                    win::window::place_behind(frame.hwnd(), doc);
+                }
+            }
         }
     }
 
@@ -2012,6 +2031,7 @@ impl App {
             }
             FrameMsg::Detach(visual_index) => self.detach_tab(app, visual_index),
             FrameMsg::Reattach(visual_index) => self.reattach_tab(app, visual_index),
+            FrameMsg::MergeAll => self.merge_all(app),
             FrameMsg::ReorderTab { from, to } => {
                 if self.model.reorder_attached(app, from, to) {
                     self.refresh_strip(app);
@@ -2171,7 +2191,57 @@ impl App {
         self.reattach_tab_by_hwnd(app, raw_hwnd, None);
     }
 
+    /// "Gộp tất cả cửa sổ vào đây": every detached tab of `app` comes back into the group, and
+    /// any document window of `app` the group does not know yet is offered for adoption. The
+    /// tab that was active stays active.
+    fn merge_all(&mut self, app: AppKind) {
+        let was_active = self
+            .model
+            .group(app)
+            .and_then(|g| g.active.and_then(|i| g.tabs.get(i)))
+            .map(|t| t.hwnd);
+        let detached: Vec<isize> = self
+            .model
+            .group(app)
+            .map(|g| {
+                g.tabs
+                    .iter()
+                    .filter(|t| t.state == TabState::Detached)
+                    .map(|t| t.hwnd)
+                    .collect()
+            })
+            .unwrap_or_default();
+        // Bring them back quietly: each one taking the foreground would queue foreground
+        // events that then flip the active tab back and forth after the merge.
+        for raw in detached {
+            self.reattach_tab_inner(app, raw, None, false);
+        }
+        if let Ok(windows) = win::discover::office_windows() {
+            for (hwnd, kind, _) in windows {
+                if kind == app && self.model.app_of(hwnd.0 as isize).is_none() {
+                    self.on_window_appeared(hwnd);
+                }
+            }
+        }
+        if let Some(raw) = was_active.filter(|&h| self.model.tab(h).is_some()) {
+            self.model.activate(raw);
+        }
+        self.sync_group(app);
+    }
+
     fn reattach_tab_by_hwnd(&mut self, app: AppKind, raw_hwnd: isize, insert_slot: Option<usize>) {
+        self.reattach_tab_inner(app, raw_hwnd, insert_slot, true);
+    }
+
+    /// Puts a detached tab back into the group at `insert_slot`. With `focus`, it becomes the
+    /// active tab and takes the foreground; without, the group stays as it is around it.
+    fn reattach_tab_inner(
+        &mut self,
+        app: AppKind,
+        raw_hwnd: isize,
+        insert_slot: Option<usize>,
+        focus: bool,
+    ) {
         let Some(path) = self
             .model
             .tab(raw_hwnd)
@@ -2217,7 +2287,9 @@ impl App {
                         self.model.reorder_attached(app, from_idx, to_idx);
                     }
                 }
-                self.model.activate(raw_hwnd);
+                if focus {
+                    self.model.activate(raw_hwnd);
+                }
                 if let Some(path) = &path {
                     if remove_detached_path(&mut self.persisted.detached_paths, path) {
                         if let Err(e) = state::save(&paths::state_file(), &self.persisted) {
@@ -2226,7 +2298,7 @@ impl App {
                     }
                 }
                 self.update_watched_hwnds();
-                self.sync_group(app);
+                self.sync_group_inner(app, focus);
                 if !self.sandbox_only && path.is_none() {
                     self.path_resolver.request(app, self.com_hints(app));
                 }
@@ -2262,6 +2334,7 @@ impl App {
             .and_then(|a| order.iter().position(|&idx| idx == a));
         frame.set_tabs_with_states(titles, detached, visual_active);
         frame.set_previews(previews);
+        frame.set_detached_count(detached_count(group));
         frame.redraw();
     }
 
@@ -2312,6 +2385,7 @@ impl App {
 
         frame.set_tabs_with_states(titles, detached, visual_active);
         frame.set_previews(previews);
+        frame.set_detached_count(detached_count(group));
         frame.set_group_docs(active_hwnd, all_attached.clone());
 
         if minimized_group {
@@ -2427,6 +2501,15 @@ fn rects_close(a: Rect, b: Rect, tol: i32) -> bool {
         && (a.top - b.top).abs() <= tol
         && (a.right - b.right).abs() <= tol
         && (a.bottom - b.bottom).abs() <= tol
+}
+
+/// Tabs of the group that live as standalone windows (not shown on the strip).
+fn detached_count(group: &Group) -> usize {
+    group
+        .tabs
+        .iter()
+        .filter(|t| t.state == TabState::Detached)
+        .count()
 }
 
 pub(crate) fn visual_order(group: &Group) -> Vec<usize> {

@@ -358,6 +358,11 @@ fn run_demo(app: AppKind) -> windows::core::Result<()> {
                         frame.redraw();
                     }
                 }
+                FrameMsg::MergeAll => {
+                    detached.iter_mut().for_each(|d| *d = false);
+                    frame.set_tabs_with_states(titles.clone(), detached.clone(), active);
+                    frame.redraw();
+                }
                 FrameMsg::ReorderTab { from, to } => {
                     if from < titles.len() && to < titles.len() && from != to {
                         let t = titles.remove(from);
