@@ -2269,10 +2269,31 @@ impl App {
                 source: gid,
                 target: None,
             });
+            self.keep_dragged_group_above(dragged, win::window::foreground());
         } else {
             // The button was already up: the new group simply stays where it opened.
             self.end_group_drag(dragged, None);
         }
+    }
+
+    /// The dragged group stays in front of `fg`, the foreground window, when that is another
+    /// group's document: Windows puts a window shown by a background app (the new group's)
+    /// right behind the foreground one, so the group being dragged would slide under it.
+    fn keep_dragged_group_above(&self, dragged: GroupId, fg: HWND) {
+        let Some((owner_gid, owner)) = self.find_managed_owner(fg) else {
+            return;
+        };
+        let (Some(frame), Some(doc)) = (
+            self.frames.get(&dragged).map(Frame::hwnd),
+            self.active_doc(dragged),
+        ) else {
+            return;
+        };
+        if owner_gid == dragged || win::window::higher_in_zorder(doc, owner) == doc {
+            return;
+        }
+        win::window::place_above(doc, owner);
+        win::window::place_above(frame, doc);
     }
 
     /// The dragged group's window follows the cursor (moved by the capturing strip); show
@@ -2281,6 +2302,9 @@ impl App {
         let Some(drag) = self.group_drag else {
             return;
         };
+        if drag.source != drag.group {
+            self.keep_dragged_group_above(drag.group, win::window::foreground());
+        }
         let target = self.drop_target_at(drag.group, x, y, drag.target);
         let target_gid = target.map(|(g, _)| g);
         if drag.target != target_gid {
@@ -3320,6 +3344,31 @@ mod tests {
 
         assert!(!app.doc_drag_end(g2, x, y));
         assert_eq!(app.model.groups_of(AppKind::Word), vec![g1, g2]);
+    }
+
+    /// A window shown by a background app lands right behind the foreground one: a group
+    /// torn off while another group's document is in front must still be dragged above it.
+    #[test]
+    fn a_dragged_group_rises_above_the_foreground_document_of_another_group() {
+        let mut app = App::new(true, PersistedState::default());
+        // Stand-ins for the two Office documents.
+        let doc_a = Frame::create(AppKind::Word).unwrap();
+        let doc_b = Frame::create(AppKind::Word).unwrap();
+        add(&mut app, AppKind::Word, doc_a.hwnd().0 as isize, "A - Word");
+        add(&mut app, AppKind::Word, doc_b.hwnd().0 as isize, "B - Word");
+        let g2 = app.model.split_off(doc_b.hwnd().0 as isize).unwrap();
+        app.frames.insert(g2, Frame::create(AppKind::Word).unwrap());
+        let frame = app.frames[&g2].hwnd();
+        win::window::place_behind(doc_b.hwnd(), frame);
+        win::window::place_above(doc_a.hwnd(), frame);
+
+        app.keep_dragged_group_above(g2, doc_a.hwnd());
+
+        assert_eq!(
+            win::window::higher_in_zorder(doc_b.hwnd(), doc_a.hwnd()),
+            doc_b.hwnd()
+        );
+        assert_eq!(win::window::higher_in_zorder(frame, doc_a.hwnd()), frame);
     }
 
     #[test]

@@ -258,6 +258,11 @@ impl Frame {
         };
 
         let renderer = TabStripRenderer::new(app)?;
+        crate::trace::log(format_args!(
+            "frame {:?} theme {:?}",
+            hwnd.0,
+            renderer.theme()
+        ));
         *inner.renderer.borrow_mut() = Some(renderer);
 
         // Force WM_NCCALCSIZE so the non-client frame is removed before first paint.
@@ -1494,7 +1499,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_SETTINGCHANGE => {
             if let Some(inner) = get_inner(hwnd) {
                 if let Some(renderer) = inner.renderer.borrow_mut().as_mut() {
+                    let before = renderer.theme();
                     renderer.refresh_theme();
+                    if renderer.theme() != before {
+                        crate::trace::log(format_args!(
+                            "frame {:?} theme {before:?} -> {:?} (maximized: {})",
+                            hwnd.0,
+                            renderer.theme(),
+                            unsafe { IsZoomed(hwnd).as_bool() }
+                        ));
+                    }
                 }
                 invalidate_frame(hwnd, inner.hollow_body);
             }
