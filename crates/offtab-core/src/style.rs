@@ -19,17 +19,18 @@ pub struct WindowStyles {
     pub ex_style: u32,
 }
 
-/// Only the Windows caption and resize frame go: Office draws its own minimize / maximize
-/// buttons from `WS_MINIMIZEBOX` / `WS_MAXIMIZEBOX`, so those stay and the host maps the
-/// resulting minimize / maximize of a document onto its whole tab group.
-const MANAGED_STYLE_STRIP: u32 = WS_CAPTION | WS_THICKFRAME;
+/// Only the Windows caption goes. Office draws its own minimize / maximize buttons from
+/// `WS_MINIMIZEBOX` / `WS_MAXIMIZEBOX`, and `WS_THICKFRAME` is what lets Windows resize, Snap
+/// (Win+Arrow, Snap layouts, dragging to a screen edge) and maximize the window natively; the
+/// host maps each of those onto the whole tab group.
+const MANAGED_STYLE_STRIP: u32 = WS_CAPTION;
 const MANAGED_EX_STRIP: u32 = WS_EX_APPWINDOW | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE;
 const RESTORED_STYLE_ADD: u32 =
     WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
 const RESTORED_EX_ADD: u32 = WS_EX_WINDOWEDGE | WS_EX_APPWINDOW;
 
-/// Styles for a window OffTab manages: strips the caption and resize frame. WS_POPUP,
-/// WS_SYSMENU and the minimize / maximize boxes are always kept (see the tests).
+/// Styles for a window OffTab manages: strips the Windows caption only. WS_POPUP, WS_SYSMENU,
+/// the resize frame and the minimize / maximize boxes are always kept (see the tests).
 pub fn managed(original: WindowStyles) -> WindowStyles {
     WindowStyles {
         style: original.style & !MANAGED_STYLE_STRIP,
@@ -85,10 +86,18 @@ mod tests {
     }
 
     #[test]
-    fn managed_strips_only_caption_and_resize_frame() {
+    fn managed_strips_only_the_caption() {
         let m = managed(typical_word_window());
         assert_eq!(m.style & WS_CAPTION, 0);
-        assert_eq!(m.style & WS_THICKFRAME, 0);
+        assert_eq!(m.style, typical_word_window().style & !WS_CAPTION);
+    }
+
+    #[test]
+    fn managed_keeps_the_resize_frame() {
+        // Windows only resizes, Snaps (Win+Arrow, Snap layouts, screen edges) and maximizes
+        // windows that have it; the host maps all of that onto the whole tab group.
+        let m = managed(typical_word_window());
+        assert_ne!(m.style & WS_THICKFRAME, 0);
     }
 
     #[test]

@@ -52,6 +52,11 @@ pub struct App {
     connected_clients: BTreeSet<(u32, AppKind)>,
     ever_had_ipc_client: bool,
     last_moved_fix: BTreeMap<isize, (Rect, Instant)>,
+    /// The active document the user is dragging / resizing by its own title bar or edges (seen
+    /// in its move / size loop), until its `MoveSizeEnd` is handled.
+    doc_dragging: Option<isize>,
+    /// Last time the group was fitted to a Snap zone of a document: (doc, zone, when).
+    last_zone_fill: Option<(isize, Rect, Instant)>,
     last_minimized: BTreeMap<AppKind, MinimizeGuard>,
     taskbar_owner: BTreeMap<AppKind, isize>,
     taskbar_hidden: BTreeSet<isize>,
@@ -106,6 +111,8 @@ impl App {
             connected_clients: BTreeSet::new(),
             ever_had_ipc_client: false,
             last_moved_fix: BTreeMap::new(),
+            doc_dragging: None,
+            last_zone_fill: None,
             last_minimized: BTreeMap::new(),
             taskbar_owner: BTreeMap::new(),
             taskbar_hidden: BTreeSet::new(),
@@ -586,7 +593,8 @@ impl App {
         // Show the next tab FIRST: restoring the recycled window's styles and saving
         // state.json below waits on Office (busy closing), and until the next tab is up the
         // app behind shows through the hollow frame (~100ms when closing a Word tab).
-        let group_left = self.model.group(app).is_some() && self.model.attached(app).next().is_some();
+        let group_left =
+            self.model.group(app).is_some() && self.model.attached(app).next().is_some();
         if group_left {
             self.sync_group(app);
         }
@@ -918,7 +926,9 @@ impl App {
             // Office's own maximize button, a double-click on its title bar or Win+Up
             // maximized the document itself (it would cover the strip): undo that and
             // maximize / restore the whole group instead, exactly like the strip's button.
-            crate::trace::log(format_args!("doc 0x{raw:x} maximized by Office -> group toggle"));
+            crate::trace::log(format_args!(
+                "doc 0x{raw:x} maximized by Office -> group toggle"
+            ));
             win::window::show_normal(hwnd);
             self.last_moved_fix.remove(&raw);
             self.handle(app, FrameMsg::ToggleMaximize);
@@ -939,6 +949,9 @@ impl App {
         if rects_close(actual, expected, 2) {
             return;
         }
+        if self.follow_user_moved_doc(app, hwnd, actual) {
+            return;
+        }
         let now = Instant::now();
         if let Some((prev_rect, prev_at)) = self.last_moved_fix.get(&raw) {
             if *prev_rect == expected && now.duration_since(*prev_at) < Duration::from_millis(250) {
@@ -949,12 +962,71 @@ impl App {
         win::window::set_rect_async(hwnd, expected);
     }
 
+    /// The user (by the document's own title bar or edges) or Windows Snap moved the active
+    /// document to `actual`: move the group with it instead of snapping it back. Returns `false`
+    /// when this is neither, so the caller puts the document back below the strip.
+    fn follow_user_moved_doc(&mut self, app: AppKind, hwnd: HWND, actual: Rect) -> bool {
+        let raw = hwnd.0 as isize;
+        let arranged = win::window::is_arranged(hwnd);
+        let in_loop = win::window::is_in_move_size(hwnd);
+        if in_loop {
+            self.doc_dragging = Some(raw);
+        }
+        let Some(frame) = self.frames.get(&app) else {
+            return false;
+        };
+        if in_loop || (self.doc_dragging == Some(raw) && !arranged) {
+            // Dragging or resizing the document: the strip rides right above it. Even a
+            // snapped document resized along its shared edge stays put, strip included.
+            frame.move_group_to(frame.group_rect_around_document(actual), true);
+            return true;
+        }
+        if arranged {
+            // Snapped into a zone: the whole group fills that zone, document below the strip.
+            // The window rect includes invisible resize borders; the zone is the visible bounds.
+            // Guard against Windows re-asserting the zone over and over.
+            let zone = win::window::extended_frame_bounds(hwnd).unwrap_or(actual);
+            let now = Instant::now();
+            if self.last_zone_fill.is_some_and(|(h, z, at)| {
+                h == raw && z == zone && now.duration_since(at) < Duration::from_millis(1000)
+            }) {
+                return false;
+            }
+            crate::trace::log(format_args!(
+                "doc 0x{raw:x} snapped -> group fills {zone:?}"
+            ));
+            self.last_zone_fill = Some((raw, zone, now));
+            frame.move_group_to(zone, false);
+            return true;
+        }
+        false
+    }
+
     fn on_move_size_end(&mut self, hwnd: HWND) {
         let raw = hwnd.0 as isize;
         let Some(app) = self.model.app_of(raw) else {
             return;
         };
         if app == AppKind::PowerPoint && self.ppt_slideshow_suspended {
+            return;
+        }
+        if self.doc_dragging == Some(raw) {
+            // The user let go of the document: settle the group on its final rect (or on the
+            // Snap zone it was dropped into) and re-fit the cloaked tabs.
+            self.doc_dragging = None;
+            if let (Some(frame), Some(actual)) =
+                (self.frames.get(&app), win::window::get_rect(hwnd))
+            {
+                if !win::window::is_iconic(hwnd) && !win::window::is_zoomed(hwnd) {
+                    if win::window::is_arranged(hwnd) {
+                        let zone = win::window::extended_frame_bounds(hwnd).unwrap_or(actual);
+                        self.last_zone_fill = Some((raw, zone, Instant::now()));
+                        frame.move_group_to(zone, false);
+                    } else {
+                        frame.move_group_to(frame.group_rect_around_document(actual), false);
+                    }
+                }
+            }
             return;
         }
         if !self

@@ -1,16 +1,17 @@
 use offtab_core::layout::Rect;
 use offtab_core::style::WindowStyles;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindow, GetWindowLongPtrW,
-    GetWindowPlacement, GetWindowRect, GetWindowTextW, IsIconic, IsWindow, IsWindowVisible,
-    IsZoomed, PostMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    ShowWindowAsync, GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT, GW_OWNER, HWND_TOP,
-    SC_MINIMIZE, SHOW_WINDOW_CMD, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_HIDEWINDOW,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_MAXIMIZE, SW_RESTORE, SW_SHOW,
-    SW_SHOWNA, SW_SHOWNORMAL, WINDOWPLACEMENT, WM_CLOSE, WM_SYSCOMMAND, WS_EX_TOOLWINDOW,
-    WS_EX_TRANSPARENT,
+    GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetWindow,
+    GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+    IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync, GA_ROOTOWNER, GUITHREADINFO,
+    GUI_INMOVESIZE, GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT, GW_OWNER, HWND_TOP, SC_MINIMIZE,
+    SHOW_WINDOW_CMD, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNA,
+    SW_SHOWNORMAL, WINDOWPLACEMENT, WM_CLOSE, WM_SYSCOMMAND, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 
 /// The window directly below `hwnd` in the z-order (null at the bottom).
@@ -54,6 +55,71 @@ pub fn is_iconic(hwnd: HWND) -> bool {
 pub fn is_zoomed(hwnd: HWND) -> bool {
     // SAFETY: read-only maximized state query.
     unsafe { IsZoomed(hwnd).as_bool() }
+}
+
+/// True while `hwnd` is in its own modal move / resize loop (the user dragging its title bar
+/// or one of its edges), read from the owning thread's GUI state so it works cross-process.
+pub fn is_in_move_size(hwnd: HWND) -> bool {
+    // SAFETY: read-only thread lookup on a (possibly stale) handle; 0 means no such window.
+    let tid = unsafe { GetWindowThreadProcessId(hwnd, None) };
+    if tid == 0 {
+        return false;
+    }
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `info` is a valid, correctly sized out-structure for this call.
+    if unsafe { GetGUIThreadInfo(tid, &mut info) }.is_err() {
+        return false;
+    }
+    (info.flags.0 & GUI_INMOVESIZE.0) != 0 && info.hwndMoveSize == hwnd
+}
+
+/// The visible bounds DWM gives `hwnd` (its window rect minus the invisible resize borders).
+/// For a snapped window this is exactly the Snap zone.
+pub fn extended_frame_bounds(hwnd: HWND) -> Option<Rect> {
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+    let mut rc = RECT::default();
+    // SAFETY: `rc` is a valid out-buffer of exactly the size passed.
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut rc as *mut RECT as *mut _,
+            std::mem::size_of::<RECT>() as u32,
+        )
+    }
+    .ok()?;
+    let r = Rect {
+        left: rc.left,
+        top: rc.top,
+        right: rc.right,
+        bottom: rc.bottom,
+    };
+    (r.width() > 0 && r.height() > 0).then_some(r)
+}
+
+/// True when Windows Snap arranged `hwnd` into a zone (Win+Arrow, Snap layouts, dragging to a
+/// screen edge). `IsWindowArranged` only exists on newer Windows, so it is looked up at run
+/// time: linking it directly would stop the host from starting where it is missing.
+pub fn is_arranged(hwnd: HWND) -> bool {
+    type IsWindowArrangedFn = unsafe extern "system" fn(HWND) -> windows::core::BOOL;
+    static FUNC: std::sync::OnceLock<Option<IsWindowArrangedFn>> = std::sync::OnceLock::new();
+    let func = FUNC.get_or_init(|| {
+        // SAFETY: user32 is always loaded in a GUI process; the export, when present, has
+        // exactly the `IsWindowArranged(HWND) -> BOOL` signature.
+        unsafe {
+            let user32 = GetModuleHandleW(windows::core::w!("user32.dll")).ok()?;
+            let p = GetProcAddress(user32, windows::core::s!("IsWindowArranged"))?;
+            Some(std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                IsWindowArrangedFn,
+            >(p))
+        }
+    });
+    // SAFETY: read-only query on a (possibly stale) handle.
+    func.is_some_and(|f| unsafe { f(hwnd) }.as_bool())
 }
 
 /// Current foreground window (may be null).

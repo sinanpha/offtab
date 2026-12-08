@@ -126,6 +126,19 @@ pub fn document_rect_with_border(group: Rect, dpi: u32, border_px: i32) -> Rect 
     }
 }
 
+/// The group rect whose `document_rect_with_border` is exactly `doc`: the strip sits right
+/// above the document and the border wraps its other three sides. Used when the user moves or
+/// resizes the Office document itself, so the tab strip follows it.
+pub fn group_rect_around_document(doc: Rect, dpi: u32, border_px: i32) -> Rect {
+    let b = border_px.max(0);
+    Rect {
+        left: doc.left - b,
+        top: doc.top - scale(STRIP_HEIGHT_DIP, dpi),
+        right: doc.right + b,
+        bottom: doc.bottom + b,
+    }
+}
+
 /// Computes full horizontal strip geometry including optional `<` / `>` scroll buttons
 /// when tabs overflow `strip_w - 4 * BUTTON_W_DIP`.
 pub fn strip_layout(strip_w: i32, tab_count: usize, dpi: u32, scroll_x: i32) -> StripLayout {
@@ -464,6 +477,30 @@ mod tests {
                 top: 84,
                 right: 1095,
                 bottom: 745,
+            }
+        );
+    }
+
+    #[test]
+    fn group_rect_around_document_inverts_document_rect_with_border() {
+        let doc = Rect {
+            left: 10,
+            top: 124,
+            right: 2870,
+            bottom: 1626,
+        };
+        for (dpi, border) in [(96, 5), (192, 10), (144, 0)] {
+            let g = group_rect_around_document(doc, dpi, border);
+            assert_eq!(document_rect_with_border(g, dpi, border), doc);
+        }
+        // Measured on the 200% machine: strip 68 px, border 10 px.
+        assert_eq!(
+            group_rect_around_document(doc, 192, 10),
+            Rect {
+                left: 0,
+                top: 56,
+                right: 2880,
+                bottom: 1636,
             }
         );
     }

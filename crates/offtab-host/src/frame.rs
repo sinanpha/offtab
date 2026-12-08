@@ -22,21 +22,21 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    GetAncestor, GetClassNameW, GetClientRect, GetCursorPos, SendMessageW, WindowFromPoint,
-    GA_ROOT, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, KillTimer,
-    LoadCursorW, RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, TrackPopupMenu, CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA,
+    GetAncestor, GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow,
+    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, RegisterClassExW, SendMessageW,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu,
+    WindowFromPoint, CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GA_ROOT, GWLP_USERDATA,
     HTCAPTION, HTCLOSE, HTMAXBUTTON, HTMINBUTTON, IDC_ARROW, MA_NOACTIVATE, MF_STRING,
     NCCALCSIZE_PARAMS, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED, SWP_ASYNCWINDOWPOS,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE,
-    SW_SHOWMAXIMIZED, SW_SHOWNA, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOWPOS,
-    WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND,
-    WM_EXITSIZEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK,
-    WM_NCLBUTTONDOWN, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE,
-    WM_SIZE, WM_TIMER, WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
+    SW_SHOWMAXIMIZED, SW_SHOWNA, SW_SHOWNOACTIVATE, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    WINDOWPOS, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY,
+    WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_PAINT,
+    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WM_WINDOWPOSCHANGED, WNDCLASSEXW,
+    WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
 };
 
 use crate::render::{TabStripRenderer, ThemeMode};
@@ -363,6 +363,44 @@ impl Frame {
             )
         };
         update_window_region(self.hwnd, &self.inner);
+    }
+
+    /// The (restored) group rect that puts the strip right above `doc` and the border around it.
+    pub fn group_rect_around_document(&self, doc: Rect) -> Rect {
+        let dpi = self.dpi();
+        let border = if self.inner.hollow_body {
+            layout::scale(layout::FRAME_BORDER_DIP, dpi)
+        } else {
+            0
+        };
+        layout::group_rect_around_document(doc, dpi, border)
+    }
+
+    /// Moves the whole group to `group` (un-maximizing it first) because the user or Windows
+    /// Snap moved the Office document itself. With `keep_doc` the document is left exactly where
+    /// it is: it is mid-drag in its own move / size loop, and repositioning it would fight the
+    /// user. Otherwise the document (and the cloaked tabs) are fitted below the strip.
+    pub fn move_group_to(&self, group: Rect, keep_doc: bool) {
+        self.inner.view.borrow_mut().suppress_doc_sync = true;
+        // SAFETY: live frame handle; SW_SHOWNOACTIVATE restores a maximized frame in place
+        // without activating it (the Office document keeps focus).
+        if unsafe { IsZoomed(self.hwnd).as_bool() } {
+            let _ = unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
+        }
+        self.set_geometry(group);
+        let doc_rect = self.document_rect();
+        {
+            let mut v = self.inner.view.borrow_mut();
+            v.suppress_doc_sync = false;
+            if keep_doc {
+                // The document already sits there: keep a later plain sync from moving it.
+                v.last_doc_rect = v.active_doc.zip(doc_rect).map(|(d, r)| (d.0 as isize, r));
+            }
+        }
+        if !keep_doc {
+            sync_active_doc_for(self.hwnd, &self.inner, None, true);
+        }
+        invalidate_frame(self.hwnd, self.inner.hollow_body);
     }
 
     pub fn set_tabs_with_states(
@@ -1387,9 +1425,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             // held while no button is down, its button-up was lost; drop it now so the next
             // click over another frame (all frames share this thread) is not routed here.
             const MK_ANY_BUTTON: usize = 0x0001 | 0x0002 | 0x0010; // MK_LBUTTON | MK_RBUTTON | MK_MBUTTON
-            if wparam.0 & MK_ANY_BUTTON == 0
-                && unsafe { GetCapture() } == hwnd
-            {
+            if wparam.0 & MK_ANY_BUTTON == 0 && unsafe { GetCapture() } == hwnd {
                 crate::trace::log(format_args!("stale capture released on {:?}", hwnd.0));
                 // SAFETY: releases a capture this thread holds; WM_CAPTURECHANGED resets state.
                 let _ = unsafe { ReleaseCapture() };
