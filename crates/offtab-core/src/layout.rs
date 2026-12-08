@@ -139,6 +139,52 @@ pub fn group_rect_around_document(doc: Rect, dpi: u32, border_px: i32) -> Rect {
     }
 }
 
+/// Invisible resize borders Windows keeps around a window with `WS_THICKFRAME`: how far the
+/// window rect reaches past what is drawn (DWM's extended frame bounds) on each side.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Insets {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+/// Largest invisible border believed: anything wider is a bogus reading (off-screen, mid-move).
+const MAX_INSET_PX: i32 = 48;
+
+/// The insets between a window rect and its visible bounds, or `None` when the visible
+/// bounds are not inside the window rect or a side exceeds `MAX_INSET_PX`.
+pub fn insets_between(window: Rect, visible: Rect) -> Option<Insets> {
+    let i = Insets {
+        left: visible.left - window.left,
+        top: visible.top - window.top,
+        right: window.right - visible.right,
+        bottom: window.bottom - visible.bottom,
+    };
+    let ok = |v: i32| (0..=MAX_INSET_PX).contains(&v);
+    (ok(i.left) && ok(i.top) && ok(i.right) && ok(i.bottom)).then_some(i)
+}
+
+/// The window rect whose visible bounds are `visible`.
+pub fn expand_by(visible: Rect, i: Insets) -> Rect {
+    Rect {
+        left: visible.left - i.left,
+        top: visible.top - i.top,
+        right: visible.right + i.right,
+        bottom: visible.bottom + i.bottom,
+    }
+}
+
+/// The visible bounds of a window whose window rect is `window`.
+pub fn shrink_by(window: Rect, i: Insets) -> Rect {
+    Rect {
+        left: window.left + i.left,
+        top: window.top + i.top,
+        right: window.right - i.right,
+        bottom: window.bottom - i.bottom,
+    }
+}
+
 /// Computes full horizontal strip geometry including optional `<` / `>` scroll buttons
 /// when tabs overflow `strip_w - 4 * BUTTON_W_DIP`.
 pub fn strip_layout(strip_w: i32, tab_count: usize, dpi: u32, scroll_x: i32) -> StripLayout {
@@ -418,6 +464,55 @@ pub fn detached_window_rect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn r(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+        Rect {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn insets_between_measures_office_resize_borders() {
+        // Measured on Excel at 200%: 11 px invisible border left, right and bottom, none on top.
+        let i = insets_between(r(0, 124, 2880, 1704), r(11, 124, 2869, 1693));
+        assert_eq!(
+            i,
+            Some(Insets {
+                left: 11,
+                top: 0,
+                right: 11,
+                bottom: 11
+            })
+        );
+    }
+
+    #[test]
+    fn insets_between_rejects_bogus_readings() {
+        // Visible bounds outside the window rect.
+        assert_eq!(insets_between(r(0, 0, 100, 100), r(-5, 0, 100, 100)), None);
+        // Far too wide to be a resize border.
+        assert_eq!(
+            insets_between(r(0, 0, 1000, 1000), r(200, 0, 800, 1000)),
+            None
+        );
+    }
+
+    #[test]
+    fn expand_and_shrink_are_inverse() {
+        let i = Insets {
+            left: 11,
+            top: 0,
+            right: 11,
+            bottom: 11,
+        };
+        let visible = r(0, 124, 2880, 1704);
+        let window = expand_by(visible, i);
+        assert_eq!(window, r(-11, 124, 2891, 1715));
+        assert_eq!(shrink_by(window, i), visible);
+    }
 
     #[test]
     fn document_rect_sits_under_the_strip() {

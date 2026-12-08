@@ -127,6 +127,50 @@ pub fn extended_frame_bounds(hwnd: HWND) -> Option<Rect> {
     (r.width() > 0 && r.height() > 0).then_some(r)
 }
 
+/// The invisible resize borders around `hwnd` (Office keeps `WS_THICKFRAME`, so Windows adds
+/// ~11 px at 200% left, right and bottom). Measured while the window is shown and normal;
+/// otherwise (minimized, hidden, maximized) the last measurement for that window is reused,
+/// or none at all. Kept per window because Word and Excel may differ, and DPI changes it.
+pub fn invisible_insets(hwnd: HWND) -> offtab_core::layout::Insets {
+    use offtab_core::layout::{insets_between, Insets};
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<HashMap<isize, Insets>>> = Mutex::new(None);
+    let raw = hwnd.0 as isize;
+    let measurable = is_visible(hwnd) && !is_iconic(hwnd) && !is_zoomed(hwnd);
+    let measured = if measurable {
+        get_rect(hwnd)
+            .zip(extended_frame_bounds(hwnd))
+            .and_then(|(w, v)| insets_between(w, v))
+    } else {
+        None
+    };
+    let Ok(mut guard) = CACHE.lock() else {
+        return measured.unwrap_or_default();
+    };
+    let cache = guard.get_or_insert_with(HashMap::new);
+    match measured {
+        Some(i) => {
+            if cache.len() > 256 {
+                cache.clear();
+            }
+            cache.insert(raw, i);
+            i
+        }
+        None => cache.get(&raw).copied().unwrap_or_default(),
+    }
+}
+
+/// The window rect that makes `hwnd` *look* exactly like `visible` on screen.
+pub fn doc_window_rect(hwnd: HWND, visible: Rect) -> Rect {
+    offtab_core::layout::expand_by(visible, invisible_insets(hwnd))
+}
+
+/// What the user sees of `hwnd`: its window rect without the invisible resize borders.
+pub fn visible_rect(hwnd: HWND) -> Option<Rect> {
+    get_rect(hwnd).map(|w| offtab_core::layout::shrink_by(w, invisible_insets(hwnd)))
+}
+
 /// True when Windows Snap arranged `hwnd` into a zone (Win+Arrow, Snap layouts, dragging to a
 /// screen edge). `IsWindowArranged` only exists on newer Windows, so it is looked up at run
 /// time: linking it directly would stop the host from starting where it is missing.

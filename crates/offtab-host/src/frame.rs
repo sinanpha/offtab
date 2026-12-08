@@ -982,18 +982,20 @@ fn sync_active_doc_for(
         }
         view.last_doc_rect = Some((doc_raw, doc_rect));
     }
+    // `doc_rect` is what the user should see; the window itself also spans Office's
+    // invisible resize borders around it.
+    let win_rect = crate::win::window::doc_window_rect(doc, doc_rect);
     // Asynchronous cross-process move/resize (SWP_ASYNCWINDOWPOS | SWP_NOZORDER) keeps
     // the tab strip silky smooth during drag/resize without stalling on Office's UI thread.
-    // Inactive attached tabs are already `SW_HIDE`, so only `active_doc` needs positioning.
     // SAFETY: live Office window handle; no SetParent/owner/AttachThreadInput.
     let _ = unsafe {
         SetWindowPos(
             doc,
             None,
-            doc_rect.left,
-            doc_rect.top,
-            doc_rect.width().max(1),
-            doc_rect.height().max(1),
+            win_rect.left,
+            win_rect.top,
+            win_rect.width().max(1),
+            win_rect.height().max(1),
             SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
         )
     };
@@ -1012,7 +1014,7 @@ fn sync_active_doc_for(
         }
     };
     for h in cloaked_docs {
-        crate::win::window::set_rect_async(h, doc_rect);
+        crate::win::window::set_rect_async(h, crate::win::window::doc_window_rect(h, doc_rect));
     }
 }
 
@@ -1315,7 +1317,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                                     let dr =
                                         layout::document_rect_with_border(frame_rect, dpi, border);
                                     let vis = unsafe { IsWindowVisible(doc).as_bool() };
-                                    crate::win::window::raise_and_position(doc, dr, vis, false);
+                                    let wr = crate::win::window::doc_window_rect(doc, dr);
+                                    crate::win::window::raise_and_position(doc, wr, vis, false);
                                     let _ = unsafe { SetForegroundWindow(doc) };
                                     crate::win::window::place_behind(hwnd, doc);
                                 }

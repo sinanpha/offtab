@@ -69,8 +69,9 @@ pub fn adopt(
 
     // 4. Shell mode: the Office window keeps every style it has (caption, resize frame,
     //    minimize / maximize boxes, ex-styles); OffTab only positions it below the strip.
+    // The rect is what the user should see; the invisible resize borders go around it.
     if is_valid_doc_rect(doc_rect) {
-        set_rect(hwnd, doc_rect);
+        set_rect(hwnd, crate::win::window::doc_window_rect(hwnd, doc_rect));
     }
 
     if register_taskbar {
@@ -253,6 +254,7 @@ pub fn activate_tab(hwnd: HWND, doc_rect: Rect) {
     if is_iconic(hwnd) {
         show_restore(hwnd);
     }
+    let doc_rect = crate::win::window::doc_window_rect(hwnd, doc_rect);
     let vis = is_visible(hwnd);
     let pos_ok = get_rect(hwnd).is_some_and(|r| {
         (r.left - doc_rect.left).abs() <= 1
@@ -283,6 +285,7 @@ pub fn cloak_inactive_tab(hwnd: HWND, active: HWND, doc_rect: Rect) -> bool {
     if is_iconic(hwnd) {
         show_restore(hwnd);
     }
+    let doc_rect = crate::win::window::doc_window_rect(hwnd, doc_rect);
     let pos_ok = get_rect(hwnd).is_some_and(|r| {
         (r.left - doc_rect.left).abs() <= 1
             && (r.top - doc_rect.top).abs() <= 1
@@ -326,6 +329,7 @@ pub fn show_tab_behind_frame(hwnd: HWND, frame_hwnd: HWND, doc_rect: Rect) {
         show_restore(hwnd);
     }
     let was_visible = is_visible(hwnd);
+    let doc_rect = crate::win::window::doc_window_rect(hwnd, doc_rect);
     let w = doc_rect.width().max(1);
     let h = doc_rect.height().max(1);
     // SAFETY: places live Office window immediately behind `frame_hwnd` without stealing focus.

@@ -690,7 +690,8 @@ impl App {
                         if win::window::is_foreground(hwnd) && !frame.has_pending_msgs() {
                             if !win::window::is_visible(doc) {
                                 if let Some(dr) = frame.document_rect() {
-                                    win::window::show_and_place_behind_async(doc, frame.hwnd(), dr);
+                                    let wr = win::window::doc_window_rect(doc, dr);
+                                    win::window::show_and_place_behind_async(doc, frame.hwnd(), wr);
                                 }
                             } else {
                                 win::window::place_behind_async(doc, frame.hwnd());
@@ -943,7 +944,8 @@ impl App {
         let Some(expected) = frame.document_rect() else {
             return;
         };
-        let Some(actual) = win::window::get_rect(hwnd) else {
+        // Compare what the user sees: the window rect also spans invisible resize borders.
+        let Some(actual) = win::window::visible_rect(hwnd) else {
             return;
         };
         if rects_close(actual, expected, 2) {
@@ -959,12 +961,13 @@ impl App {
             }
         }
         self.last_moved_fix.insert(raw, (expected, now));
-        win::window::set_rect_async(hwnd, expected);
+        win::window::set_rect_async(hwnd, win::window::doc_window_rect(hwnd, expected));
     }
 
     /// The user (by the document's own title bar or edges) or Windows Snap moved the active
-    /// document to `actual`: move the group with it instead of snapping it back. Returns `false`
-    /// when this is neither, so the caller puts the document back below the strip.
+    /// document to `actual` (its visible bounds): move the group with it instead of snapping it
+    /// back. Returns `false` when this is neither, so the caller puts the document back below
+    /// the strip.
     fn follow_user_moved_doc(&mut self, app: AppKind, hwnd: HWND, actual: Rect) -> bool {
         let raw = hwnd.0 as isize;
         let arranged = win::window::is_arranged(hwnd);
@@ -1015,7 +1018,7 @@ impl App {
             // Snap zone it was dropped into) and re-fit the cloaked tabs.
             self.doc_dragging = None;
             if let (Some(frame), Some(actual)) =
-                (self.frames.get(&app), win::window::get_rect(hwnd))
+                (self.frames.get(&app), win::window::visible_rect(hwnd))
             {
                 if !win::window::is_iconic(hwnd) && !win::window::is_zoomed(hwnd) {
                     if win::window::is_arranged(hwnd) {
