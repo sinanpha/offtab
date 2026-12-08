@@ -8,7 +8,7 @@ use offtab_core::state::{self, Orphan, PersistedState};
 use offtab_core::style::{self, WindowStyles};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
-    SetWindowPos, HWND_TOP, SWP_FRAMECHANGED, SWP_NOACTIVATE, WS_MAXIMIZE, WS_VISIBLE,
+    SetWindowPos, SWP_NOACTIVATE, WS_MAXIMIZE, WS_VISIBLE,
 };
 
 use crate::cloak;
@@ -124,55 +124,6 @@ pub fn release(tab: &Tab, state: &mut PersistedState) {
     state.orphans.retain(|o| o.hwnd != tab.hwnd);
     if let Err(e) = state::save(&paths::state_file(), state) {
         eprintln!("không lưu được trạng thái sau khi nhả cửa sổ ({e})");
-    }
-}
-
-/// Releases an adopted Office document window into a standalone floating window at `rect`
-/// (Chrome-style tear-off detach). Strips `WS_MAXIMIZE` and `WS_EX_TOOLWINDOW` and registers
-/// it on the taskbar so it immediately gets its own dock/taskbar/Alt+Tab preview.
-/// When `activate` is `false`, uses `SWP_NOACTIVATE` so `Frame` keeps `SetCapture` unbroken
-/// while dragging the detached window live under the cursor.
-pub fn release_at(tab: &Tab, rect: Rect, activate: bool, state: &mut PersistedState) {
-    let hwnd = HWND(tab.hwnd as *mut c_void);
-    if is_window(hwnd) {
-        set_managed_mark(hwnd, false);
-        cloak::uncloak_if_cloaked(hwnd);
-        if is_iconic(hwnd) {
-            show_restore(hwnd);
-        }
-        let was_visible = is_visible(hwnd);
-        let floating = WindowStyles {
-            style: tab.original.style & !WS_MAXIMIZE.0,
-            ex_style: tab.original.ex_style & !style::WS_EX_TOOLWINDOW,
-        };
-        set_styles(hwnd, floating);
-        let w = rect.width().max(200);
-        let h = rect.height().max(150);
-        // SAFETY: positions a live standalone Office window at `HWND_TOP`; if hidden,
-        // `show_window_na` below reveals it with `WM_SHOWWINDOW(TRUE, 0)`.
-        let _ = unsafe {
-            SetWindowPos(
-                hwnd,
-                Some(HWND_TOP),
-                rect.left,
-                rect.top,
-                w,
-                h,
-                SWP_FRAMECHANGED | SWP_NOACTIVATE,
-            )
-        };
-        if !was_visible {
-            show_window_na(hwnd);
-        }
-        taskbar_set_tab(hwnd, true);
-        if activate {
-            set_foreground(hwnd);
-        }
-    }
-
-    state.orphans.retain(|o| o.hwnd != tab.hwnd);
-    if let Err(e) = state::save(&paths::state_file(), state) {
-        eprintln!("không lưu được trạng thái sau khi tách cửa sổ ({e})");
     }
 }
 

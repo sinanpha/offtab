@@ -78,12 +78,19 @@ pub enum FrameMsg {
         screen_x: i32,
         screen_y: i32,
     },
+    /// The cursor moved while a torn-off group follows it (screen coordinates).
+    TearOffMoved {
+        screen_x: i32,
+        screen_y: i32,
+    },
+    /// The torn-off group was let go at this screen point (or the drag was cut short).
     EndTearOff {
-        hwnd: isize,
-        reattach_at: Option<usize>,
+        screen_x: i32,
+        screen_y: i32,
     },
 }
 
+/// A group frame following the cursor (a torn-off tab's new group, or this group itself).
 #[derive(Clone, Copy, Debug)]
 struct TearOffDrag {
     hwnd: HWND,
@@ -532,14 +539,11 @@ impl Frame {
         self.inner.view.borrow().drag_tab.is_some()
     }
 
-    pub fn active_doc(&self) -> Option<HWND> {
-        self.inner.view.borrow().active_doc
-    }
-
-    /// Hands a newly torn-off floating Office window to the active mouse-capture drag loop.
-    /// Returns `false` if the user already released the mouse button before `App` processed
-    /// `BeginTearOff`, signaling `App` to finalize & foreground the detached window immediately.
-    pub fn attach_tear_off_drag(&self, hwnd: HWND, grab_x: i32, grab_y: i32) -> bool {
+    /// Makes the group frame `frame_to_move` follow the cursor for the rest of this strip's
+    /// tab drag, `(grab_x, grab_y)` from its window's top-left corner. Returns `false` if the
+    /// user already released the mouse button before `App` processed `BeginTearOff`.
+    pub fn attach_tear_off_drag(&self, frame_to_move: HWND, grab_x: i32, grab_y: i32) -> bool {
+        let hwnd = frame_to_move;
         let mut v = self.inner.view.borrow_mut();
         if let Some(ref mut drag) = v.drag_tab {
             drag.tear_off = Some(TearOffDrag {
@@ -569,34 +573,10 @@ impl Frame {
         }
     }
 
-    /// If screen point `(screen_x, screen_y)` lies over this frame's tab strip drop zone
-    /// (and the frame is open/not minimized), returns the insertion slot `0..=tab_count`.
-    pub fn strip_drop_slot(&self, screen_x: i32, screen_y: i32) -> Option<usize> {
-        if self.is_minimized_group() {
-            return None;
-        }
-        let r = client_rect_screen(self.hwnd)?;
-        if !is_valid_frame_rect(r) {
-            return None;
-        }
-        let dpi = window_dpi(self.hwnd);
-        let top_pad = layout::scale(16, dpi);
-        let bot_y = r.top + layout::scale(layout::STRIP_HEIGHT_DIP + 20, dpi);
-        if screen_x < r.left
-            || screen_x >= r.right
-            || screen_y < r.top - top_pad
-            || screen_y > bot_y
-        {
-            return None;
-        }
+    /// Tab count and horizontal scroll offset of the strip (to find drop slots on it).
+    pub fn strip_metrics(&self) -> (usize, i32) {
         let v = self.inner.view.borrow();
-        Some(layout::drop_insert_slot(
-            r.width(),
-            v.titles.len(),
-            dpi,
-            v.scroll_x,
-            screen_x - r.left,
-        ))
+        (v.titles.len(), v.scroll_x)
     }
 }
 
@@ -893,6 +873,20 @@ fn client_size(hwnd: HWND) -> (i32, i32) {
 /// Screen-space bounds of the frame's client area. Because `WM_NCCALCSIZE` makes the
 /// client area cover the entire window when normal and `mi.rcWork` when maximized, this
 /// is exact in both states (avoiding Windows' 8px hidden maximized border inflation).
+/// The cursor's screen position, or client point `(x, y)` of `hwnd` mapped to the screen
+/// when the cursor position cannot be read.
+fn cursor_screen(hwnd: HWND, x: i32, y: i32) -> (i32, i32) {
+    let mut pt = POINT { x, y };
+    // SAFETY: plain cursor query; the fallback maps a point of this live window.
+    unsafe {
+        if GetCursorPos(&mut pt).is_err() {
+            pt = POINT { x, y };
+            let _ = ClientToScreen(hwnd, &mut pt);
+        }
+    }
+    (pt.x, pt.y)
+}
+
 pub(crate) fn client_rect_screen(hwnd: HWND) -> Option<Rect> {
     let mut rc = RECT::default();
     // SAFETY: valid out-pointer for this live frame handle.
@@ -1611,37 +1605,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     let mut view = inner.view.borrow_mut();
                     if let Some(mut drag) = view.drag_tab {
                         if let Some(to) = drag.tear_off {
-                            let mut pt = POINT { x, y };
-                            let screen = if unsafe { GetCursorPos(&mut pt).is_ok() } {
-                                (pt.x, pt.y)
-                            } else {
-                                let _ = unsafe { ClientToScreen(hwnd, &mut pt) };
-                                (pt.x, pt.y)
-                            };
-                            crate::win::window::move_top_async(
-                                to.hwnd,
-                                screen.0 - to.grab_x,
-                                screen.1 - to.grab_y,
-                            );
-                            let in_strip = x >= 0
-                                && x < w
-                                && y >= -layout::scale(16, dpi)
-                                && y <= layout::scale(layout::STRIP_HEIGHT_DIP + 20, dpi);
-                            let next_slot = if in_strip {
-                                Some(layout::drop_insert_slot(
-                                    w,
-                                    view.titles.len(),
-                                    dpi,
-                                    view.scroll_x,
-                                    x,
-                                ))
-                            } else {
-                                None
-                            };
-                            if view.drop_indicator != next_slot {
-                                view.drop_indicator = next_slot;
-                                should_redraw = true;
+                            let (sx, sy) = cursor_screen(hwnd, x, y);
+                            crate::win::window::move_async(to.hwnd, sx - to.grab_x, sy - to.grab_y);
+                            // One pending notification is enough: App reads the latest point.
+                            let mut queue = inner.queue.borrow_mut();
+                            if matches!(queue.back(), Some(FrameMsg::TearOffMoved { .. })) {
+                                queue.pop_back();
                             }
+                            queue.push_back(FrameMsg::TearOffMoved {
+                                screen_x: sx,
+                                screen_y: sy,
+                            });
                         } else if !drag.tear_off_requested {
                             if layout::is_tear_off_y(y, dpi) {
                                 drag.tear_off_requested = true;
@@ -1650,13 +1624,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                                 view.slide.set(drag.index, 0.0);
                                 view.raised = None;
                                 should_redraw = true;
-                                let mut pt = POINT { x, y };
-                                let screen = if unsafe { GetCursorPos(&mut pt).is_ok() } {
-                                    (pt.x, pt.y)
-                                } else {
-                                    let _ = unsafe { ClientToScreen(hwnd, &mut pt) };
-                                    (pt.x, pt.y)
-                                };
+                                let screen = cursor_screen(hwnd, x, y);
                                 inner.queue.borrow_mut().push_back(FrameMsg::BeginTearOff {
                                     index: drag.index,
                                     screen_x: screen.0,
@@ -1991,7 +1959,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         inner.queue.borrow_mut().push_back(FrameMsg::SelectTab(i));
                         let can_drag = {
                             let mut v = inner.view.borrow_mut();
-                            if tab_count >= 2 {
+                            // Even a lone tab drags: pulled off the strip, it moves its window.
+                            if tab_count >= 1 {
                                 let sl = layout::strip_layout(w, tab_count, dpi, scroll_x);
                                 let tab_x0 = sl.tabs_left + i as i32 * sl.tab_w - sl.scroll_x
                                     + v.slide.offset_px(i);
@@ -2091,29 +2060,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     let _ = unsafe { ReleaseCapture() };
                 }
                 if let Some(drag) = drag {
-                    if let Some(to) = drag.tear_off {
+                    if drag.tear_off.is_some() {
                         let (x, y) = lparam_xy(lparam);
-                        let (w, _) = client_size(hwnd);
-                        let dpi = window_dpi(hwnd);
-                        let in_strip = x >= 0
-                            && x < w
-                            && y >= -layout::scale(16, dpi)
-                            && y <= layout::scale(layout::STRIP_HEIGHT_DIP + 20, dpi);
-                        let reattach_at = if in_strip {
-                            let v = inner.view.borrow();
-                            Some(layout::drop_insert_slot(
-                                w,
-                                v.titles.len(),
-                                dpi,
-                                v.scroll_x,
-                                x,
-                            ))
-                        } else {
-                            None
-                        };
+                        let (sx, sy) = cursor_screen(hwnd, x, y);
                         inner.queue.borrow_mut().push_back(FrameMsg::EndTearOff {
-                            hwnd: to.hwnd.0 as isize,
-                            reattach_at,
+                            screen_x: sx,
+                            screen_y: sy,
                         });
                     } else if !drag.tear_off_requested {
                         inner.queue.borrow_mut().push_back(FrameMsg::FinishTabDrag);
@@ -2165,10 +2117,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     }
                     (tear_off, had_drop || had_hover)
                 };
-                if let Some(to) = aborted_tear_off {
+                if aborted_tear_off.is_some() {
+                    // Capture lost mid-drag: the group stays where the cursor left it.
+                    let (sx, sy) = cursor_screen(hwnd, 0, 0);
                     inner.queue.borrow_mut().push_back(FrameMsg::EndTearOff {
-                        hwnd: to.hwnd.0 as isize,
-                        reattach_at: None,
+                        screen_x: sx,
+                        screen_y: sy,
                     });
                 }
                 if need_redraw {

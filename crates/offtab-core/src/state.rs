@@ -1,7 +1,7 @@
 //! Persisted host state: window geometry, detached documents and the orphan record that
 //! lets a crashed host's successor put stripped windows back.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -26,11 +26,10 @@ pub struct GroupGeometry {
     pub maximized: bool,
 }
 
-/// `BTreeMap`/`BTreeSet` keep the JSON stable between writes.
+/// `BTreeMap` keeps the JSON stable between writes.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct PersistedState {
     pub groups: BTreeMap<AppKind, GroupGeometry>,
-    pub detached_paths: BTreeSet<String>,
     pub orphans: Vec<Orphan>,
 }
 
@@ -163,9 +162,6 @@ mod tests {
                 maximized: false,
             },
         );
-        s.detached_paths.insert(r"C:\docs\a.docx".to_string());
-        s.detached_paths
-            .insert("b \"quoted\" \u{1F600}.xlsx".to_string());
         s.orphans.push(orphan());
         s
     }
@@ -179,6 +175,17 @@ mod tests {
         assert_eq!(load(&p), s);
         // Guard against a vacuous pass: the state really was non-default.
         assert_ne!(s, PersistedState::default());
+    }
+
+    #[test]
+    fn old_state_with_detached_paths_still_loads() {
+        let dir = temp_dir();
+        let p = dir.join("state.json");
+        let s = full_state();
+        let mut json = serde_json::to_value(&s).unwrap();
+        json["detached_paths"] = serde_json::json!([r"C:\docs\a.docx"]);
+        std::fs::write(&p, serde_json::to_vec(&json).unwrap()).unwrap();
+        assert_eq!(load(&p), s);
     }
 
     #[test]

@@ -375,6 +375,7 @@ fn run_demo(app: AppKind) -> windows::core::Result<()> {
                 }
                 FrameMsg::FinishTabDrag
                 | FrameMsg::BeginTearOff { .. }
+                | FrameMsg::TearOffMoved { .. }
                 | FrameMsg::EndTearOff { .. } => {}
             }
         }

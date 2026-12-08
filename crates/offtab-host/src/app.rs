@@ -84,6 +84,7 @@ pub struct App {
     /// paints it in stages (white, grey body, grid, Ribbon) for ~200ms; revealing it only once
     /// painted turns "+" / File > Open into one instant switch instead of a visible build-up.
     reveal: Vec<PendingReveal>,
+    group_drag: Option<GroupDrag>,
 }
 
 struct PendingReveal {
@@ -101,8 +102,19 @@ enum FramePlacement {
     /// The app's remembered group rect (else the seed document's), opened maximized.
     Remembered,
     /// Exactly this rect, not maximized (a group torn off a strip).
-    #[allow(dead_code)] // Used by tearing a tab off into its own group.
     Floating(Rect),
+}
+
+/// A group whose frame follows the cursor: a tab torn off a strip (or a lone tab taking its
+/// own group's window along). The strip it was pulled from keeps the mouse capture.
+#[derive(Clone, Copy, Debug)]
+struct GroupDrag {
+    /// The group being dragged.
+    group: GroupId,
+    /// The group whose strip holds the mouse capture and reports the drag.
+    source: GroupId,
+    /// The strip showing a drop indicator, if any.
+    target: Option<GroupId>,
 }
 
 /// Minimum time a new document stays cloaked so its first paint (Ribbon included) completes.
@@ -137,6 +149,7 @@ impl App {
             precloaked_at: BTreeMap::new(),
             zfix: Vec::new(),
             reveal: Vec::new(),
+            group_drag: None,
         }
     }
 
@@ -205,6 +218,16 @@ impl App {
         self.taskbar_owner.remove(&gid);
         self.zfix.retain(|&(g, _, _)| g != gid);
         self.reveal.retain(|r| r.group != gid);
+        // A drag whose group or capturing strip went away is over.
+        if self
+            .group_drag
+            .is_some_and(|d| d.group == gid || d.source == gid)
+        {
+            self.group_drag = None;
+            for frame in self.frames.values() {
+                frame.set_drop_indicator(None);
+            }
+        }
     }
 
     /// Chrome-style minimize for a tabbed group: hides `Frame` and the group's inactive tabs
@@ -1778,6 +1801,16 @@ impl App {
     /// Handles a user interaction from one group's tab strip frame.
     pub fn handle(&mut self, gid: GroupId, msg: FrameMsg) {
         crate::trace::log(format_args!("frame msg {gid:?} {msg:?}"));
+        // The strip holding the mouse capture reports a drag, whatever became of its group.
+        match msg {
+            FrameMsg::TearOffMoved { screen_x, screen_y } => {
+                return self.tear_off_moved(screen_x, screen_y);
+            }
+            FrameMsg::EndTearOff { screen_x, screen_y } => {
+                return self.end_tear_off(screen_x, screen_y);
+            }
+            _ => {}
+        }
         let Some(app) = self.group_app(gid) else {
             // The group is gone (its last tab closed meanwhile): only its frame may be left.
             self.forget_group(gid);
@@ -1903,9 +1936,13 @@ impl App {
                     }
                 }
             }
-            FrameMsg::Detach(_) | FrameMsg::BeginTearOff { .. } | FrameMsg::EndTearOff { .. } => {
-                // Tearing a tab off into a group of its own: not wired up yet.
-            }
+            FrameMsg::Detach(index) => self.detach_tab(gid, index),
+            FrameMsg::BeginTearOff {
+                index,
+                screen_x,
+                screen_y,
+            } => self.begin_tear_off(gid, index, screen_x, screen_y),
+            FrameMsg::TearOffMoved { .. } | FrameMsg::EndTearOff { .. } => {}
         }
     }
 
@@ -1917,11 +1954,7 @@ impl App {
             return;
         };
         let was_active = self.active_doc(gid).map(|h| h.0 as isize);
-        for other in self.model.groups_of(app) {
-            if other != gid && self.model.merge_group(other, gid) {
-                self.forget_group(other);
-            }
-        }
+        self.fold_other_groups_into(gid);
         // Stray windows join the most recently used group: this one.
         self.model.touch(gid);
         if let Ok(windows) = win::discover::office_windows() {
@@ -1936,6 +1969,276 @@ impl App {
         }
         self.update_watched_hwnds();
         self.sync_group(gid);
+    }
+
+    /// Every other group of the app moves its tabs to the end of group `gid` and goes away;
+    /// the tab active in `gid` stays active.
+    fn fold_other_groups_into(&mut self, gid: GroupId) {
+        let Some(app) = self.group_app(gid) else {
+            return;
+        };
+        let was_active = self.active_doc(gid).map(|h| h.0 as isize);
+        for other in self.model.groups_of(app) {
+            if other != gid && self.model.merge_group(other, gid) {
+                self.forget_group(other);
+            }
+        }
+        if let Some(raw) = was_active {
+            self.model.activate(raw);
+        }
+    }
+
+    /// "Tách ra": the tab moves into a new group whose window opens 32 DIP below and to the
+    /// right of this one, not maximized. A lone tab stays where it is.
+    fn detach_tab(&mut self, gid: GroupId, index: usize) {
+        let Some(raw) = self.tab_at(gid, index).map(|t| t.hwnd) else {
+            return;
+        };
+        let Some(frame) = self.frames.get(&gid) else {
+            return;
+        };
+        let off = layout::scale(32, frame.dpi());
+        let r = win::window::get_restore_rect(frame.hwnd());
+        let rect = Rect {
+            left: r.left + off,
+            top: r.top + off,
+            right: r.right + off,
+            bottom: r.bottom + off,
+        };
+        let Some(new_gid) = self.model.split_off(raw) else {
+            return;
+        };
+        if self.place_new_group(gid, new_gid, raw, rect, true) {
+            self.model.touch(new_gid);
+        }
+    }
+
+    /// Gives group `new`, just split off `source` with tab `raw`, its own floating frame at
+    /// `rect`, then refreshes both groups. When no frame can be made the tab goes back.
+    fn place_new_group(
+        &mut self,
+        source: GroupId,
+        new: GroupId,
+        raw: isize,
+        rect: Rect,
+        take_foreground: bool,
+    ) -> bool {
+        let monitors = win::discover::display_monitors();
+        let seed = HWND(raw as *mut c_void);
+        if self
+            .ensure_frame(new, seed, &monitors, FramePlacement::Floating(rect))
+            .is_err()
+        {
+            self.model.move_tab(raw, source, usize::MAX);
+            self.sync_group_inner(source, false);
+            return false;
+        }
+        self.update_watched_hwnds();
+        self.sync_group_inner(source, false);
+        self.sync_group_inner(new, take_foreground);
+        true
+    }
+
+    /// A tab was pulled off group `gid`'s strip at screen point `(x, y)`: it becomes a group
+    /// of its own whose window follows the cursor. A lone tab takes its own group's window
+    /// along instead (a maximized one first comes off at a floating size, like Chrome).
+    fn begin_tear_off(&mut self, gid: GroupId, index: usize, x: i32, y: i32) {
+        let Some(tab) = self.tab_at(gid, index).cloned() else {
+            return;
+        };
+        let lone = self.group_hwnds(gid).len() == 1;
+        let Some(source) = self.frames.get(&gid) else {
+            return;
+        };
+        let source_hwnd = source.hwnd();
+        let dpi = source.dpi();
+        let maximized = source.is_maximized();
+        let monitor = monitor_for_point(&win::discover::display_monitors(), x, y);
+        let dragged = if lone {
+            if maximized {
+                let restore = win::window::get_restore_rect(source_hwnd);
+                let (doc, _, _) = layout::detached_window_rect(x, y, restore, monitor, dpi);
+                source.move_group_to(source.group_rect_around_document(doc), false);
+            }
+            gid
+        } else {
+            let (doc, _, _) = layout::detached_window_rect(x, y, tab.original_rect, monitor, dpi);
+            let rect = source.group_rect_around_document(doc);
+            let Some(new_gid) = self.model.split_off(tab.hwnd) else {
+                return;
+            };
+            if !self.place_new_group(gid, new_gid, tab.hwnd, rect, false) {
+                return;
+            }
+            new_gid
+        };
+        let grab = self.frames.get(&dragged).and_then(|f| {
+            if lone && !maximized {
+                grab_where_it_is(f, x, y)
+            } else {
+                grab_at_first_tab(f, x, y)
+            }
+        });
+        let dragged_hwnd = self.frames.get(&dragged).map(Frame::hwnd);
+        let attached = match (grab, dragged_hwnd, self.frames.get(&gid)) {
+            (Some((gx, gy)), Some(to), Some(src)) => src.attach_tear_off_drag(to, gx, gy),
+            _ => false,
+        };
+        crate::trace::log(format_args!(
+            "tear off {gid:?} tab {index} -> {dragged:?} following cursor: {attached}"
+        ));
+        if attached {
+            self.group_drag = Some(GroupDrag {
+                group: dragged,
+                source: gid,
+                target: None,
+            });
+        } else {
+            // The button was already up: the new group simply stays where it opened.
+            self.end_group_drag(dragged, None);
+        }
+    }
+
+    /// The dragged group's window follows the cursor (moved by the capturing strip); show
+    /// where it would land on another strip of the same app.
+    fn tear_off_moved(&mut self, x: i32, y: i32) {
+        let Some(drag) = self.group_drag else {
+            return;
+        };
+        let target = self.drop_target_at(drag.group, x, y, drag.target);
+        let target_gid = target.map(|(g, _)| g);
+        if drag.target != target_gid {
+            if let Some(old) = drag.target.and_then(|g| self.frames.get(&g)) {
+                old.set_drop_indicator(None);
+            }
+        }
+        if let Some((tg, slot)) = target {
+            // The dragged group's document sits right above its frame: the target strip goes
+            // above that document, so the drop slot shows (like Chrome).
+            let dragged_top = self
+                .active_doc(drag.group)
+                .or_else(|| self.frames.get(&drag.group).map(Frame::hwnd));
+            if let (Some(f), Some(dragged_top)) = (self.frames.get(&tg), dragged_top) {
+                f.set_drop_indicator(Some(slot));
+                if drag.target != Some(tg) {
+                    win::window::place_above(f.hwnd(), dragged_top);
+                }
+            }
+        }
+        self.group_drag = Some(GroupDrag {
+            target: target_gid,
+            ..drag
+        });
+    }
+
+    fn end_tear_off(&mut self, x: i32, y: i32) {
+        let Some(drag) = self.group_drag.take() else {
+            return;
+        };
+        let target = self.drop_target_at(drag.group, x, y, drag.target);
+        for frame in self.frames.values() {
+            frame.set_drop_indicator(None);
+        }
+        self.end_group_drag(drag.group, target);
+    }
+
+    /// Finishes dragging group `dragged`. Dropped on a strip (`target`: group, slot), its tabs
+    /// move there and the emptied group goes away; otherwise it stays where it was let go,
+    /// pulled fully onto a monitor. Either way the receiving group comes to the front.
+    fn end_group_drag(&mut self, dragged: GroupId, target: Option<(GroupId, usize)>) {
+        if self.model.group(dragged).is_none() {
+            // Its document closed meanwhile.
+            self.forget_group(dragged);
+            return;
+        }
+        let target = target.filter(|&(tg, _)| tg != dragged && self.model.group(tg).is_some());
+        if let Some((tg, slot)) = target {
+            let active = self.active_doc(dragged).map(|h| h.0 as isize);
+            for (i, raw) in self.group_hwnds(dragged).into_iter().enumerate() {
+                self.model.move_tab(raw, tg, slot + i);
+            }
+            if let Some(raw) = active {
+                self.model.activate(raw);
+            }
+            if self.model.group(dragged).is_none() {
+                self.forget_group(dragged);
+            }
+            self.model.touch(tg);
+            self.update_watched_hwnds();
+            self.sync_group(tg);
+            return;
+        }
+        if let Some(frame) = self.frames.get(&dragged) {
+            if let Some(r) = win::window::get_rect(frame.hwnd()) {
+                let fitted = layout::clamp_to_monitors(r, &win::discover::display_monitors());
+                if fitted != r {
+                    frame.move_group_to(fitted, false);
+                }
+            }
+        }
+        self.model.touch(dragged);
+        self.sync_group(dragged);
+    }
+
+    /// The strip of another group of the dragged group's app under screen point `(x, y)`,
+    /// with the insertion slot there. A new candidate must be visible at that point (not
+    /// behind another app); the `current` target, raised above the dragged window, stays.
+    fn drop_target_at(
+        &self,
+        dragged: GroupId,
+        x: i32,
+        y: i32,
+        current: Option<GroupId>,
+    ) -> Option<(GroupId, usize)> {
+        let app = self.group_app(dragged)?;
+        let dragged_frame = self.frames.get(&dragged)?;
+        let dragged_hwnd = dragged_frame.hwnd();
+        let candidates: Vec<GroupId> = self
+            .model
+            .groups_of(app)
+            .into_iter()
+            .filter(|&g| g != dragged)
+            .collect();
+        let strips: Vec<(GroupId, Rect, usize, i32)> = self
+            .frames_in_zorder(dragged_hwnd, candidates)
+            .into_iter()
+            .filter_map(|g| {
+                let f = self.frames.get(&g)?;
+                if f.is_minimized_group() {
+                    return None;
+                }
+                let (count, scroll_x) = f.strip_metrics();
+                Some((g, f.rect()?, count, scroll_x))
+            })
+            .collect();
+        let (tg, slot) = layout::drop_target(&strips, dragged, x, y, dragged_frame.dpi())?;
+        if current == Some(tg) {
+            return Some((tg, slot));
+        }
+        let f = self.frames.get(&tg)?;
+        win::window::is_drop_target_visible_under(dragged_hwnd, f.hwnd(), self.active_doc(tg), x, y)
+            .then_some((tg, slot))
+    }
+
+    /// `gids` ordered by how near their frames are below window `from` in z-order. Frames
+    /// not found below it (above it, like a raised drop target) come first.
+    fn frames_in_zorder(&self, from: HWND, gids: Vec<GroupId>) -> Vec<GroupId> {
+        let mut ranked: Vec<(usize, GroupId)> = gids.into_iter().map(|g| (0, g)).collect();
+        let mut cur = from;
+        for depth in 1..=1024 {
+            cur = win::window::next_in_zorder(cur);
+            if cur.0.is_null() {
+                break;
+            }
+            if let Some(entry) = ranked
+                .iter_mut()
+                .find(|(_, g)| self.frames.get(g).is_some_and(|f| f.hwnd() == cur))
+            {
+                entry.0 = depth;
+            }
+        }
+        ranked.sort_by_key(|&(depth, _)| depth);
+        ranked.into_iter().map(|(_, g)| g).collect()
     }
 
     /// Updates ONLY the rendered tab labels on `Frame` without touching window visibility,
@@ -2126,6 +2429,39 @@ fn build_previews(group: &Group, titles: &[String]) -> Vec<TabPreview> {
             source: (group.active != Some(i)).then_some(tab.hwnd),
         })
         .collect()
+}
+
+/// The cursor's offset from `frame`'s window corner, leaving the window where it is.
+fn grab_where_it_is(frame: &Frame, x: i32, y: i32) -> Option<(i32, i32)> {
+    let wr = win::window::get_rect(frame.hwnd())?;
+    Some((x - wr.left, y - wr.top))
+}
+
+/// Moves `frame` so the cursor at `(x, y)` holds its first tab, like a tab Chrome tears off,
+/// and returns the cursor's offset from the window corner.
+fn grab_at_first_tab(frame: &Frame, x: i32, y: i32) -> Option<(i32, i32)> {
+    let client = frame.rect()?;
+    let wr = win::window::get_rect(frame.hwnd())?;
+    let dpi = frame.dpi();
+    let tab_x = client.left + layout::scale(70, dpi).min(client.width() / 2);
+    let tab_y = client.top + layout::scale(STRIP_HEIGHT_DIP, dpi) / 2;
+    let (left, top) = (wr.left + x - tab_x, wr.top + y - tab_y);
+    win::window::move_async(frame.hwnd(), left, top);
+    Some((x - left, y - top))
+}
+
+fn monitor_for_point(monitors: &[Rect], x: i32, y: i32) -> Rect {
+    monitors
+        .iter()
+        .copied()
+        .find(|m| x >= m.left && x < m.right && y >= m.top && y < m.bottom)
+        .or_else(|| monitors.first().copied())
+        .unwrap_or(Rect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        })
 }
 
 /// A group frame rect for `rect`: on a monitor, and at least big enough for a usable strip
@@ -2511,6 +2847,104 @@ mod tests {
         app.handle(g, FrameMsg::ReorderTab { from: 2, to: 0 });
         let after = app.group_hwnds(g);
         assert_eq!(after, vec![305, 301, 303]);
+    }
+
+    #[test]
+    fn tear_off_end_on_another_strip_moves_the_tab_and_drops_the_empty_group() {
+        let mut app = App::new(true, PersistedState::default());
+        let g1 = add(&mut app, AppKind::Word, 601, "A - Word");
+        add(&mut app, AppKind::Word, 603, "B - Word");
+        add(&mut app, AppKind::Word, 605, "C - Word");
+        let g2 = app.model.split_off(603).unwrap();
+        app.taskbar_owner.insert(g2, 603);
+
+        app.end_group_drag(g2, Some((g1, 1)));
+
+        assert!(app.model.group(g2).is_none());
+        assert!(!app.taskbar_owner.contains_key(&g2));
+        assert_eq!(app.group_hwnds(g1), vec![601, 603, 605]);
+        assert_eq!(
+            app.model.group(g1).unwrap().active,
+            Some(1),
+            "dropped tab is active"
+        );
+        assert_eq!(app.model.groups_of(AppKind::Word), vec![g1]);
+        assert_eq!(app.model.recent_group(AppKind::Word), Some(g1));
+    }
+
+    #[test]
+    fn tear_off_end_off_any_strip_keeps_the_new_group() {
+        let mut app = App::new(true, PersistedState::default());
+        let g1 = add(&mut app, AppKind::Word, 611, "A - Word");
+        add(&mut app, AppKind::Word, 613, "B - Word");
+        let g2 = app.model.split_off(613).unwrap();
+        app.model.touch(g1);
+
+        app.end_group_drag(g2, None);
+
+        assert_eq!(app.model.groups_of(AppKind::Word), vec![g1, g2]);
+        assert_eq!(app.model.recent_group(AppKind::Word), Some(g2));
+    }
+
+    #[test]
+    fn merge_all_folds_every_other_group_of_the_app_into_this_one() {
+        let mut app = App::new(true, PersistedState::default());
+        let g1 = add(&mut app, AppKind::Word, 701, "A - Word");
+        add(&mut app, AppKind::Word, 703, "B - Word");
+        add(&mut app, AppKind::Word, 705, "C - Word");
+        let excel = add(&mut app, AppKind::Excel, 801, "E - Excel");
+        let g2 = app.model.split_off(703).unwrap();
+        let g3 = app.model.split_off(705).unwrap();
+        app.taskbar_owner.insert(g2, 703);
+
+        app.fold_other_groups_into(g1);
+
+        assert_eq!(app.model.groups_of(AppKind::Word), vec![g1]);
+        assert_eq!(app.group_hwnds(g1), vec![701, 703, 705]);
+        assert_eq!(
+            app.model.group(g1).unwrap().active,
+            Some(0),
+            "active tab stays"
+        );
+        assert!(app.model.group(g2).is_none() && app.model.group(g3).is_none());
+        assert!(!app.taskbar_owner.contains_key(&g2));
+        assert_eq!(app.group_hwnds(excel), vec![801], "other apps untouched");
+    }
+
+    #[test]
+    fn closing_a_document_mid_drag_ends_the_drag_cleanly() {
+        let mut app = App::new(true, PersistedState::default());
+        let g1 = add(&mut app, AppKind::Word, 901, "A - Word");
+        add(&mut app, AppKind::Word, 903, "B - Word");
+        let g2 = app.model.split_off(903).unwrap();
+        app.group_drag = Some(GroupDrag {
+            group: g2,
+            source: g1,
+            target: Some(g1),
+        });
+
+        // Office closes the dragged document while the mouse button is still down.
+        app.remove_dead_hwnd(903);
+        assert!(app.group_drag.is_none());
+
+        // The source strip still reports the drag; nothing breaks and nothing is left over.
+        app.handle(
+            g1,
+            FrameMsg::TearOffMoved {
+                screen_x: 10,
+                screen_y: 10,
+            },
+        );
+        app.handle(
+            g1,
+            FrameMsg::EndTearOff {
+                screen_x: 10,
+                screen_y: 10,
+            },
+        );
+        assert_eq!(app.model.groups_of(AppKind::Word), vec![g1]);
+        assert_eq!(app.group_hwnds(g1), vec![901]);
+        assert!(app.frames.is_empty());
     }
 
     #[test]

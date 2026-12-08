@@ -1,6 +1,8 @@
 //! Pure layout geometry for the tab strip, hit testing and window-frame zones.
 //! No Win32 types here: coordinates are plain `i32` pixels, DPI-scaled on demand.
 
+use crate::model::GroupId;
+
 pub const STRIP_HEIGHT_DIP: i32 = 34;
 pub const TAB_MIN_W_DIP: i32 = 84;
 pub const TAB_MAX_W_DIP: i32 = 240;
@@ -461,6 +463,31 @@ pub fn detached_window_rect(
     (rect, cursor_x - rect.left, cursor_y - rect.top)
 }
 
+/// The tab strip a dragged group is dropped on, and the insertion slot there. `strips` lists
+/// each candidate group's frame as (group, client rect on screen, tab count, scroll offset),
+/// nearest in z-order first; the first strip whose drop corridor (from 16 DIP above the strip
+/// to 20 DIP below it) holds `(x, y)` wins. The dragged group `exclude` is never a target.
+pub fn drop_target(
+    strips: &[(GroupId, Rect, usize, i32)],
+    exclude: GroupId,
+    x: i32,
+    y: i32,
+    dpi: u32,
+) -> Option<(GroupId, usize)> {
+    let above = scale(16, dpi);
+    let below = scale(STRIP_HEIGHT_DIP + 20, dpi);
+    strips
+        .iter()
+        .filter(|&&(gid, ..)| gid != exclude)
+        .find(|&&(_, r, ..)| x >= r.left && x < r.right && y >= r.top - above && y <= r.top + below)
+        .map(|&(gid, r, count, scroll_x)| {
+            (
+                gid,
+                drop_insert_slot(r.width(), count, dpi, scroll_x, x - r.left),
+            )
+        })
+}
+
 /// Strip position after `current` when cycling with Ctrl+Tab (`forward`) or Ctrl+Shift+Tab,
 /// wrapping around like Chrome. `None` when there is nothing to switch to.
 pub fn cycle_index(len: usize, current: usize, forward: bool) -> Option<usize> {
@@ -560,6 +587,43 @@ impl TabSlide {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drop_target_picks_the_strip_under_the_cursor_and_skips_the_dragged_group() {
+        let a = (GroupId(1), r(0, 0, 800, 600), 3, 0);
+        let b = (GroupId(2), r(100, 100, 900, 700), 2, 0);
+        // (150, 110) lies only in b's strip corridor.
+        assert_eq!(
+            drop_target(&[a, b], GroupId(9), 150, 110, 96),
+            Some((GroupId(2), drop_insert_slot(800, 2, 96, 0, 50)))
+        );
+        // The dragged group itself is never a target.
+        assert_eq!(drop_target(&[a, b], GroupId(2), 150, 110, 96), None);
+        // Overlapping corridors: the first strip (nearest in z-order) wins.
+        let c = (GroupId(3), r(0, 10, 800, 600), 1, 0);
+        assert_eq!(
+            drop_target(&[c, a], GroupId(9), 20, 20, 96).map(|t| t.0),
+            Some(GroupId(3))
+        );
+        assert_eq!(
+            drop_target(&[c, a], GroupId(3), 20, 20, 96).map(|t| t.0),
+            Some(GroupId(1))
+        );
+    }
+
+    #[test]
+    fn drop_target_ignores_points_below_the_strip_corridor() {
+        let a = [(GroupId(1), r(0, 100, 800, 600), 3, 0)];
+        let x = 100;
+        assert!(drop_target(&a, GroupId(9), x, 100 + STRIP_HEIGHT_DIP + 20, 96).is_some());
+        assert!(drop_target(&a, GroupId(9), x, 100 + STRIP_HEIGHT_DIP + 21, 96).is_none());
+        assert!(drop_target(&a, GroupId(9), x, 100 - 16, 96).is_some());
+        assert!(drop_target(&a, GroupId(9), x, 100 - 17, 96).is_none());
+        assert!(
+            drop_target(&a, GroupId(9), 800, 110, 96).is_none(),
+            "right edge excluded"
+        );
+    }
 
     #[test]
     fn cycle_index_wraps_both_ways() {

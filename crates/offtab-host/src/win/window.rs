@@ -1,18 +1,17 @@
 use offtab_core::layout::Rect;
 use offtab_core::style::WindowStyles;
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetPropW,
-    GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW,
-    RemovePropW, SetForegroundWindow, SetPropW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    ShowWindowAsync, GA_ROOTOWNER, GUITHREADINFO, GUI_INMOVESIZE, GWL_EXSTYLE, GWL_STYLE,
-    GW_HWNDNEXT, GW_HWNDPREV, GW_OWNER, HWND_TOP, SC_MINIMIZE, SHOW_WINDOW_CMD, SWP_ASYNCWINDOWPOS,
-    SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNA, SW_SHOWNORMAL, WINDOWPLACEMENT, WM_CLOSE,
-    WM_SYSCOMMAND, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    GetAncestor, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetPropW, GetWindow,
+    GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+    IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW, RemovePropW, SetForegroundWindow,
+    SetPropW, SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync, GA_ROOTOWNER,
+    GUITHREADINFO, GUI_INMOVESIZE, GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT, GW_HWNDPREV, GW_OWNER,
+    HWND_TOP, SC_MINIMIZE, SHOW_WINDOW_CMD, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_HIDEWINDOW,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_MAXIMIZE, SW_RESTORE, SW_SHOW,
+    SW_SHOWNA, SW_SHOWNORMAL, WINDOWPLACEMENT, WM_CLOSE, WM_SYSCOMMAND, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT,
 };
 
 /// The window directly below `hwnd` in the z-order (null at the bottom).
@@ -548,33 +547,18 @@ pub fn set_rect(hwnd: HWND, r: Rect) {
     };
 }
 
-/// Returns the current cursor position in screen coordinates.
-pub fn cursor_pos() -> Option<(i32, i32)> {
-    let mut pt = POINT::default();
-    // SAFETY: valid out-pointer for read-only cursor query.
-    unsafe { GetCursorPos(&mut pt) }.ok()?;
-    Some((pt.x, pt.y))
-}
-
-/// Returns `true` when the primary mouse button is currently held down.
-pub fn is_lbutton_down() -> bool {
-    // SAFETY: read-only asynchronous key state query.
-    unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 }
-}
-
-/// Asynchronously moves a floating detached window to `(left, top)` at the top of Z-order
-/// without activating it or changing its size (used during Chrome-style live tear-off drag).
-pub fn move_top_async(hwnd: HWND, left: i32, top: i32) {
-    // SAFETY: asynchronous move on a live window handle without changing activation.
+/// Moves `hwnd` without changing its size, z-order or activation (asynchronously).
+pub fn move_async(hwnd: HWND, left: i32, top: i32) {
+    // SAFETY: asynchronous move on a window handle; a dead handle just fails.
     let _ = unsafe {
         SetWindowPos(
             hwnd,
-            Some(HWND_TOP),
+            None,
             left,
             top,
             0,
             0,
-            SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
         )
     };
 }
