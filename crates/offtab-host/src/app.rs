@@ -684,6 +684,7 @@ impl App {
         if !group_left {
             self.persist_group_geometry(gid, app);
             self.forget_group(gid);
+            self.front_after_group_closed(app);
         }
     }
 
@@ -710,8 +711,34 @@ impl App {
         if self.model.group(gid).is_none() {
             self.persist_group_geometry(gid, app);
             self.forget_group(gid);
+            self.front_after_group_closed(app);
         } else {
             self.sync_group(gid);
+        }
+    }
+
+    /// A group of `app` just lost its last tab: bring the app's most recently used group
+    /// forward, unless the user is already in another app.
+    fn front_after_group_closed(&mut self, app: AppKind) {
+        let fg = win::window::foreground().0 as isize;
+        if let Some(gid) = self.group_to_front_after_close(app, fg) {
+            self.sync_group(gid);
+        }
+    }
+
+    /// The group of `app` to bring forward after one of its groups closed, given the
+    /// foreground window then: none when that window belongs to another app.
+    fn group_to_front_after_close(&self, app: AppKind, foreground: isize) -> Option<GroupId> {
+        let ours = foreground == 0
+            || self.model.app_of(foreground) == Some(app)
+            || self
+                .frames
+                .iter()
+                .any(|(&g, f)| f.hwnd().0 as isize == foreground && self.group_app(g) == Some(app));
+        if ours {
+            self.model.recent_group(app)
+        } else {
+            None
         }
     }
 
@@ -1140,6 +1167,7 @@ impl App {
         }
 
         let monitors = win::discover::display_monitors();
+        let mut shown = Vec::new();
         for gid in self.model.groups_of(AppKind::PowerPoint) {
             let live: Vec<HWND> = suspended
                 .iter()
@@ -1187,6 +1215,15 @@ impl App {
             if let Some(frame) = self.frames.get(&gid) {
                 frame.show();
             }
+            self.sync_group_inner(gid, false);
+            shown.push(gid);
+        }
+        // Only the group the user last worked in comes back to the front, not the newest.
+        if let Some(gid) = self
+            .model
+            .recent_group(AppKind::PowerPoint)
+            .filter(|g| shown.contains(g))
+        {
             self.sync_group(gid);
         }
     }
@@ -1554,6 +1591,13 @@ impl App {
     }
 
     /// Windows of `app`'s tabs in every group, so COM calls reach the instances that own them.
+    /// Closing group `gid` whole must close its Excel workbooks one by one via COM: another
+    /// Excel group is open, and a raw `WM_CLOSE` on a managed `XLMAIN` quits all of Excel.
+    fn group_close_uses_excel_com(&self, gid: GroupId) -> bool {
+        self.group_app(gid) == Some(AppKind::Excel)
+            && self.com_hints(AppKind::Excel).len() > self.group_hwnds(gid).len()
+    }
+
     fn com_hints(&self, app: AppKind) -> Vec<isize> {
         self.model
             .groups_of(app)
@@ -1890,6 +1934,7 @@ impl App {
                 // user clicks Cancel on "Save changes?"). Once all tabs close, the group
                 // empties and its frame is removed.
                 let tabs = self.group_hwnds(gid);
+                let via_excel_com = self.group_close_uses_excel_com(gid);
                 // Give foreground back to the active Office tab first so any modal
                 // "Save your changes?" dialog surfaces cleanly without title-bar flashing.
                 if let Some(active) = self.active_doc(gid) {
@@ -1915,7 +1960,12 @@ impl App {
                     } else if !win::window::is_visible(hwnd) {
                         win::window::show_window(hwnd);
                     }
-                    adopt::request_close(hwnd);
+                    if via_excel_com {
+                        let raw_title = win::window::window_text(hwnd);
+                        self.excel_closer.close_tab(hwnd, raw_title);
+                    } else {
+                        adopt::request_close(hwnd);
+                    }
                 }
             }
             FrameMsg::MergeAll => self.merge_all(gid),
@@ -2113,11 +2163,14 @@ impl App {
             }
         }
         if let Some((tg, slot)) = target {
-            // The dragged group's document sits right above its frame: the target strip goes
-            // above that document, so the drop slot shows (like Chrome).
-            let dragged_top = self
-                .active_doc(drag.group)
-                .or_else(|| self.frames.get(&drag.group).map(Frame::hwnd));
+            // The target strip goes above the dragged group's frame and document, whichever is
+            // higher (a new group's frame starts above its document), so the drop slot shows
+            // (like Chrome).
+            let dragged_frame = self.frames.get(&drag.group).map(Frame::hwnd);
+            let dragged_top = match (dragged_frame, self.active_doc(drag.group)) {
+                (Some(f), Some(doc)) => Some(win::window::higher_in_zorder(f, doc)),
+                (f, doc) => f.or(doc),
+            };
             if let (Some(f), Some(dragged_top)) = (self.frames.get(&tg), dragged_top) {
                 f.set_drop_indicator(Some(slot));
                 if drag.target != Some(tg) {
@@ -2914,6 +2967,49 @@ mod tests {
         assert!(app.model.group(g2).is_none() && app.model.group(g3).is_none());
         assert!(!app.taskbar_owner.contains_key(&g2));
         assert_eq!(app.group_hwnds(excel), vec![801], "other apps untouched");
+    }
+
+    #[test]
+    fn closing_an_excel_group_goes_through_com_while_other_excel_groups_remain() {
+        let mut app = App::new(true, PersistedState::default());
+        let g1 = add(&mut app, AppKind::Excel, 1101, "A - Excel");
+        add(&mut app, AppKind::Excel, 1103, "B - Excel");
+        add(&mut app, AppKind::Excel, 1105, "C - Excel");
+        let word = add(&mut app, AppKind::Word, 1201, "W - Word");
+        let g2 = app.model.split_off(1105).unwrap();
+
+        // A raw WM_CLOSE on a managed XLMAIN quits EXCEL.EXE, closing the other group too.
+        assert!(app.group_close_uses_excel_com(g1));
+        assert!(app.group_close_uses_excel_com(g2));
+        assert!(!app.group_close_uses_excel_com(word));
+
+        app.fold_other_groups_into(g1);
+        assert!(
+            !app.group_close_uses_excel_com(g1),
+            "the app's only group may close Excel whole"
+        );
+    }
+
+    #[test]
+    fn closing_the_last_tab_of_a_group_hands_focus_to_the_recent_group_of_the_app() {
+        let mut app = App::new(true, PersistedState::default());
+        let g1 = add(&mut app, AppKind::Word, 1301, "A - Word");
+        add(&mut app, AppKind::Word, 1303, "B - Word");
+        add(&mut app, AppKind::Word, 1305, "C - Word");
+        let g2 = app.model.split_off(1305).unwrap();
+        app.model.touch(g2);
+
+        app.remove_dead_hwnd(1305);
+
+        assert_eq!(app.model.groups_of(AppKind::Word), vec![g1]);
+        // Office (or nobody) took the foreground: the app's remaining group comes forward.
+        assert_eq!(
+            app.group_to_front_after_close(AppKind::Word, 1303),
+            Some(g1)
+        );
+        assert_eq!(app.group_to_front_after_close(AppKind::Word, 0), Some(g1));
+        // The user is in another app: leave the foreground alone.
+        assert_eq!(app.group_to_front_after_close(AppKind::Word, 0x7777), None);
     }
 
     #[test]

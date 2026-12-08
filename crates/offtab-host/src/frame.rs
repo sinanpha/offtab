@@ -1601,12 +1601,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 // Chrome-style tab drag: horizontal reorder inside the strip corridor,
                 // vertical tear-off detach when pulled outside, and live window movement +
                 // re-dock drop indicator while holding the mouse button.
+                // Moving a window this thread owns (a lone tab drags its own frame) is
+                // synchronous and re-enters this procedure: move only once `view` is released.
+                let mut tear_off_move: Option<(HWND, i32, i32)> = None;
                 let drag_handled = {
                     let mut view = inner.view.borrow_mut();
                     if let Some(mut drag) = view.drag_tab {
                         if let Some(to) = drag.tear_off {
                             let (sx, sy) = cursor_screen(hwnd, x, y);
-                            crate::win::window::move_async(to.hwnd, sx - to.grab_x, sy - to.grab_y);
+                            tear_off_move = Some((to.hwnd, sx - to.grab_x, sy - to.grab_y));
                             // One pending notification is enough: App reads the latest point.
                             let mut queue = inner.queue.borrow_mut();
                             if matches!(queue.back(), Some(FrameMsg::TearOffMoved { .. })) {
@@ -1687,6 +1690,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         false
                     }
                 };
+                if let Some((to, left, top)) = tear_off_move {
+                    crate::win::window::move_async(to, left, top);
+                }
                 if drag_handled {
                     if hide_tooltip {
                         cancel_tooltip(hwnd, inner);
@@ -2223,6 +2229,51 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A lone tab torn off its strip drags its own frame: the move runs synchronously on this
+    /// thread and re-enters the window procedure (`WM_WINDOWPOSCHANGED`), which must not find
+    /// the view still borrowed.
+    #[test]
+    fn dragging_a_lone_tab_moves_its_own_frame() {
+        let frame = Frame::create(AppKind::Word).expect("frame window");
+        frame.inner.view.borrow_mut().drag_tab = Some(TabDrag {
+            index: 0,
+            start_x: 0,
+            grab_dx: 0,
+            active: true,
+            tear_off: None,
+            tear_off_requested: true,
+        });
+        assert!(frame.attach_tear_off_drag(frame.hwnd, 0, 0));
+        let (x, y) = (40i32, 30i32);
+        let (sx, sy) = cursor_screen(frame.hwnd, x, y);
+        // SAFETY: synchronous message to a window this test thread owns.
+        unsafe {
+            SendMessageW(
+                frame.hwnd,
+                WM_MOUSEMOVE,
+                Some(WPARAM(0x0001)),
+                Some(LPARAM(((y << 16) | (x & 0xFFFF)) as isize)),
+            );
+        }
+        let r = crate::win::window::get_rect(frame.hwnd).expect("frame rect");
+        assert_eq!((r.left, r.top), (sx, sy));
+        assert!(matches!(
+            frame.inner.queue.borrow().back(),
+            Some(FrameMsg::TearOffMoved { .. })
+        ));
+    }
+
+    #[test]
+    fn higher_in_zorder_picks_whichever_window_is_above() {
+        let a = Frame::create(AppKind::Word).expect("frame window");
+        let b = Frame::create(AppKind::Word).expect("frame window");
+        crate::win::window::place_above(a.hwnd, b.hwnd);
+        assert_eq!(crate::win::window::higher_in_zorder(a.hwnd, b.hwnd), a.hwnd);
+        assert_eq!(crate::win::window::higher_in_zorder(b.hwnd, a.hwnd), a.hwnd);
+        crate::win::window::place_above(b.hwnd, a.hwnd);
+        assert_eq!(crate::win::window::higher_in_zorder(a.hwnd, b.hwnd), b.hwnd);
+    }
 
     #[test]
     fn window_class_names_are_distinct_per_app() {

@@ -20,6 +20,21 @@ pub fn next_in_zorder(hwnd: HWND) -> HWND {
     unsafe { GetWindow(hwnd, GW_HWNDNEXT) }.unwrap_or_default()
 }
 
+/// Whichever of `a` and `b` is higher in the z-order (`b` when `a` is not found above it).
+pub fn higher_in_zorder(a: HWND, b: HWND) -> HWND {
+    let mut cur = a;
+    for _ in 0..4096 {
+        cur = next_in_zorder(cur);
+        if cur.0.is_null() {
+            break;
+        }
+        if cur == b {
+            return a;
+        }
+    }
+    b
+}
+
 pub fn is_window(hwnd: HWND) -> bool {
     // SAFETY: read-only handle validity check; safe for any handle value including null/stale.
     unsafe { IsWindow(Some(hwnd)).as_bool() }
