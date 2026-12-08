@@ -50,6 +50,12 @@ pub enum ClientMsg {
     WindowClosed {
         hwnd: Hwnd,
     },
+    /// Ctrl+Tab (`forward`) / Ctrl+Shift+Tab pressed in the tabbed document `hwnd`:
+    /// switch to the next / previous tab of its strip.
+    CycleTab {
+        hwnd: Hwnd,
+        forward: bool,
+    },
     Bye {
         pid: u32,
     },
@@ -121,6 +127,10 @@ mod tests {
             },
             ClientMsg::WindowActivated { hwnd: 0x0012_3456 },
             ClientMsg::WindowClosed { hwnd: 0x0012_3456 },
+            ClientMsg::CycleTab {
+                hwnd: 0x0012_3456,
+                forward: false,
+            },
             ClientMsg::Bye { pid: 4242 },
         ];
         for msg in client_msgs {

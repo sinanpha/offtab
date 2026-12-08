@@ -319,6 +319,10 @@ pub struct TabStripRenderer {
     text_format_dpi: u32,
     hover: Hit,
     drop_indicator: Option<usize>,
+    /// Per strip position: px each tab is drawn away from its slot (sliding animation).
+    slide: Vec<i32>,
+    /// Tab painted last, above its neighbours (the one being dragged).
+    raised: Option<usize>,
     active_geo_cache: Option<(ActiveGeoKey, ID2D1PathGeometry)>,
     title_wide_buf: Vec<u16>,
 }
@@ -347,6 +351,8 @@ impl TabStripRenderer {
             text_format_dpi: 0,
             hover: Hit::Nothing,
             drop_indicator: None,
+            slide: Vec::new(),
+            raised: None,
             active_geo_cache: None,
             title_wide_buf: Vec::new(),
         })
@@ -383,6 +389,12 @@ impl TabStripRenderer {
 
     pub fn set_drop_indicator(&mut self, slot: Option<usize>) {
         self.drop_indicator = slot;
+    }
+
+    /// Draw offsets of sliding tabs and the tab to paint on top (see `layout::TabSlide`).
+    pub fn set_slide(&mut self, offsets: Vec<i32>, raised: Option<usize>) {
+        self.slide = offsets;
+        self.raised = raised;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -422,7 +434,8 @@ impl TabStripRenderer {
         let sl = layout::strip_layout(strip_w, titles.len(), dpi, scroll_x);
         if let Some(active_idx) = active {
             if active_idx < titles.len() {
-                let x0 = sl.tabs_left + (active_idx as i32).saturating_mul(sl.tab_w) - sl.scroll_x;
+                let x0 = sl.tabs_left + (active_idx as i32).saturating_mul(sl.tab_w) - sl.scroll_x
+                    + self.slide.get(active_idx).copied().unwrap_or(0);
                 let x1 = x0.saturating_add(sl.tab_w);
                 if x1 > sl.tabs_left && x0 < sl.tabs_right {
                     let align_left_border = !sl.overflowing && border_px > 0 && active_idx == 0;
@@ -480,6 +493,8 @@ impl TabStripRenderer {
                 titles,
                 detached,
                 active,
+                &self.slide,
+                self.raised,
                 sl,
                 border_px,
                 dpi,
@@ -770,6 +785,8 @@ fn paint_strip(
     titles: &[String],
     detached: &[bool],
     active: Option<usize>,
+    slide: &[i32],
+    raised: Option<usize>,
     sl: layout::StripLayout,
     border_px: i32,
     dpi: u32,
@@ -820,14 +837,18 @@ fn paint_strip(
         let close_half = 3.6 * scale_f;
         let tab_cy = top_margin + (strip_hf - top_margin) * 0.5;
 
-        for (i, title) in titles.iter().enumerate() {
-            let x0 = sl.tabs_left + (i as i32).saturating_mul(tw) - sl.scroll_x;
+        // The raised (dragged) tab is painted last so it slides over its neighbours.
+        let raised = raised.filter(|&r| r < titles.len());
+        let order = (0..titles.len())
+            .filter(|&i| Some(i) != raised)
+            .chain(raised);
+        for i in order {
+            let title = &titles[i];
+            let x0 = sl.tabs_left + (i as i32).saturating_mul(tw) - sl.scroll_x
+                + slide.get(i).copied().unwrap_or(0);
             let x1 = x0.saturating_add(tw);
-            if x1 <= sl.tabs_left {
+            if x1 <= sl.tabs_left || x0 >= sl.tabs_right {
                 continue;
-            }
-            if x0 >= sl.tabs_right {
-                break;
             }
             let x0f = x0 as f32;
             let x1f = x1 as f32;

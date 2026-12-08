@@ -279,6 +279,8 @@ impl OffTabConnect {
             Ok(g) => g,
             Err(poison) => poison.into_inner(),
         };
+        // Before anything else: no keyboard hook may outlive the add-in (or the DLL).
+        crate::keys::uninstall();
         if let Some(conn) = guard.word_events.take() {
             // SAFETY: shutdown paths run on Office's UI thread (OnBeginShutdown /
             // OnDisconnection / final Release).
@@ -399,6 +401,10 @@ unsafe extern "system" fn connect_on_connection(
     let initial_windows = query_open_windows(application, app);
     let host_exe = dll_sibling_host_path(crate::dll_hmodule());
     let client = AddinClient::start(app, host_exe, initial_windows);
+    // Ctrl+Tab between tabs; OnConnection runs on Office's UI thread, which the hook watches.
+    if let Some(sender) = client.sender() {
+        crate::keys::install(app, sender);
+    }
 
     let mut guard = match obj.state.lock() {
         Ok(g) => g,

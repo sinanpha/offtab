@@ -4,9 +4,10 @@ use std::ffi::c_void;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::Once;
+use std::time::Instant;
 
 use offtab_core::app::AppKind;
-use offtab_core::layout::{self, Hit, Rect};
+use offtab_core::layout::{self, Hit, Rect, TabSlide};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -49,6 +50,9 @@ const CMD_DETACH: u32 = 1;
 const CMD_REATTACH: u32 = 2;
 const CMD_MERGE_ALL: u32 = 3;
 const TIMER_TOOLTIP: usize = 1;
+/// Frame tick of the sliding-tab animation.
+const TIMER_SLIDE: usize = 2;
+const SLIDE_FRAME_MS: u32 = 16;
 const TOOLTIP_DELAY_MS: u32 = 450;
 /// Delay before the hover card follows the mouse to the next tab while it is showing.
 const TOOLTIP_SWAP_DELAY_MS: u32 = 30;
@@ -93,6 +97,8 @@ struct TearOffDrag {
 struct TabDrag {
     index: usize,
     start_x: i32,
+    /// Cursor x minus the dragged tab's left edge, so the tab stays under the same spot.
+    grab_dx: i32,
     active: bool,
     tear_off: Option<TearOffDrag>,
     tear_off_requested: bool,
@@ -110,6 +116,12 @@ struct ViewState {
     scroll_x: i32,
     hover: Hit,
     drop_indicator: Option<usize>,
+    /// Tabs gliding to their slots while one is dragged (and the dropped one settling).
+    slide: TabSlide,
+    /// When the slide timer last ticked; `None` while it is stopped.
+    slide_tick: Option<Instant>,
+    /// Tab painted above the others: the dragged one, until it has settled.
+    raised: Option<usize>,
     tooltip_tab: Option<usize>,
     pressed_hit: Option<Hit>,
     drag_tab: Option<TabDrag>,
@@ -160,6 +172,9 @@ impl Frame {
                 scroll_x: 0,
                 hover: Hit::Nothing,
                 drop_indicator: None,
+                slide: TabSlide::default(),
+                slide_tick: None,
+                raised: None,
                 tooltip_tab: None,
                 pressed_hit: None,
                 drag_tab: None,
@@ -434,6 +449,11 @@ impl Frame {
         view.titles = titles;
         view.detached = detached;
         view.active = active;
+        let count = view.titles.len();
+        view.slide.sync_len(count);
+        if view.raised.is_some_and(|r| r >= count) {
+            view.raised = None;
+        }
         if w > 0 {
             let sl = layout::strip_layout(w, view.titles.len(), dpi, view.scroll_x);
             view.scroll_x = sl.scroll_x;
@@ -939,6 +959,47 @@ fn invalidate_frame(hwnd: HWND, hollow_body: bool) {
     }
 }
 
+/// Starts (or keeps running) the sliding-tab animation timer of `hwnd`.
+fn start_slide_timer(hwnd: HWND, inner: &FrameInner) {
+    let mut v = inner.view.borrow_mut();
+    if v.slide_tick.is_none() {
+        v.slide_tick = Some(Instant::now());
+        // SAFETY: periodic animation timer on this live frame; killed once tabs settle.
+        let _ = unsafe { SetTimer(Some(hwnd), TIMER_SLIDE, SLIDE_FRAME_MS, None) };
+    }
+}
+
+/// Moves strip position `from` to `to` in the view (titles, states, previews, active).
+fn reorder_view(view: &mut ViewState, from: usize, to: usize) {
+    let len = view.titles.len();
+    if from >= len || to >= len || from == to {
+        return;
+    }
+    fn shift<T>(v: &mut Vec<T>, from: usize, to: usize) {
+        if from < v.len() && to < v.len() {
+            let item = v.remove(from);
+            v.insert(to, item);
+        }
+    }
+    shift(&mut view.titles, from, to);
+    shift(&mut view.detached, from, to);
+    shift(&mut view.previews, from, to);
+    view.active = view.active.map(|a| moved_index(a, from, to));
+}
+
+/// Where position `i` ends up after the item at `from` moved to `to`.
+fn moved_index(i: usize, from: usize, to: usize) -> usize {
+    if i == from {
+        to
+    } else if from < to && i > from && i <= to {
+        i - 1
+    } else if to < from && i >= to && i < from {
+        i + 1
+    } else {
+        i
+    }
+}
+
 fn invalidate_strip(hwnd: HWND, hollow_body: bool) {
     if !hollow_body {
         let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
@@ -1292,6 +1353,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 if let Some(renderer) = inner.renderer.borrow_mut().as_mut() {
                     renderer.set_hover(v.hover);
                     renderer.set_drop_indicator(v.drop_indicator);
+                    renderer.set_slide(v.slide.offsets_px(), v.raised);
                     renderer.draw(
                         hdc,
                         &v.titles,
@@ -1316,6 +1378,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     renderer.refresh_theme();
                 }
                 invalidate_frame(hwnd, inner.hollow_body);
+            }
+            // A docked app bar appeared, quit or resized (taskbar, a top bar…): the maximized
+            // client area is the work area, so recompute it, or the strip ends up under the bar.
+            const SPI_SETWORKAREA: usize = 0x002F;
+            // SAFETY: read-only state queries, then a frame-only recompute of this live window.
+            unsafe {
+                if wparam.0 == SPI_SETWORKAREA
+                    && IsZoomed(hwnd).as_bool()
+                    && !IsIconic(hwnd).as_bool()
+                {
+                    crate::trace::log(format_args!("work area changed: refit {:?}", hwnd.0));
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                    );
+                }
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
@@ -1535,6 +1618,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let mut arm_tooltip = false;
             let mut hide_tooltip = false;
             let mut swap_tooltip = false;
+            let mut start_slide = false;
             if let Some(inner) = get_inner(hwnd) {
                 hollow_body = inner.hollow_body;
                 let (x, y) = lparam_xy(lparam);
@@ -1584,6 +1668,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                                 drag.tear_off_requested = true;
                                 drag.active = true;
                                 hide_tooltip = true;
+                                view.slide.set(drag.index, 0.0);
+                                view.raised = None;
+                                should_redraw = true;
                                 let mut pt = POINT { x, y };
                                 let screen = if unsafe { GetCursorPos(&mut pt).is_ok() } {
                                     (pt.x, pt.y)
@@ -1601,6 +1688,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                                 if !drag.active && (x - drag.start_x).abs() >= threshold {
                                     drag.active = true;
                                     hide_tooltip = true;
+                                    // Like Chrome: no hover highlight while a tab is dragged
+                                    // (it would stay on a slot other tabs slide through).
+                                    view.hover = Hit::Nothing;
+                                    should_redraw = true;
                                 }
                                 if drag.active && w > 0 {
                                     let sl = layout::strip_layout(
@@ -1612,10 +1703,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                                     let attached_count =
                                         view.detached.iter().filter(|&&d| !d).count();
                                     if attached_count >= 2 {
-                                        let rel_x = (x - sl.tabs_left).saturating_add(sl.scroll_x);
-                                        let target = (rel_x.max(0) / sl.tab_w.max(1))
-                                            .clamp(0, (attached_count - 1) as i32)
-                                            as usize;
+                                        // Like Chrome: the tab follows the cursor and swaps
+                                        // with a neighbour once its centre crosses into it.
+                                        let tw = sl.tab_w.max(1);
+                                        let last = attached_count.min(view.titles.len()).max(1) - 1;
+                                        let slot_x0 =
+                                            |i: usize| sl.tabs_left + i as i32 * tw - sl.scroll_x;
+                                        let tab_x0 =
+                                            (x - drag.grab_dx).clamp(slot_x0(0), slot_x0(last));
+                                        let centre = tab_x0 + tw / 2 - sl.tabs_left + sl.scroll_x;
+                                        let target =
+                                            (centre.max(0) / tw).clamp(0, last as i32) as usize;
                                         if target != drag.index {
                                             inner.queue.borrow_mut().push_back(
                                                 FrameMsg::ReorderTab {
@@ -1623,8 +1721,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                                                     to: target,
                                                 },
                                             );
+                                            // Show the new order now; App confirms it shortly.
+                                            reorder_view(&mut view, drag.index, target);
+                                            view.slide.on_reorder(drag.index, target, tw);
                                             drag.index = target;
                                         }
+                                        view.slide
+                                            .set(drag.index, (tab_x0 - slot_x0(drag.index)) as f32);
+                                        view.raised = Some(drag.index);
+                                        start_slide = true;
+                                        should_redraw = true;
                                     }
                                 }
                             }
@@ -1638,6 +1744,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 if drag_handled {
                     if hide_tooltip {
                         cancel_tooltip(hwnd, inner);
+                    }
+                    if start_slide {
+                        start_slide_timer(hwnd, inner);
                     }
                     if should_redraw {
                         invalidate_strip(hwnd, hollow_body);
@@ -1709,6 +1818,36 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
 
         WM_TIMER => {
+            if wparam.0 == TIMER_SLIDE {
+                if let Some(inner) = get_inner(hwnd) {
+                    let moving = {
+                        let mut v = inner.view.borrow_mut();
+                        let now = Instant::now();
+                        let dt = v.slide_tick.map_or(SLIDE_FRAME_MS as f32, |t| {
+                            now.duration_since(t).as_secs_f32() * 1000.0
+                        });
+                        v.slide_tick = Some(now);
+                        let pinned = v
+                            .drag_tab
+                            .filter(|d| d.active && d.tear_off.is_none() && !d.tear_off_requested)
+                            .map(|d| d.index);
+                        let moving = v.slide.step(dt, pinned);
+                        if !moving {
+                            v.slide_tick = None;
+                            if pinned.is_none() {
+                                v.raised = None;
+                            }
+                        }
+                        moving
+                    };
+                    if !moving {
+                        // SAFETY: stops this frame's own animation timer.
+                        let _ = unsafe { KillTimer(Some(hwnd), TIMER_SLIDE) };
+                    }
+                    invalidate_strip(hwnd, inner.hollow_body);
+                }
+                return LRESULT(0);
+            }
             if wparam.0 == TIMER_TOOLTIP {
                 let _ = unsafe { KillTimer(Some(hwnd), TIMER_TOOLTIP) };
                 if let Some(inner) = get_inner(hwnd) {
@@ -1877,9 +2016,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             let is_attached = !v.detached.get(i).copied().unwrap_or(true);
                             let attached_count = v.detached.iter().filter(|&&d| !d).count();
                             if is_attached && attached_count >= 2 {
+                                let sl = layout::strip_layout(w, tab_count, dpi, scroll_x);
+                                let tab_x0 = sl.tabs_left + i as i32 * sl.tab_w - sl.scroll_x
+                                    + v.slide.offset_px(i);
                                 v.drag_tab = Some(TabDrag {
                                     index: i,
                                     start_x: x,
+                                    grab_dx: x - tab_x0,
                                     active: false,
                                     tear_off: None,
                                     tear_off_requested: false,
@@ -1998,6 +2141,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         });
                     } else if !drag.tear_off_requested {
                         inner.queue.borrow_mut().push_back(FrameMsg::FinishTabDrag);
+                        if drag.active {
+                            start_slide_timer(hwnd, inner);
+                        }
                     }
                     if had_drop_ind {
                         invalidate_strip(hwnd, inner.hollow_body);
@@ -2029,7 +2175,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let (aborted_tear_off, need_redraw) = {
                     let mut v = inner.view.borrow_mut();
                     v.pressed_hit = None;
-                    let tear_off = v.drag_tab.take().and_then(|d| d.tear_off);
+                    let drag = v.drag_tab.take();
+                    let tear_off = drag.and_then(|d| d.tear_off);
+                    if drag.is_some() && !v.slide.is_settled(None) {
+                        // Capture lost mid-drag: let the tabs settle instead of freezing.
+                        v.slide_tick = None;
+                        let _ = unsafe { SetTimer(Some(hwnd), TIMER_SLIDE, SLIDE_FRAME_MS, None) };
+                    }
                     let had_drop = v.drop_indicator.take().is_some();
                     let had_hover = v.hover != Hit::Nothing;
                     if had_hover {
@@ -2198,6 +2350,20 @@ mod tests {
         assert_eq!(menu_cmd_to_msg(CMD_MERGE_ALL, 0), Some(FrameMsg::MergeAll));
         assert_eq!(menu_cmd_to_msg(0, 0), None);
         assert_eq!(menu_cmd_to_msg(99, 0), None);
+    }
+
+    #[test]
+    fn moved_index_follows_a_drag_reorder() {
+        // [A B C D], A dragged to slot 2 -> [B C A D]
+        assert_eq!(
+            (0..4).map(|i| moved_index(i, 0, 2)).collect::<Vec<_>>(),
+            vec![2, 0, 1, 3]
+        );
+        // [A B C D], D dragged to slot 1 -> [A D B C]
+        assert_eq!(
+            (0..4).map(|i| moved_index(i, 3, 1)).collect::<Vec<_>>(),
+            vec![0, 2, 3, 1]
+        );
     }
 
     #[test]

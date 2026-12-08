@@ -6,6 +6,7 @@
 //! tự khôi phục style cửa sổ Office nếu host gặp sự cố.
 
 mod com;
+mod keys;
 mod office;
 mod pipe_client;
 mod sink;

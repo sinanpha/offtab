@@ -248,6 +248,38 @@ pub(crate) unsafe fn get_bool_prop(disp: &IDispatch, name: &str) -> Option<bool>
     out
 }
 
+/// Reads an indexed property that yields a `VARIANT_BOOL` (Word's `Selection.Information(n)`).
+pub(crate) unsafe fn get_bool_prop_with_arg(
+    disp: &IDispatch,
+    name: &str,
+    arg: i32,
+) -> Option<bool> {
+    let dispid = get_dispid(disp, name)?;
+    let mut argv = variant_from_i32(arg);
+    let params = DISPPARAMS {
+        rgvarg: &mut argv,
+        rgdispidNamedArgs: std::ptr::null_mut(),
+        cArgs: 1,
+        cNamedArgs: 0,
+    };
+    let mut result = VARIANT::default();
+    disp.Invoke(
+        dispid,
+        &GUID::zeroed(),
+        LOCALE_USER_DEFAULT,
+        DISPATCH_PROPERTYGET,
+        &params,
+        Some(&mut result),
+        None,
+        None,
+    )
+    .ok()?;
+    let inner = &result.Anonymous.Anonymous;
+    let out = (inner.vt == VT_BOOL).then(|| inner.Anonymous.boolVal.as_bool());
+    let _ = VariantClear(&mut result);
+    out
+}
+
 /// Writes a `VARIANT_BOOL` property. Returns `false` on any COM failure.
 pub(crate) unsafe fn put_bool_prop(disp: &IDispatch, name: &str, value: bool) -> bool {
     let Some(dispid) = get_dispid(disp, name) else {

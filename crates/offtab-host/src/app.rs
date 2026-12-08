@@ -1408,6 +1408,9 @@ impl App {
                     }
                 }
             }
+            IpcEvent::Client(ClientMsg::CycleTab { hwnd: raw, forward }) => {
+                self.cycle_tab(raw, forward);
+            }
             IpcEvent::Client(ClientMsg::WindowClosed { hwnd: raw }) => {
                 if !win::window::is_window(HWND(raw as *mut c_void)) {
                     self.remove_dead_hwnd(raw);
@@ -1882,6 +1885,35 @@ impl App {
             } else {
                 self.sync_group(app);
             }
+        }
+    }
+
+    /// Ctrl+Tab / Ctrl+Shift+Tab from the add-in: select the next / previous tab on the strip
+    /// of the group that holds `raw`, wrapping around like Chrome.
+    fn cycle_tab(&mut self, raw: isize, forward: bool) {
+        let Some(app) = self.model.app_of(raw) else {
+            return;
+        };
+        if app == AppKind::PowerPoint && self.ppt_slideshow_suspended {
+            return;
+        }
+        let next = self.model.group(app).and_then(|group| {
+            let order = visual_order(group);
+            let current = group
+                .active
+                .and_then(|a| order.iter().position(|&i| i == a))
+                .or_else(|| {
+                    order
+                        .iter()
+                        .position(|&i| group.tabs.get(i).is_some_and(|t| t.hwnd == raw))
+                })?;
+            layout::cycle_index(order.len(), current, forward)
+        });
+        crate::trace::log(format_args!(
+            "cycle tab {app:?} forward={forward} -> {next:?}"
+        ));
+        if let Some(visual_index) = next {
+            self.handle(app, FrameMsg::SelectTab(visual_index));
         }
     }
 
@@ -2621,6 +2653,41 @@ mod tests {
         assert_eq!(app.model.group(AppKind::Word).unwrap().active, Some(0));
         app.handle(AppKind::Word, FrameMsg::SelectTab(1));
         assert_eq!(app.model.group(AppKind::Word).unwrap().active, Some(1));
+    }
+
+    #[test]
+    fn ctrl_tab_cycles_through_attached_tabs_and_wraps() {
+        let mut app = App::new(true, PersistedState::default());
+        for (hwnd, title) in [(101, "A - Word"), (103, "B - Word"), (105, "C - Word")] {
+            app.model.add(
+                AppKind::Word,
+                Tab {
+                    hwnd,
+                    title: title.into(),
+                    path: None,
+                    original: WindowStyles::default(),
+                    original_rect: Rect::default(),
+                    state: TabState::Attached,
+                },
+            );
+        }
+        let active = |app: &App| app.model.group(AppKind::Word).unwrap().active;
+        let cycle = |app: &mut App, forward| {
+            app.handle_ipc_event(IpcEvent::Client(ClientMsg::CycleTab { hwnd: 101, forward }))
+        };
+        cycle(&mut app, true);
+        assert_eq!(active(&app), Some(1));
+        cycle(&mut app, true);
+        cycle(&mut app, true);
+        assert_eq!(active(&app), Some(0), "wraps past the last tab");
+        cycle(&mut app, false);
+        assert_eq!(active(&app), Some(2), "Ctrl+Shift+Tab wraps backwards");
+        // Unknown window: nothing happens.
+        app.handle_ipc_event(IpcEvent::Client(ClientMsg::CycleTab {
+            hwnd: 999,
+            forward: true,
+        }));
+        assert_eq!(active(&app), Some(2));
     }
 
     #[test]

@@ -461,9 +461,171 @@ pub fn detached_window_rect(
     (rect, cursor_x - rect.left, cursor_y - rect.top)
 }
 
+/// Strip position after `current` when cycling with Ctrl+Tab (`forward`) or Ctrl+Shift+Tab,
+/// wrapping around like Chrome. `None` when there is nothing to switch to.
+pub fn cycle_index(len: usize, current: usize, forward: bool) -> Option<usize> {
+    if len < 2 || current >= len {
+        return None;
+    }
+    Some(if forward {
+        (current + 1) % len
+    } else {
+        (current + len - 1) % len
+    })
+}
+
+/// Time for a sliding tab to cover half of its remaining distance.
+pub const TAB_SLIDE_HALF_LIFE_MS: f32 = 24.0;
+
+/// Chrome-style sliding tabs: how far (in px) each strip position is drawn from its slot.
+///
+/// When the dragged tab passes a neighbour, that neighbour jumps to its new slot in the
+/// model but is drawn where it was and glides the rest of the way; the dragged tab itself
+/// follows the cursor and glides into its slot when released.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TabSlide {
+    offsets: Vec<f32>,
+}
+
+impl TabSlide {
+    /// Matches the number of tabs; a different count drops every animation in flight.
+    pub fn sync_len(&mut self, len: usize) {
+        if self.offsets.len() != len {
+            self.offsets = vec![0.0; len];
+        }
+    }
+
+    /// The tab at `from` moved to `to`; the tabs in between shifted one slot (`tab_w` px).
+    pub fn on_reorder(&mut self, from: usize, to: usize, tab_w: i32) {
+        let len = self.offsets.len();
+        if from >= len || to >= len || from == to {
+            return;
+        }
+        let moved = self.offsets.remove(from);
+        self.offsets.insert(to, moved);
+        let w = tab_w as f32;
+        if to > from {
+            for o in &mut self.offsets[from..to] {
+                *o += w;
+            }
+        } else {
+            for o in &mut self.offsets[to + 1..=from] {
+                *o -= w;
+            }
+        }
+    }
+
+    pub fn set(&mut self, index: usize, px: f32) {
+        if let Some(o) = self.offsets.get_mut(index) {
+            *o = px;
+        }
+    }
+
+    pub fn offset_px(&self, index: usize) -> i32 {
+        self.offsets.get(index).map_or(0, |o| o.round() as i32)
+    }
+
+    pub fn offsets_px(&self) -> Vec<i32> {
+        self.offsets.iter().map(|o| o.round() as i32).collect()
+    }
+
+    /// Moves every tab but `pinned` (the one under the cursor) `dt_ms` closer to its slot.
+    /// Returns `true` while something still has to move.
+    pub fn step(&mut self, dt_ms: f32, pinned: Option<usize>) -> bool {
+        let keep = 0.5f32.powf(dt_ms.max(0.0) / TAB_SLIDE_HALF_LIFE_MS);
+        let mut moving = false;
+        for (i, o) in self.offsets.iter_mut().enumerate() {
+            if Some(i) == pinned {
+                continue;
+            }
+            *o *= keep;
+            if o.abs() < 0.5 {
+                *o = 0.0;
+            } else {
+                moving = true;
+            }
+        }
+        moving
+    }
+
+    /// `true` when nothing but `pinned` is away from its slot.
+    pub fn is_settled(&self, pinned: Option<usize>) -> bool {
+        self.offsets
+            .iter()
+            .enumerate()
+            .all(|(i, &o)| Some(i) == pinned || o == 0.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cycle_index_wraps_both_ways() {
+        assert_eq!(cycle_index(3, 0, true), Some(1));
+        assert_eq!(cycle_index(3, 2, true), Some(0));
+        assert_eq!(cycle_index(3, 0, false), Some(2));
+        assert_eq!(cycle_index(3, 1, false), Some(0));
+        assert_eq!(cycle_index(1, 0, true), None);
+        assert_eq!(cycle_index(3, 5, true), None);
+    }
+
+    #[test]
+    fn slide_reorder_right_keeps_passed_tabs_where_they_were_drawn() {
+        let mut s = TabSlide::default();
+        s.sync_len(4);
+        // Tab 0 dragged to slot 2: tabs 1 and 2 now sit one slot left of where they were.
+        s.on_reorder(0, 2, 100);
+        assert_eq!(s.offsets_px(), vec![100, 100, 0, 0]);
+    }
+
+    #[test]
+    fn slide_reorder_left_shifts_passed_tabs_back() {
+        let mut s = TabSlide::default();
+        s.sync_len(4);
+        s.on_reorder(3, 1, 100);
+        assert_eq!(s.offsets_px(), vec![0, 0, -100, -100]);
+    }
+
+    #[test]
+    fn slide_reorder_carries_an_unfinished_animation_along() {
+        let mut s = TabSlide::default();
+        s.sync_len(3);
+        s.set(2, 40.0);
+        s.on_reorder(2, 0, 100);
+        // The moved tab keeps its own offset; the passed ones gain a slot each.
+        assert_eq!(s.offsets_px(), vec![40, -100, -100]);
+    }
+
+    #[test]
+    fn slide_settles_in_about_120_ms_and_leaves_the_pinned_tab_alone() {
+        let mut s = TabSlide::default();
+        s.sync_len(3);
+        s.on_reorder(0, 1, 200);
+        s.set(1, 55.0);
+        let mut t = 0.0;
+        while s.step(16.0, Some(1)) {
+            t += 16.0;
+            assert!(t < 400.0, "never settled");
+        }
+        assert!(t <= 200.0, "took {t} ms");
+        assert_eq!(s.offset_px(0), 0);
+        assert_eq!(s.offset_px(1), 55);
+        assert!(s.is_settled(Some(1)));
+        assert!(!s.is_settled(None));
+    }
+
+    #[test]
+    fn slide_resets_when_the_tab_count_changes() {
+        let mut s = TabSlide::default();
+        s.sync_len(2);
+        s.set(0, 30.0);
+        s.sync_len(2);
+        assert_eq!(s.offset_px(0), 30);
+        s.sync_len(3);
+        assert_eq!(s.offsets_px(), vec![0, 0, 0]);
+    }
 
     fn r(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
         Rect {

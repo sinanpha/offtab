@@ -35,6 +35,17 @@ enum WorkerCmd {
     Shutdown,
 }
 
+/// Queues messages for the pipe worker from any thread (e.g. Office's UI thread).
+#[derive(Clone)]
+pub(crate) struct ClientSender(Sender<WorkerCmd>);
+
+impl ClientSender {
+    /// `false` when the worker is gone (host never answered or already died).
+    pub(crate) fn send(&self, msg: ClientMsg) -> bool {
+        self.0.send(WorkerCmd::Send(msg)).is_ok()
+    }
+}
+
 pub struct AddinClient {
     app: AppKind,
     pid: u32,
@@ -93,6 +104,10 @@ impl AddinClient {
             handle: Some(handle),
             sink: None,
         }
+    }
+
+    pub(crate) fn sender(&self) -> Option<ClientSender> {
+        self.tx.clone().map(ClientSender)
     }
 
     pub fn send_windows(&self, windows: Vec<OfficeWindowInfo>) {
