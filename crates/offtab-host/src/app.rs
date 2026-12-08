@@ -85,6 +85,10 @@ pub struct App {
     /// painted turns "+" / File > Open into one instant switch instead of a visible build-up.
     reveal: Vec<PendingReveal>,
     group_drag: Option<GroupDrag>,
+    /// Size of the document when its move/size loop began, and whether the loop has since
+    /// changed it (a resize by its edge, never a group drop).
+    doc_drag_size: Option<(i32, i32)>,
+    doc_drag_resized: bool,
 }
 
 struct PendingReveal {
@@ -150,6 +154,8 @@ impl App {
             zfix: Vec::new(),
             reveal: Vec::new(),
             group_drag: None,
+            doc_drag_size: None,
+            doc_drag_resized: false,
         }
     }
 
@@ -1013,8 +1019,10 @@ impl App {
         let raw = hwnd.0 as isize;
         let arranged = win::window::is_arranged(hwnd);
         let in_loop = win::window::is_in_move_size(hwnd);
-        if in_loop {
+        if in_loop && self.doc_dragging != Some(raw) {
             self.doc_dragging = Some(raw);
+            self.doc_drag_size = None;
+            self.doc_drag_resized = false;
         }
         let Some(frame) = self.frames.get(&gid) else {
             return false;
@@ -1023,6 +1031,11 @@ impl App {
             // Dragging or resizing the document: the strip rides right above it. Even a
             // snapped document resized along its shared edge stays put, strip included.
             frame.move_group_to(frame.group_rect_around_document(actual), true);
+            if in_loop {
+                if let Some((x, y)) = win::window::cursor_pos() {
+                    self.doc_drag_step(gid, x, y, (actual.width(), actual.height()));
+                }
+            }
             return true;
         }
         if arranged {
@@ -1054,9 +1067,15 @@ impl App {
         if self.is_ppt_suspended(gid) || self.doc_dragging != Some(raw) {
             return;
         }
-        // The user let go of the document: settle the group on its final rect (or on the
-        // Snap zone it was dropped into) and re-fit the cloaked tabs.
+        // The user let go of the document: over another strip of the app the whole group
+        // joins it; otherwise settle the group on its final rect (or on the Snap zone it was
+        // dropped into) and re-fit the cloaked tabs.
         self.doc_dragging = None;
+        if let Some((x, y)) = win::window::cursor_pos() {
+            if self.doc_drag_end(gid, x, y) {
+                return;
+            }
+        }
         if let (Some(frame), Some(actual)) =
             (self.frames.get(&gid), win::window::visible_rect(hwnd))
         {
@@ -1067,6 +1086,86 @@ impl App {
                     frame.move_group_to(zone, false);
                 } else {
                     frame.move_group_to(frame.group_rect_around_document(actual), false);
+                }
+            }
+        }
+    }
+
+    /// Group `gid`'s document is in its move/size loop, `size` big, the cursor at `(x, y)`.
+    /// Dragged by its own title bar, another strip of the app under the cursor shows where the
+    /// whole group would land.
+    fn doc_drag_step(&mut self, gid: GroupId, x: i32, y: i32, size: (i32, i32)) {
+        if self.group_drag.is_some_and(|d| d.group != gid) {
+            // A tab is being dragged off some strip.
+            return;
+        }
+        match self.doc_drag_size {
+            None => self.doc_drag_size = Some(size),
+            Some(start) if start != size => self.doc_drag_resized = true,
+            Some(_) => {}
+        }
+        if self.doc_drag_resized {
+            self.clear_doc_drag(gid);
+            return;
+        }
+        let target = self.group_drag.and_then(|d| d.target);
+        self.group_drag = Some(GroupDrag {
+            group: gid,
+            source: gid,
+            target,
+        });
+        self.tear_off_moved(x, y);
+    }
+
+    /// The title-bar drag of group `gid`'s document ended with the cursor at `(x, y)`. Over a
+    /// strip showing a drop slot, every tab of the group moves there (returns `true`).
+    fn doc_drag_end(&mut self, gid: GroupId, x: i32, y: i32) -> bool {
+        self.doc_drag_size = None;
+        if std::mem::take(&mut self.doc_drag_resized) {
+            self.clear_doc_drag(gid);
+            return false;
+        }
+        if !self
+            .group_drag
+            .is_some_and(|d| d.group == gid && d.source == gid)
+        {
+            return false;
+        }
+        // Settle the target at the final point (a strip the cursor just left goes back down).
+        self.tear_off_moved(x, y);
+        let drag = self.group_drag.take();
+        for frame in self.frames.values() {
+            frame.set_drop_indicator(None);
+        }
+        let target = drag
+            .and_then(|d| d.target)
+            .and_then(|tg| self.drop_target_at(gid, x, y, Some(tg)));
+        crate::trace::log(format_args!(
+            "title-bar drag of {gid:?} ended at ({x}, {y}): drop on {target:?}"
+        ));
+        match target {
+            Some(t) => {
+                self.end_group_drag(gid, Some(t));
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Ends group `gid`'s title-bar drag with no drop: a strip showing the slot goes back down.
+    fn clear_doc_drag(&mut self, gid: GroupId) {
+        let Some(drag) = self
+            .group_drag
+            .filter(|d| d.group == gid && d.source == gid)
+        else {
+            return;
+        };
+        self.group_drag = None;
+        if let Some(tg) = drag.target {
+            if let Some(f) = self.frames.get(&tg) {
+                f.set_drop_indicator(None);
+                if let Some(doc) = self.active_doc(tg) {
+                    win::window::place_behind(f.hwnd(), doc);
                 }
             }
         }
@@ -1981,6 +2080,18 @@ impl App {
                 }
             }
             FrameMsg::MergeAll => self.merge_all(gid),
+            FrameMsg::DropGroupOn { target, slot } => {
+                // The strip was moved by its empty area and let go on another strip.
+                let tg = self
+                    .frames
+                    .iter()
+                    .find(|(_, f)| f.hwnd() == target)
+                    .map(|(&g, _)| g)
+                    .filter(|&tg| tg != gid && self.group_app(tg) == Some(app));
+                if let Some(tg) = tg {
+                    self.end_group_drag(gid, Some((tg, slot)));
+                }
+            }
             FrameMsg::ReorderTab { from, to } => {
                 if self.model.reorder(gid, from, to) {
                     self.refresh_strip(gid);
@@ -3128,6 +3239,113 @@ mod tests {
             doc2.hwnd(),
             "the old target strip no longer floats over the dragged window"
         );
+    }
+
+    /// Two Word groups with real (hidden) frames: g1 = [1601] at a known place, g2 =
+    /// [1603, 1605].
+    fn two_groups_with_frames() -> (App, GroupId, GroupId) {
+        let mut app = App::new(true, PersistedState::default());
+        let g1 = add(&mut app, AppKind::Word, 1601, "A - Word");
+        add(&mut app, AppKind::Word, 1603, "B - Word");
+        add(&mut app, AppKind::Word, 1605, "C - Word");
+        let g2 = app.model.split_off(1603).unwrap();
+        app.model.move_tab(1605, g2, 1);
+        app.frames.insert(g1, Frame::create(AppKind::Word).unwrap());
+        app.frames.insert(g2, Frame::create(AppKind::Word).unwrap());
+        // Off every monitor, so the test flashes nothing on screen, but shown: a hidden strip
+        // is a minimized group's and takes no drop.
+        app.frames[&g1].set_geometry(Rect {
+            left: -20_000,
+            top: -20_000,
+            right: -19_200,
+            bottom: -19_400,
+        });
+        app.frames[&g1].set_tabs(vec!["A".into()], Some(0));
+        app.frames[&g1].show();
+        // g2 is the one dragged: on top, right above g1.
+        win::window::place_above(app.frames[&g2].hwnd(), app.frames[&g1].hwnd());
+        (app, g1, g2)
+    }
+
+    fn strip_point(app: &App, gid: GroupId) -> (i32, i32) {
+        let f = &app.frames[&gid];
+        let r = f.rect().unwrap();
+        (
+            r.left + 20,
+            r.top + layout::scale(STRIP_HEIGHT_DIP, f.dpi()) / 2,
+        )
+    }
+
+    #[test]
+    fn letting_go_of_a_title_bar_drag_over_another_strip_merges_the_whole_group() {
+        let (mut app, g1, g2) = two_groups_with_frames();
+        let (x, y) = strip_point(&app, g1);
+        // g1's strip is showing the drop slot for the dragged document's group.
+        app.group_drag = Some(GroupDrag {
+            group: g2,
+            source: g2,
+            target: Some(g1),
+        });
+
+        assert!(app.doc_drag_end(g2, x, y));
+
+        assert_eq!(app.model.groups_of(AppKind::Word), vec![g1]);
+        assert_eq!(app.group_hwnds(g1), vec![1603, 1605, 1601]);
+        assert!(app.group_drag.is_none());
+    }
+
+    #[test]
+    fn dragging_a_document_onto_another_strip_shows_the_drop_slot_and_merges() {
+        let (mut app, g1, g2) = two_groups_with_frames();
+        let (x, y) = strip_point(&app, g1);
+
+        app.doc_drag_step(g2, x, y + 300, (800, 600));
+        app.doc_drag_step(g2, x, y, (800, 600));
+        assert_eq!(app.group_drag.and_then(|d| d.target), Some(g1));
+
+        assert!(app.doc_drag_end(g2, x, y));
+        assert_eq!(app.model.groups_of(AppKind::Word), vec![g1]);
+    }
+
+    /// Resizing a document runs the same move/size loop: its edge reaching another strip
+    /// must not fold the group in.
+    #[test]
+    fn resizing_a_document_onto_another_strip_never_merges() {
+        let (mut app, g1, g2) = two_groups_with_frames();
+        let (x, y) = strip_point(&app, g1);
+
+        app.doc_drag_step(g2, x, y + 300, (800, 600));
+        app.doc_drag_step(g2, x, y, (800, 640));
+        assert_eq!(app.group_drag.and_then(|d| d.target), None);
+
+        assert!(!app.doc_drag_end(g2, x, y));
+        assert_eq!(app.model.groups_of(AppKind::Word), vec![g1, g2]);
+    }
+
+    #[test]
+    fn a_strip_let_go_on_another_strip_merges_its_whole_group_there() {
+        let (mut app, g1, g2) = two_groups_with_frames();
+        let target = app.frames[&g1].hwnd();
+
+        app.handle(g2, FrameMsg::DropGroupOn { target, slot: 1 });
+
+        assert_eq!(app.model.groups_of(AppKind::Word), vec![g1]);
+        assert_eq!(app.group_hwnds(g1), vec![1601, 1603, 1605]);
+    }
+
+    #[test]
+    fn letting_go_of_a_title_bar_drag_elsewhere_just_moves_the_group() {
+        let (mut app, g1, g2) = two_groups_with_frames();
+        app.group_drag = Some(GroupDrag {
+            group: g2,
+            source: g2,
+            target: Some(g1),
+        });
+
+        assert!(!app.doc_drag_end(g2, -30_000, -30_000));
+
+        assert_eq!(app.model.groups_of(AppKind::Word), vec![g1, g2]);
+        assert!(app.group_drag.is_none());
     }
 
     #[test]

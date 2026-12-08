@@ -1,8 +1,6 @@
 //! Pure layout geometry for the tab strip, hit testing and window-frame zones.
 //! No Win32 types here: coordinates are plain `i32` pixels, DPI-scaled on demand.
 
-use crate::model::GroupId;
-
 pub const STRIP_HEIGHT_DIP: i32 = 34;
 pub const TAB_MIN_W_DIP: i32 = 84;
 pub const TAB_MAX_W_DIP: i32 = 240;
@@ -467,13 +465,13 @@ pub fn detached_window_rect(
 /// each candidate group's frame as (group, client rect on screen, tab count, scroll offset),
 /// nearest in z-order first; the first strip whose drop corridor (from 16 DIP above the strip
 /// to 20 DIP below it) holds `(x, y)` wins. The dragged group `exclude` is never a target.
-pub fn drop_target(
-    strips: &[(GroupId, Rect, usize, i32)],
-    exclude: GroupId,
+pub fn drop_target<K: Copy + PartialEq>(
+    strips: &[(K, Rect, usize, i32)],
+    exclude: K,
     x: i32,
     y: i32,
     dpi: u32,
-) -> Option<(GroupId, usize)> {
+) -> Option<(K, usize)> {
     let above = scale(16, dpi);
     let below = scale(STRIP_HEIGHT_DIP + 20, dpi);
     strips
@@ -587,6 +585,7 @@ impl TabSlide {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::GroupId;
 
     #[test]
     fn drop_target_picks_the_strip_under_the_cursor_and_skips_the_dragged_group() {

@@ -16,10 +16,11 @@ use windows::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, RGN_DIFF,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetCapture, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TME_NONCLIENT,
-    TRACKMOUSEEVENT,
+    GetAsyncKeyState, GetCapture, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE,
+    TME_NONCLIENT, TRACKMOUSEEVENT, VK_ESCAPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
@@ -35,10 +36,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOWPOS, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE,
     WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN,
-    WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NCRBUTTONUP, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE,
-    WM_SIZE, WM_TIMER, WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
+    WM_MOVING, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK,
+    WM_NCLBUTTONDOWN, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NCRBUTTONUP, WM_PAINT, WM_RBUTTONUP,
+    WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_CLIPCHILDREN,
+    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
 };
 
 use crate::preview::{PreviewCard, TabPreview};
@@ -90,6 +91,12 @@ pub enum FrameMsg {
         screen_y: i32,
         drop: bool,
     },
+    /// The strip was moved by its empty area and let go on strip window `target` of the
+    /// same app: the whole group joins that strip's group at `slot`.
+    DropGroupOn {
+        target: HWND,
+        slot: usize,
+    },
 }
 
 /// A group frame following the cursor (a torn-off tab's new group, or this group itself).
@@ -137,6 +144,8 @@ struct ViewState {
     tracking_nc_leave: bool,
     was_minimized: bool,
     in_size_move: bool,
+    /// While the strip is moved by its empty area: the other strip showing the drop slot.
+    group_drop: Option<HWND>,
     suppress_doc_sync: bool,
     last_doc_rect: Option<(isize, Rect)>,
     last_rgn_key: Option<(i32, i32, i32, i32, i32, i32)>,
@@ -189,6 +198,7 @@ impl Frame {
                 tracking_nc_leave: false,
                 was_minimized: false,
                 in_size_move: false,
+                group_drop: None,
                 suppress_doc_sync: false,
                 last_doc_rect: None,
                 last_rgn_key: None,
@@ -569,18 +579,7 @@ impl Frame {
 
     /// Shows or hides the vertical accent drop indicator on the tab strip (for drag-to-reattach).
     pub fn set_drop_indicator(&self, slot: Option<usize>) {
-        let changed = {
-            let mut v = self.inner.view.borrow_mut();
-            if v.drop_indicator == slot {
-                false
-            } else {
-                v.drop_indicator = slot;
-                true
-            }
-        };
-        if changed {
-            invalidate_strip(self.hwnd, self.inner.hollow_body);
-        }
+        set_drop_slot(self.hwnd, &self.inner, slot);
     }
 
     /// Tab count and horizontal scroll offset of the strip (to find drop slots on it).
@@ -1179,6 +1178,133 @@ fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+fn set_drop_slot(hwnd: HWND, inner: &FrameInner, slot: Option<usize>) {
+    let changed = {
+        let mut v = inner.view.borrow_mut();
+        if v.drop_indicator == slot {
+            false
+        } else {
+            v.drop_indicator = slot;
+            true
+        }
+    };
+    if changed {
+        invalidate_strip(hwnd, inner.hollow_body);
+    }
+}
+
+/// `other` when it is another strip of the same app as `hwnd`, made on this thread.
+fn peer_frame<'a>(hwnd: HWND, other: HWND) -> Option<&'a FrameInner> {
+    if other == hwnd || other.0.is_null() {
+        return None;
+    }
+    // SAFETY: read-only thread query on a window handle; a dead handle yields 0.
+    let thread = unsafe { GetWindowThreadProcessId(other, None) };
+    // SAFETY: plain thread id query.
+    if thread != unsafe { GetCurrentThreadId() } {
+        return None;
+    }
+    let class = crate::win::window::window_class(other)?;
+    if Some(class) != crate::win::window::window_class(hwnd) {
+        return None;
+    }
+    get_inner(other)
+}
+
+/// Strip `hwnd` is being moved by its empty area (Windows' move loop), the cursor at
+/// `(x, y)`: another strip of the app under the cursor shows where the whole group would
+/// land, raised above this group to stay in sight. The host's loop is blocked meanwhile, so
+/// the moving strip does this itself.
+fn group_move_step(hwnd: HWND, inner: &FrameInner, x: i32, y: i32) {
+    use crate::win::window::{
+        higher_in_zorder, is_drop_target_visible_under, next_in_zorder, place_above, place_behind,
+    };
+    let (current, own_doc) = {
+        let v = inner.view.borrow();
+        (v.group_drop, v.active_doc)
+    };
+    let current = current.filter(|&t| peer_frame(hwnd, t).is_some());
+    // The raised strip first, then the others nearest below this one.
+    let mut candidates: Vec<HWND> = current.into_iter().collect();
+    let mut cur = hwnd;
+    for _ in 0..1024 {
+        cur = next_in_zorder(cur);
+        if cur.0.is_null() {
+            break;
+        }
+        if Some(cur) != current && peer_frame(hwnd, cur).is_some() {
+            candidates.push(cur);
+        }
+    }
+    let strips: Vec<(HWND, Rect, usize, i32)> = candidates
+        .into_iter()
+        .filter_map(|h| {
+            let other = peer_frame(hwnd, h)?;
+            let v = other.view.borrow();
+            // SAFETY: read-only state queries on a live window of this thread.
+            let shown = unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() };
+            if v.was_minimized || !shown {
+                return None;
+            }
+            Some((h, client_rect_screen(h)?, v.titles.len(), v.scroll_x))
+        })
+        .collect();
+    let target = layout::drop_target(&strips, hwnd, x, y, window_dpi(hwnd)).filter(|&(t, _)| {
+        Some(t) == current || {
+            let doc = peer_frame(hwnd, t).and_then(|o| o.view.borrow().active_doc);
+            is_drop_target_visible_under(hwnd, t, doc, x, y)
+        }
+    });
+    let new = target.map(|(t, _)| t);
+    inner.view.borrow_mut().group_drop = new;
+    if current != new {
+        if let Some(old) = current {
+            if let Some(o) = peer_frame(hwnd, old) {
+                set_drop_slot(old, o, None);
+                let doc = o.view.borrow().active_doc;
+                if let Some(doc) = doc {
+                    place_behind(old, doc);
+                }
+            }
+        }
+    }
+    if let Some((t, slot)) = target {
+        if let Some(o) = peer_frame(hwnd, t) {
+            set_drop_slot(t, o, Some(slot));
+        }
+        if current != new {
+            place_above(t, own_doc.map_or(hwnd, |d| higher_in_zorder(hwnd, d)));
+        }
+    }
+}
+
+/// Strip `hwnd`'s move by its empty area ended (`cancelled`: by Esc, back where it began).
+/// Let go on another strip, it asks the host to fold the whole group in there.
+fn group_move_end(hwnd: HWND, inner: &FrameInner, cancelled: bool) {
+    let Some(t) = inner.view.borrow_mut().group_drop.take() else {
+        return;
+    };
+    let Some(o) = peer_frame(hwnd, t) else {
+        return;
+    };
+    let slot = o.view.borrow().drop_indicator;
+    set_drop_slot(t, o, None);
+    match slot {
+        Some(slot) if !cancelled => {
+            inner
+                .queue
+                .borrow_mut()
+                .push_back(FrameMsg::DropGroupOn { target: t, slot });
+        }
+        _ => {
+            let doc = o.view.borrow().active_doc;
+            if let Some(doc) = doc {
+                crate::win::window::place_behind(t, doc);
+            }
+        }
+    }
+}
+
 fn get_inner<'a>(hwnd: HWND) -> Option<&'a FrameInner> {
     // SAFETY: pointer was stored via `Rc::into_raw` in WM_NCCREATE and cleared in WM_NCDESTROY.
     let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as usize as *const FrameInner;
@@ -1401,13 +1527,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 cancel_tooltip(hwnd, inner);
                 let mut view = inner.view.borrow_mut();
                 view.in_size_move = true;
+                view.group_drop = None;
                 hide_inactive_docs(&view);
             }
             LRESULT(0)
         }
 
+        WM_MOVING => {
+            if let Some(inner) = get_inner(hwnd) {
+                let moving = inner.view.borrow().in_size_move;
+                if moving {
+                    if let Some((x, y)) = crate::win::window::cursor_pos() {
+                        group_move_step(hwnd, inner, x, y);
+                    }
+                }
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
         WM_EXITSIZEMOVE => {
             if let Some(inner) = get_inner(hwnd) {
+                // SAFETY: plain key state query. Esc ends Windows' move loop with the strip put
+                // back where it began.
+                let cancelled = unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } < 0;
+                group_move_end(hwnd, inner, cancelled);
                 {
                     let mut view = inner.view.borrow_mut();
                     view.in_size_move = false;
@@ -2295,6 +2438,90 @@ mod tests {
             frame.inner.queue.borrow().back(),
             Some(FrameMsg::TearOffMoved { .. })
         ));
+    }
+
+    /// A shown frame of `app` with two tabs, off every monitor at `(left, top)` so the test
+    /// flashes nothing on screen. Frames created later sit above it in z-order.
+    fn shown_frame(app: AppKind, left: i32, top: i32) -> Frame {
+        let frame = Frame::create(app).expect("frame window");
+        frame.set_geometry(Rect {
+            left,
+            top,
+            right: left + 800,
+            bottom: top + 600,
+        });
+        frame.set_tabs(vec!["A".into(), "B".into()], Some(0));
+        frame.show();
+        frame
+    }
+
+    fn on_strip(frame: &Frame) -> (i32, i32) {
+        let r = frame.rect().unwrap();
+        (
+            r.left + 20,
+            r.top + layout::scale(layout::STRIP_HEIGHT_DIP, frame.dpi()) / 2,
+        )
+    }
+
+    /// Moving a strip by its empty area over another strip of the app shows the drop slot
+    /// there; letting go asks the host to fold the whole group into that strip's group.
+    #[test]
+    fn moving_a_strip_over_another_strip_of_the_app_drops_the_group_there() {
+        let target = shown_frame(AppKind::Word, -25_000, -25_000);
+        let mover = shown_frame(AppKind::Word, -24_000, -24_000);
+        let (x, y) = on_strip(&target);
+
+        group_move_step(mover.hwnd, &mover.inner, x, y);
+        assert_eq!(target.inner.view.borrow().drop_indicator, Some(0));
+
+        group_move_end(mover.hwnd, &mover.inner, false);
+        assert_eq!(target.inner.view.borrow().drop_indicator, None);
+        assert_eq!(
+            mover.drain_msgs(),
+            vec![FrameMsg::DropGroupOn {
+                target: target.hwnd,
+                slot: 0
+            }]
+        );
+    }
+
+    #[test]
+    fn moving_a_strip_on_past_another_strip_takes_the_drop_slot_away() {
+        let target = shown_frame(AppKind::Word, -27_000, -27_000);
+        let mover = shown_frame(AppKind::Word, -26_000, -26_000);
+        let (x, y) = on_strip(&target);
+
+        group_move_step(mover.hwnd, &mover.inner, x, y);
+        group_move_step(mover.hwnd, &mover.inner, x, y + 400);
+        assert_eq!(target.inner.view.borrow().drop_indicator, None);
+
+        group_move_end(mover.hwnd, &mover.inner, false);
+        assert!(mover.drain_msgs().is_empty());
+    }
+
+    /// Esc puts the strip back where the move started: nothing is merged.
+    #[test]
+    fn a_cancelled_strip_move_drops_nothing() {
+        let target = shown_frame(AppKind::Word, -29_000, -29_000);
+        let mover = shown_frame(AppKind::Word, -28_000, -28_000);
+        let (x, y) = on_strip(&target);
+
+        group_move_step(mover.hwnd, &mover.inner, x, y);
+        group_move_end(mover.hwnd, &mover.inner, true);
+
+        assert_eq!(target.inner.view.borrow().drop_indicator, None);
+        assert!(mover.drain_msgs().is_empty());
+    }
+
+    #[test]
+    fn a_strip_of_another_app_takes_no_group_drop() {
+        let target = shown_frame(AppKind::Excel, -31_000, -31_000);
+        let mover = shown_frame(AppKind::Word, -30_000, -30_000);
+        let (x, y) = on_strip(&target);
+
+        group_move_step(mover.hwnd, &mover.inner, x, y);
+
+        assert_eq!(target.inner.view.borrow().drop_indicator, None);
     }
 
     fn tearing_off_frame() -> Frame {

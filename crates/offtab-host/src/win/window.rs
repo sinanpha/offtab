@@ -20,6 +20,14 @@ pub fn next_in_zorder(hwnd: HWND) -> HWND {
     unsafe { GetWindow(hwnd, GW_HWNDNEXT) }.unwrap_or_default()
 }
 
+/// The cursor position in screen coordinates.
+pub fn cursor_pos() -> Option<(i32, i32)> {
+    let mut pt = windows::Win32::Foundation::POINT::default();
+    // SAFETY: valid out-pointer for a read-only cursor query.
+    unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt) }.ok()?;
+    Some((pt.x, pt.y))
+}
+
 /// Whichever of `a` and `b` is higher in the z-order (`b` when `a` is not found above it).
 pub fn higher_in_zorder(a: HWND, b: HWND) -> HWND {
     let mut cur = a;
