@@ -20,6 +20,7 @@ use crate::frame::{Frame, FrameMsg};
 use crate::ipc::IpcEvent;
 use crate::office_com;
 use crate::paths;
+use crate::preview::TabPreview;
 use crate::watch::WatchEvent;
 use crate::win;
 
@@ -2251,7 +2252,7 @@ impl App {
         let all_titles = self.model.display_titles(app);
         let order = visual_order(group);
         let titles: Vec<String> = order.iter().map(|&i| all_titles[i].clone()).collect();
-        let tooltips = build_tooltips(group, &all_titles, &order);
+        let previews = build_previews(group, &all_titles, &order);
         let detached: Vec<bool> = order
             .iter()
             .map(|&i| group.tabs[i].state == TabState::Detached)
@@ -2260,7 +2261,7 @@ impl App {
             .active
             .and_then(|a| order.iter().position(|&idx| idx == a));
         frame.set_tabs_with_states(titles, detached, visual_active);
-        frame.set_tooltips(tooltips);
+        frame.set_previews(previews);
         frame.redraw();
     }
 
@@ -2284,7 +2285,7 @@ impl App {
         let all_titles = self.model.display_titles(app);
         let order = visual_order(group);
         let titles: Vec<String> = order.iter().map(|&i| all_titles[i].clone()).collect();
-        let tooltips = build_tooltips(group, &all_titles, &order);
+        let previews = build_previews(group, &all_titles, &order);
         let detached: Vec<bool> = order
             .iter()
             .map(|&i| group.tabs[i].state == TabState::Detached)
@@ -2310,7 +2311,7 @@ impl App {
         let dragging_tab = frame.is_dragging_tab();
 
         frame.set_tabs_with_states(titles, detached, visual_active);
-        frame.set_tooltips(tooltips);
+        frame.set_previews(previews);
         frame.set_group_docs(active_hwnd, all_attached.clone());
 
         if minimized_group {
@@ -2472,14 +2473,21 @@ fn remove_detached_path(set: &mut BTreeSet<String>, path: &str) -> bool {
     set.len() != before
 }
 
-fn build_tooltips(group: &Group, all_titles: &[String], order: &[usize]) -> Vec<String> {
+/// Hover card contents per tab, in strip order: name, where the file lives, and the window
+/// to show a live thumbnail of (none for the active tab: it is already on screen).
+fn build_previews(group: &Group, all_titles: &[String], order: &[usize]) -> Vec<TabPreview> {
     order
         .iter()
         .map(|&i| {
-            let title = &all_titles[i];
-            match group.tabs[i].path.as_deref() {
-                Some(path) if !path.is_empty() => format!("{title}\n{path}"),
-                _ => title.clone(),
+            let tab = &group.tabs[i];
+            TabPreview {
+                title: all_titles[i].clone(),
+                subtitle: tab
+                    .path
+                    .as_deref()
+                    .map(offtab_core::model::location_label)
+                    .unwrap_or_default(),
+                source: (group.active != Some(i)).then_some(tab.hwnd),
             }
         })
         .collect()

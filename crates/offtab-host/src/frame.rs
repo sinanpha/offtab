@@ -39,8 +39,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
 };
 
+use crate::preview::{PreviewCard, TabPreview};
 use crate::render::{TabStripRenderer, ThemeMode};
-use crate::tooltip::TooltipPopup;
 
 /// `WM_MOUSELEAVE` from `winuser.h` (delivered after `TrackMouseEvent(TME_LEAVE)`).
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -48,6 +48,8 @@ const CMD_DETACH: u32 = 1;
 const CMD_REATTACH: u32 = 2;
 const TIMER_TOOLTIP: usize = 1;
 const TOOLTIP_DELAY_MS: u32 = 450;
+/// Delay before the hover card follows the mouse to the next tab while it is showing.
+const TOOLTIP_SWAP_DELAY_MS: u32 = 30;
 
 /// User action translated from a mouse click, drag, or tab context menu in the tab strip.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -94,7 +96,7 @@ struct TabDrag {
 
 struct ViewState {
     titles: Vec<String>,
-    tooltips: Vec<String>,
+    previews: Vec<TabPreview>,
     detached: Vec<bool>,
     active: Option<usize>,
     active_doc: Option<HWND>,
@@ -121,7 +123,7 @@ struct FrameInner {
     hollow_body: bool,
     view: RefCell<ViewState>,
     renderer: RefCell<Option<TabStripRenderer>>,
-    tooltip: RefCell<TooltipPopup>,
+    tooltip: RefCell<PreviewCard>,
     queue: RefCell<VecDeque<FrameMsg>>,
 }
 
@@ -143,7 +145,7 @@ impl Frame {
             hollow_body,
             view: RefCell::new(ViewState {
                 titles: Vec::new(),
-                tooltips: Vec::new(),
+                previews: Vec::new(),
                 detached: Vec::new(),
                 active: None,
                 active_doc: None,
@@ -164,7 +166,7 @@ impl Frame {
                 refocus_on_up: None,
             }),
             renderer: RefCell::new(None),
-            tooltip: RefCell::new(TooltipPopup::new()),
+            tooltip: RefCell::new(PreviewCard::new()),
             queue: RefCell::new(VecDeque::new()),
         });
 
@@ -413,8 +415,14 @@ impl Frame {
         let dpi = window_dpi(self.hwnd);
         let mut view = self.inner.view.borrow_mut();
         let active_or_count_changed = view.active != active || view.titles.len() != titles.len();
-        if view.tooltips.len() != titles.len() {
-            view.tooltips = titles.clone();
+        if view.previews.len() != titles.len() {
+            view.previews = titles
+                .iter()
+                .map(|t| TabPreview {
+                    title: t.clone(),
+                    ..TabPreview::default()
+                })
+                .collect();
         }
         view.titles = titles;
         view.detached = detached;
@@ -436,9 +444,10 @@ impl Frame {
         }
     }
 
-    /// Sets per-tab hover tooltip strings (e.g. display title + full file path).
-    pub fn set_tooltips(&self, tooltips: Vec<String>) {
-        self.inner.view.borrow_mut().tooltips = tooltips;
+    /// Sets what each tab's hover card shows (name, location, window to thumbnail),
+    /// in strip order.
+    pub fn set_previews(&self, previews: Vec<TabPreview>) {
+        self.inner.view.borrow_mut().previews = previews;
     }
 
     /// Associates the active Office window and every attached Office window in this group
@@ -1438,6 +1447,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let mut hollow_body = false;
             let mut arm_tooltip = false;
             let mut hide_tooltip = false;
+            let mut swap_tooltip = false;
             if let Some(inner) = get_inner(hwnd) {
                 hollow_body = inner.hollow_body;
                 let (x, y) = lparam_xy(lparam);
@@ -1558,8 +1568,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     Hit::Tab(i) | Hit::TabClose(i) => {
                         if view.tooltip_tab != Some(i) {
                             view.tooltip_tab = Some(i);
-                            hide_tooltip = true;
-                            arm_tooltip = true;
+                            // Like Chrome: once a card is up, moving to the next tab swaps
+                            // it at once instead of hiding and waiting again.
+                            if inner.tooltip.borrow().is_visible() {
+                                swap_tooltip = true;
+                            } else {
+                                hide_tooltip = true;
+                                arm_tooltip = true;
+                            }
                         }
                     }
                     _ => {
@@ -1580,9 +1596,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     inner.tooltip.borrow_mut().hide();
                 }
             }
-            if arm_tooltip {
-                // SAFETY: one-shot hover tooltip delay on this live frame handle.
-                let _ = unsafe { SetTimer(Some(hwnd), TIMER_TOOLTIP, TOOLTIP_DELAY_MS, None) };
+            if arm_tooltip || swap_tooltip {
+                let delay = if swap_tooltip {
+                    TOOLTIP_SWAP_DELAY_MS
+                } else {
+                    TOOLTIP_DELAY_MS
+                };
+                // SAFETY: one-shot hover card delay on this live frame handle.
+                let _ = unsafe { SetTimer(Some(hwnd), TIMER_TOOLTIP, delay, None) };
             }
             if need_track {
                 let mut tme = TRACKMOUSEEVENT {
@@ -1610,23 +1631,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             None
                         } else {
                             v.tooltip_tab.and_then(|idx| {
-                                let text = v.tooltips.get(idx)?.clone();
-                                if text.is_empty() {
+                                let preview = v.previews.get(idx)?.clone();
+                                if preview.title.trim().is_empty() {
                                     return None;
                                 }
-                                Some((idx, text, v.titles.len(), v.scroll_x))
+                                Some((idx, preview, v.titles.len(), v.scroll_x))
                             })
                         }
                     };
-                    if let Some((idx, text, tab_count, scroll_x)) = payload {
+                    if let Some((idx, preview, tab_count, scroll_x)) = payload {
                         if let Some(frame_rect) = client_rect_screen(hwnd) {
                             let dpi = window_dpi(hwnd);
                             let sl =
                                 layout::strip_layout(frame_rect.width(), tab_count, dpi, scroll_x);
                             let tab_x0 =
                                 sl.tabs_left + (idx as i32).saturating_mul(sl.tab_w) - sl.scroll_x;
-                            let tab_cx = (tab_x0 + sl.tab_w / 2).clamp(sl.tabs_left, sl.tabs_right);
-                            let anchor_x = frame_rect.left + tab_cx;
+                            // Card's left edge lines up with the tab, as in Chrome.
+                            let anchor_x = frame_rect.left + tab_x0.max(sl.tabs_left);
                             let anchor_y = frame_rect.top
                                 + layout::scale(layout::STRIP_HEIGHT_DIP, dpi)
                                 + layout::scale(4, dpi);
@@ -1639,7 +1660,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             inner
                                 .tooltip
                                 .borrow_mut()
-                                .show(&text, anchor_x, anchor_y, dpi, theme);
+                                .show(&preview, anchor_x, anchor_y, dpi, theme);
                         }
                     }
                 }

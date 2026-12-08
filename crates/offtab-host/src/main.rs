@@ -6,9 +6,9 @@ mod ipc;
 mod nonclient;
 mod office_com;
 mod paths;
+mod preview;
 mod render;
 mod restore;
-mod tooltip;
 mod trace;
 mod watch;
 mod win;
@@ -181,7 +181,9 @@ fn run_host(
     let mut msg = MSG::default();
     // SAFETY: standard Win32 message loop for the host UI thread.
     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
-        let is_timer = msg.message == WM_TIMER;
+        // Only the thread timers below (no window) are the host's own ticks; a window's timer
+        // (the tab strip's hover-card delay) must reach that window's procedure.
+        let is_timer = msg.message == WM_TIMER && msg.hwnd.0.is_null();
         if msg.message != watch::WM_APP_WATCH_WAKE
             && msg.message != ipc::WM_APP_IPC_WAKE
             && msg.message != office_com::WM_APP_COM_WAKE

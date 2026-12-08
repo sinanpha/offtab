@@ -293,9 +293,65 @@ impl Model {
     }
 }
 
+/// Where a document lives, for the tab hover card: the folder of a local or UNC path, or
+/// just the host of a web (SharePoint / OneDrive) address. Empty when there is no folder.
+pub fn location_label(path: &str) -> String {
+    let p = path.trim();
+    let lower = p.to_ascii_lowercase();
+    if let Some(rest) = ["https://", "http://"]
+        .iter()
+        .find_map(|scheme| lower.starts_with(scheme).then(|| &p[scheme.len()..]))
+    {
+        return rest.split(['/', '?', '#']).next().unwrap_or("").to_string();
+    }
+    match p.rfind(['\\', '/']) {
+        Some(0) | None => String::new(),
+        Some(i) => {
+            let dir = &p[..i];
+            // "C:" alone reads badly: keep the root separator.
+            if dir.len() == 2 && dir.ends_with(':') {
+                p[..=i].to_string()
+            } else {
+                dir.to_string()
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn location_label_is_the_folder_of_a_local_path() {
+        assert_eq!(
+            location_label(r"D:\Work\Reports\Q4.xlsx"),
+            r"D:\Work\Reports"
+        );
+        assert_eq!(location_label(r"C:\Book1.xlsx"), "C:\\");
+        assert_eq!(
+            location_label("\\\\server\\share\\a.docx"),
+            "\\\\server\\share"
+        );
+    }
+
+    #[test]
+    fn location_label_is_the_host_of_a_web_address() {
+        assert_eq!(
+            location_label("https://contoso.sharepoint.com/sites/x/Shared%20Documents/a.xlsx"),
+            "contoso.sharepoint.com"
+        );
+        assert_eq!(
+            location_label("HTTPS://d.docs.live.net/abc/b.docx"),
+            "d.docs.live.net"
+        );
+    }
+
+    #[test]
+    fn location_label_is_empty_without_a_folder() {
+        assert_eq!(location_label("Book1"), "");
+        assert_eq!(location_label("  "), "");
+    }
 
     fn tab(hwnd: Hwnd, title: &str, path: Option<&str>) -> Tab {
         Tab {
