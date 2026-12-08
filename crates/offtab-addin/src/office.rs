@@ -14,14 +14,19 @@ use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, MAX_PATH};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWINDOWATTRIBUTE,
 };
-use windows::Win32::System::Com::{IDispatch, DISPATCH_PROPERTYGET, DISPPARAMS};
+use windows::Win32::System::Com::{
+    IDispatch, DISPATCH_METHOD, DISPATCH_PROPERTYGET, DISPATCH_PROPERTYPUT, DISPPARAMS,
+};
+use windows::Win32::System::Ole::DISPID_PROPERTYPUT;
 
 const LOCALE_USER_DEFAULT: u32 = 0x0400;
 use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::System::Variant::{
-    VariantClear, VARIANT, VARIANT_0_0, VT_BSTR, VT_DISPATCH, VT_I4, VT_INT,
+    VariantClear, VARENUM, VARIANT, VARIANT_0_0, VT_BOOL, VT_BSTR, VT_BYREF, VT_DISPATCH, VT_I4,
+    VT_INT,
 };
+use windows::Win32::Foundation::{VARIANT_FALSE, VARIANT_TRUE};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, SWP_FRAMECHANGED,
@@ -169,7 +174,10 @@ unsafe fn invoke_prop_get(disp: &IDispatch, name: &str) -> Option<VARIANT> {
     Some(result)
 }
 
-unsafe fn get_item_dispatch(collection: &IDispatch, index_1_based: i32) -> Option<IDispatch> {
+pub(crate) unsafe fn get_item_dispatch(
+    collection: &IDispatch,
+    index_1_based: i32,
+) -> Option<IDispatch> {
     let dispid = get_dispid(collection, "Item")?;
     let mut arg = variant_from_i32(index_1_based);
     let mut params = DISPPARAMS {
@@ -179,11 +187,12 @@ unsafe fn get_item_dispatch(collection: &IDispatch, index_1_based: i32) -> Optio
         cNamedArgs: 0,
     };
     let mut result = VARIANT::default();
+    // `Item` is a method on some collections (Word's `Documents`) and a property on others.
     let hr = collection.Invoke(
         dispid,
         &GUID::zeroed(),
         LOCALE_USER_DEFAULT,
-        DISPATCH_PROPERTYGET,
+        DISPATCH_METHOD | DISPATCH_PROPERTYGET,
         &mut params,
         Some(&mut result),
         None,
@@ -207,14 +216,14 @@ fn variant_from_i32(value: i32) -> VARIANT {
     v
 }
 
-unsafe fn get_dispatch_prop(disp: &IDispatch, name: &str) -> Option<IDispatch> {
+pub(crate) unsafe fn get_dispatch_prop(disp: &IDispatch, name: &str) -> Option<IDispatch> {
     let mut v = invoke_prop_get(disp, name)?;
     let out = variant_to_dispatch(&v);
     let _ = VariantClear(&mut v);
     out
 }
 
-unsafe fn get_i32_prop(disp: &IDispatch, name: &str) -> Option<i32> {
+pub(crate) unsafe fn get_i32_prop(disp: &IDispatch, name: &str) -> Option<i32> {
     let mut v = invoke_prop_get(disp, name)?;
     let inner = &v.Anonymous.Anonymous;
     let out = if inner.vt == VT_I4 {
@@ -228,7 +237,47 @@ unsafe fn get_i32_prop(disp: &IDispatch, name: &str) -> Option<i32> {
     out
 }
 
-unsafe fn get_string_prop(disp: &IDispatch, name: &str) -> Option<String> {
+/// Reads a `VARIANT_BOOL` property (`VT_BOOL`); `None` on any COM failure.
+pub(crate) unsafe fn get_bool_prop(disp: &IDispatch, name: &str) -> Option<bool> {
+    let mut v = invoke_prop_get(disp, name)?;
+    let inner = &v.Anonymous.Anonymous;
+    let out = (inner.vt == VT_BOOL).then(|| inner.Anonymous.boolVal.as_bool());
+    let _ = VariantClear(&mut v);
+    out
+}
+
+/// Writes a `VARIANT_BOOL` property. Returns `false` on any COM failure.
+pub(crate) unsafe fn put_bool_prop(disp: &IDispatch, name: &str, value: bool) -> bool {
+    let Some(dispid) = get_dispid(disp, name) else {
+        return false;
+    };
+    let mut arg = VARIANT::default();
+    {
+        let inner: &mut VARIANT_0_0 = &mut arg.Anonymous.Anonymous;
+        inner.vt = VT_BOOL;
+        inner.Anonymous.boolVal = if value { VARIANT_TRUE } else { VARIANT_FALSE };
+    }
+    let mut named = DISPID_PROPERTYPUT;
+    let params = DISPPARAMS {
+        rgvarg: &mut arg,
+        rgdispidNamedArgs: &mut named,
+        cArgs: 1,
+        cNamedArgs: 1,
+    };
+    disp.Invoke(
+        dispid,
+        &GUID::zeroed(),
+        LOCALE_USER_DEFAULT,
+        DISPATCH_PROPERTYPUT,
+        &params,
+        None,
+        None,
+        None,
+    )
+    .is_ok()
+}
+
+pub(crate) unsafe fn get_string_prop(disp: &IDispatch, name: &str) -> Option<String> {
     let mut v = invoke_prop_get(disp, name)?;
     let inner = &v.Anonymous.Anonymous;
     let out = if inner.vt == VT_BSTR {
@@ -241,10 +290,17 @@ unsafe fn get_string_prop(disp: &IDispatch, name: &str) -> Option<String> {
     out
 }
 
-unsafe fn variant_to_dispatch(v: &VARIANT) -> Option<IDispatch> {
+pub(crate) unsafe fn variant_to_dispatch(v: &VARIANT) -> Option<IDispatch> {
     let inner = &v.Anonymous.Anonymous;
     if inner.vt == VT_DISPATCH {
         inner.Anonymous.pdispVal.as_ref().cloned()
+    } else if inner.vt == VARENUM(VT_DISPATCH.0 | VT_BYREF.0) {
+        let pp = inner.Anonymous.ppdispVal;
+        if pp.is_null() {
+            None
+        } else {
+            (*pp).as_ref().cloned()
+        }
     } else {
         None
     }

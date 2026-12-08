@@ -28,6 +28,15 @@ pub const IID_IDTEXTENSIBILITY2: GUID = GUID::from_u128(0xB65AD801_ABAF_11D0_BB8
 
 static DLL_LOCK_COUNT: AtomicI32 = AtomicI32::new(0);
 
+/// Keeps the DLL loaded while a COM object it implements is alive.
+pub(crate) fn dll_lock() {
+    DLL_LOCK_COUNT.fetch_add(1, Ordering::SeqCst);
+}
+
+pub(crate) fn dll_unlock() {
+    DLL_LOCK_COUNT.fetch_sub(1, Ordering::SeqCst);
+}
+
 pub fn can_unload_now() -> HRESULT {
     if DLL_LOCK_COUNT.load(Ordering::SeqCst) <= 0 {
         S_OK
@@ -240,6 +249,7 @@ struct ConnectState {
     app: Option<AppKind>,
     application_raw: usize,
     client: Option<AddinClient>,
+    word_events: Option<crate::word_events::Connection>,
 }
 
 #[repr(C)]
@@ -259,6 +269,7 @@ impl OffTabConnect {
                 app: None,
                 application_raw: 0,
                 client: None,
+                word_events: None,
             }),
         }))
     }
@@ -268,6 +279,11 @@ impl OffTabConnect {
             Ok(g) => g,
             Err(poison) => poison.into_inner(),
         };
+        if let Some(conn) = guard.word_events.take() {
+            // SAFETY: shutdown paths run on Office's UI thread (OnBeginShutdown /
+            // OnDisconnection / final Release).
+            unsafe { conn.disconnect() };
+        }
         if let Some(mut client) = guard.client.take() {
             client.shutdown();
         }
@@ -378,6 +394,7 @@ unsafe extern "system" fn connect_on_connection(
     let Some(app) = detect_current_app() else {
         return S_OK;
     };
+    crate::word_events::trace_connect(app, connect_mode, application.is_null());
 
     let initial_windows = query_open_windows(application, app);
     let host_exe = dll_sibling_host_path(crate::dll_hmodule());
@@ -389,6 +406,12 @@ unsafe extern "system" fn connect_on_connection(
     };
     guard.app = Some(app);
     guard.client = Some(client);
+
+    // Word only: keep blank tabs from being silently replaced (see `word_events`).
+    if app == AppKind::Word && !application.is_null() && guard.word_events.is_none() {
+        let borrowed = std::mem::ManuallyDrop::new(IDispatch::from_raw(application));
+        guard.word_events = crate::word_events::connect(&borrowed);
+    }
 
     // Chỉ giữ tham chiếu IDispatch tạm thời khi connect_mode == ext_cm_Startup (1),
     // và giải phóng NGAY trong OnStartupComplete để không chặn Office thoát tiến trình.
