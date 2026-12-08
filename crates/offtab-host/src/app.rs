@@ -119,9 +119,10 @@ impl App {
         }
     }
 
-    /// Conceals an inactive attached tab. Excel tabs are DWM-cloaked through the add-in sink
-    /// (instant, flash-free switching); everything else, or Excel without a sink, falls back
-    /// to `adopt::hide_inactive_tab`.
+    /// Conceals an inactive attached tab. Excel and Word tabs are DWM-cloaked through the
+    /// add-in sink (instant, flash-free switching, and a new document waiting for its reveal
+    /// stays cloaked instead of being hidden and repainted); PowerPoint, or any app without a
+    /// sink, falls back to `adopt::hide_inactive_tab`.
     fn conceal_inactive_tab(
         taskbar_hidden: &mut BTreeSet<isize>,
         app: AppKind,
@@ -130,7 +131,7 @@ impl App {
         doc_rect: Option<Rect>,
     ) {
         let other_raw = other.0 as isize;
-        let cloaked = app == AppKind::Excel
+        let cloaked = matches!(app, AppKind::Excel | AppKind::Word)
             && doc_rect.is_some_and(|dr| adopt::cloak_inactive_tab(other, active, dr));
         if !cloaked {
             let hidden_known = taskbar_hidden.contains(&other_raw);
