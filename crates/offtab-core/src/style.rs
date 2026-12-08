@@ -19,14 +19,17 @@ pub struct WindowStyles {
     pub ex_style: u32,
 }
 
-const MANAGED_STYLE_STRIP: u32 = WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+/// Only the Windows caption and resize frame go: Office draws its own minimize / maximize
+/// buttons from `WS_MINIMIZEBOX` / `WS_MAXIMIZEBOX`, so those stay and the host maps the
+/// resulting minimize / maximize of a document onto its whole tab group.
+const MANAGED_STYLE_STRIP: u32 = WS_CAPTION | WS_THICKFRAME;
 const MANAGED_EX_STRIP: u32 = WS_EX_APPWINDOW | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE;
 const RESTORED_STYLE_ADD: u32 =
     WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
 const RESTORED_EX_ADD: u32 = WS_EX_WINDOWEDGE | WS_EX_APPWINDOW;
 
-/// Styles for a window OffTab manages: strips the frame bits. WS_POPUP and
-/// WS_SYSMENU are always kept (see the spike note in the tests).
+/// Styles for a window OffTab manages: strips the caption and resize frame. WS_POPUP,
+/// WS_SYSMENU and the minimize / maximize boxes are always kept (see the tests).
 pub fn managed(original: WindowStyles) -> WindowStyles {
     WindowStyles {
         style: original.style & !MANAGED_STYLE_STRIP,
@@ -82,12 +85,19 @@ mod tests {
     }
 
     #[test]
-    fn managed_strips_exactly_the_four_style_bits() {
+    fn managed_strips_only_caption_and_resize_frame() {
         let m = managed(typical_word_window());
         assert_eq!(m.style & WS_CAPTION, 0);
         assert_eq!(m.style & WS_THICKFRAME, 0);
-        assert_eq!(m.style & WS_MINIMIZEBOX, 0);
-        assert_eq!(m.style & WS_MAXIMIZEBOX, 0);
+    }
+
+    #[test]
+    fn managed_keeps_office_minimize_and_maximize_buttons() {
+        // Office draws its own title-bar buttons from these bits: without them its
+        // minimize / maximize buttons disappear and only the close button is left.
+        let m = managed(typical_word_window());
+        assert_ne!(m.style & WS_MINIMIZEBOX, 0);
+        assert_ne!(m.style & WS_MAXIMIZEBOX, 0);
     }
 
     #[test]

@@ -914,6 +914,16 @@ impl App {
         let Some(frame) = self.frames.get(&app) else {
             return;
         };
+        if win::window::is_zoomed(hwnd) && !win::window::is_iconic(frame.hwnd()) {
+            // Office's own maximize button, a double-click on its title bar or Win+Up
+            // maximized the document itself (it would cover the strip): undo that and
+            // maximize / restore the whole group instead, exactly like the strip's button.
+            crate::trace::log(format_args!("doc 0x{raw:x} maximized by Office -> group toggle"));
+            win::window::show_normal(hwnd);
+            self.last_moved_fix.remove(&raw);
+            self.handle(app, FrameMsg::ToggleMaximize);
+            return;
+        }
         if frame.is_in_size_move()
             || win::window::is_iconic(frame.hwnd())
             || win::window::is_iconic(hwnd)
