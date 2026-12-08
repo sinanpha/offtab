@@ -4,14 +4,15 @@ use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetWindow,
-    GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
-    IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync, GA_ROOTOWNER, GUITHREADINFO,
-    GUI_INMOVESIZE, GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT, GW_OWNER, HWND_TOP, SC_MINIMIZE,
-    SHOW_WINDOW_CMD, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNA,
-    SW_SHOWNORMAL, WINDOWPLACEMENT, WM_CLOSE, WM_SYSCOMMAND, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetPropW,
+    GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW,
+    RemovePropW, SetForegroundWindow, SetPropW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    ShowWindowAsync, GA_ROOTOWNER, GUITHREADINFO, GUI_INMOVESIZE, GWL_EXSTYLE, GWL_STYLE,
+    GW_HWNDNEXT, GW_OWNER, HWND_TOP, SC_MINIMIZE, SHOW_WINDOW_CMD, SWP_ASYNCWINDOWPOS,
+    SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNA, SW_SHOWNORMAL, WINDOWPLACEMENT, WM_CLOSE,
+    WM_SYSCOMMAND, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 
 /// The window directly below `hwnd` in the z-order (null at the bottom).
@@ -74,6 +75,32 @@ pub fn is_in_move_size(hwnd: HWND) -> bool {
         return false;
     }
     (info.flags.0 & GUI_INMOVESIZE.0) != 0 && info.hwndMoveSize == hwnd
+}
+
+/// Marks (or unmarks) `hwnd` as an Office window OffTab manages, via the `MANAGED_PROP`
+/// window property. Window properties work across processes, so the add-in in Office's own
+/// process and a later `--restore-all` run can both read it.
+pub fn set_managed_mark(hwnd: HWND, on: bool) {
+    let name = windows::core::HSTRING::from(offtab_core::style::MANAGED_PROP);
+    // SAFETY: plain property write / removal on a (possibly stale) handle; failures are harmless.
+    unsafe {
+        if on {
+            let _ = SetPropW(
+                hwnd,
+                &name,
+                Some(windows::Win32::Foundation::HANDLE(std::ptr::dangling_mut())),
+            );
+        } else {
+            let _ = RemovePropW(hwnd, &name);
+        }
+    }
+}
+
+/// True when `hwnd` carries OffTab's managed-window mark.
+pub fn has_managed_mark(hwnd: HWND) -> bool {
+    let name = windows::core::HSTRING::from(offtab_core::style::MANAGED_PROP);
+    // SAFETY: read-only property lookup; a stale handle just returns null.
+    !unsafe { GetPropW(hwnd, &name) }.0.is_null()
 }
 
 /// The visible bounds DWM gives `hwnd` (its window rect minus the invisible resize borders).
@@ -427,63 +454,6 @@ pub fn set_styles(hwnd: HWND, s: WindowStyles) {
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
         )
-    };
-}
-
-/// Updates `GWL_EXSTYLE` (toggling `WS_EX_APPWINDOW` / `WS_EX_TOOLWINDOW`) and notifies
-/// DWM/Shell asynchronously via `SWP_FRAMECHANGED | SWP_ASYNCWINDOWPOS` without stalling
-/// on Office's UI thread.
-pub fn set_ex_style_only(hwnd: HWND, ex_style: u32) {
-    // SAFETY: plain extended style write + async frame refresh on a live window handle.
-    unsafe {
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style as _);
-        let _ = SetWindowPos(
-            hwnd,
-            None,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE
-                | SWP_NOSIZE
-                | SWP_NOZORDER
-                | SWP_NOACTIVATE
-                | SWP_FRAMECHANGED
-                | SWP_ASYNCWINDOWPOS,
-        );
-    }
-}
-
-pub fn set_styles_and_rect(hwnd: HWND, s: WindowStyles, r: Option<Rect>) {
-    // SAFETY: plain style-word writes on a window handle; a stale hwnd fails harmlessly.
-    unsafe {
-        SetWindowLongPtrW(hwnd, GWL_STYLE, s.style as _);
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, s.ex_style as _);
-    }
-    let valid_rect = r.filter(|rect| rect.width() > 0 && rect.height() > 0);
-    // SAFETY: single SetWindowPos combines SWP_FRAMECHANGED with positioning so adoption
-    // incurs one cross-process round-trip instead of two.
-    let _ = unsafe {
-        match valid_rect {
-            Some(rect) => SetWindowPos(
-                hwnd,
-                None,
-                rect.left,
-                rect.top,
-                rect.width(),
-                rect.height(),
-                SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            ),
-            None => SetWindowPos(
-                hwnd,
-                None,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            ),
-        }
     };
 }
 

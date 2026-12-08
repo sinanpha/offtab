@@ -16,9 +16,9 @@ use crate::paths;
 use crate::restore::taskbar_set_tab;
 use crate::win::window::{
     get_rect, get_restore_rect, get_styles, hide_window_pos, is_iconic, is_visible, is_window,
-    is_zoomed, place_behind, post_close, raise_and_position, set_ex_style_only, set_foreground,
-    set_rect, set_styles, set_styles_and_rect, show_maximize, show_normal, show_restore,
-    show_window, show_window_na, window_text,
+    is_zoomed, place_behind, post_close, raise_and_position, set_foreground, set_managed_mark,
+    set_rect, set_styles, show_maximize, show_normal, show_restore, show_window, show_window_na,
+    window_text,
 };
 
 /// Rejects Windows' minimized `(-32000, -32000)` sentinel and degenerate tiny rects while
@@ -58,22 +58,20 @@ pub fn adopt(
     });
     state::save(&paths::state_file(), state)?;
 
-    // 2. If maximized or minimized, restore to normal state first so Windows releases
-    //    maximized bounds before we strip frame bits and position into `doc_rect`.
+    // 2. Mark it as managed (the safety nets look for this mark) before changing anything.
+    set_managed_mark(hwnd, true);
+
+    // 3. If maximized or minimized, restore to normal state first so Windows releases
+    //    maximized bounds before we position it into `doc_rect`.
     if is_zoomed(hwnd) || is_iconic(hwnd) {
         show_normal(hwnd);
     }
 
-    // 3. Re-read current styles (without WS_MAXIMIZE/WS_MINIMIZE) before applying managed
-    //    styles and positioning into `doc_rect` in a single SWP_FRAMECHANGED call.
-    //    Always keep `WS_EX_APPWINDOW` (and NEVER set `WS_EX_TOOLWINDOW` on Office windows,
-    //    because Excel's NetUI chrome collapses its Title Bar & Ribbon on tool windows!).
-    let current = get_styles(hwnd);
-    set_styles_and_rect(
-        hwnd,
-        style::with_taskbar_entry(style::managed(current), true),
-        is_valid_doc_rect(doc_rect).then_some(doc_rect),
-    );
+    // 4. Shell mode: the Office window keeps every style it has (caption, resize frame,
+    //    minimize / maximize boxes, ex-styles); OffTab only positions it below the strip.
+    if is_valid_doc_rect(doc_rect) {
+        set_rect(hwnd, doc_rect);
+    }
 
     if register_taskbar {
         taskbar_set_tab(hwnd, true);
@@ -94,6 +92,7 @@ pub fn adopt(
 pub fn release(tab: &Tab, state: &mut PersistedState) {
     let hwnd = HWND(tab.hwnd as *mut c_void);
     if is_window(hwnd) {
+        set_managed_mark(hwnd, false);
         cloak::uncloak_if_cloaked(hwnd);
         if is_iconic(hwnd) {
             show_restore(hwnd);
@@ -136,6 +135,7 @@ pub fn release(tab: &Tab, state: &mut PersistedState) {
 pub fn release_at(tab: &Tab, rect: Rect, activate: bool, state: &mut PersistedState) {
     let hwnd = HWND(tab.hwnd as *mut c_void);
     if is_window(hwnd) {
+        set_managed_mark(hwnd, false);
         cloak::uncloak_if_cloaked(hwnd);
         if is_iconic(hwnd) {
             show_restore(hwnd);
@@ -182,6 +182,7 @@ pub fn release_at(tab: &Tab, rect: Rect, activate: bool, state: &mut PersistedSt
 pub fn release_recycled(tab: &Tab, state: &mut PersistedState) {
     let hwnd = HWND(tab.hwnd as *mut c_void);
     if is_window(hwnd) {
+        set_managed_mark(hwnd, false);
         // Office may reuse this pooled window for the next document: it must not stay cloaked.
         cloak::uncloak_if_cloaked(hwnd);
         // Preserve the window's live WS_VISIBLE bit so we NEVER resurrect Word's hidden
@@ -207,23 +208,15 @@ pub fn release_recycled(tab: &Tab, state: &mut PersistedState) {
     }
 }
 
-/// Ensures an adopted Office window's taskbar/dock visibility matches `visible`.
-/// Chrome-style single-preview mode: only the active attached tab is visible (`WS_EX_APPWINDOW`,
-/// no `WS_EX_TOOLWINDOW`, `AddTab`), while inactive attached tabs set `WS_EX_TOOLWINDOW` and
-/// `DeleteTab`. Detached windows are released with normal styles so each gets its own preview.
-/// When `known_matches` is `true`, skips both `SetWindowLongPtrW` and the `ITaskbarList` COM RPC
-/// if `GWL_EXSTYLE` still matches.
+/// Ensures an adopted Office window's taskbar/dock entry matches `visible` through
+/// `ITaskbarList` only (shell mode never touches its ex-style). When `known_matches` is `true`
+/// the entry is already right and the COM round-trip is skipped.
 pub fn sync_taskbar_visible(hwnd: HWND, visible: bool, known_matches: bool) {
     if !is_window(hwnd) {
         return;
     }
-    let current = get_styles(hwnd);
-    let desired = style::with_taskbar_entry(current, visible);
-    let style_changed = desired.ex_style != current.ex_style;
-    if style_changed {
-        set_ex_style_only(hwnd, desired.ex_style);
-    }
-    if !known_matches || style_changed {
+    // Shell mode: only the taskbar entry changes, never the window's ex-style.
+    if !known_matches {
         taskbar_set_tab(hwnd, visible);
     }
 }

@@ -508,7 +508,7 @@ impl App {
                 self.clear_taskbar_tracking(app, raw);
                 tab.title = clean_tab_title(&tab.title, matched_path.as_deref(), app);
                 tab.path = matched_path;
-                // Older add-ins only cloak caption-stripped windows: retry now that it is.
+                // The add-in only cloaks adopted (marked) windows: retry now that it is.
                 let cloaked = prev_active.is_some() && (pre_cloaked || cloak::request(hwnd, true));
                 if let (true, Some(prev)) = (cloaked, prev_active) {
                     self.model.add(app, tab);

@@ -18,7 +18,6 @@ use std::time::{Duration, Instant};
 
 use offtab_core::app::AppKind;
 use offtab_core::sink::{sink_window_title, SINK_CLASS, SINK_OK, WM_OFFTAB_CLOAK, WM_OFFTAB_HOST};
-use offtab_core::style::{needs_restore, WindowStyles};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Threading::{
@@ -26,10 +25,9 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetAncestor, GetClassNameW,
-    GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow, MsgWaitForMultipleObjects, PeekMessageW,
-    PostThreadMessageW, RegisterClassExW, TranslateMessage, UnregisterClassW, GA_ROOT, GWL_EXSTYLE,
-    GWL_STYLE, HWND_MESSAGE, MSG, PM_REMOVE, QS_ALLINPUT, WINDOW_EX_STYLE, WINDOW_STYLE, WM_QUIT,
-    WNDCLASSEXW,
+    GetWindowThreadProcessId, IsWindow, MsgWaitForMultipleObjects, PeekMessageW,
+    PostThreadMessageW, RegisterClassExW, TranslateMessage, UnregisterClassW, GA_ROOT,
+    HWND_MESSAGE, MSG, PM_REMOVE, QS_ALLINPUT, WINDOW_EX_STYLE, WINDOW_STYLE, WM_QUIT, WNDCLASSEXW,
 };
 
 use crate::office::{set_cloak, uncloak_all_process_windows};
@@ -39,7 +37,7 @@ static HOST_PID: AtomicU32 = AtomicU32::new(0);
 /// Office app this process hosts (set once by `CloakSink::start`).
 static SINK_APP: Mutex<Option<AppKind>> = Mutex::new(None);
 /// Windows cloaked BEFORE the host adopted them (a new document painting its first frame).
-/// Any that is still not caption-stripped (= not managed by the host) after
+/// Any that still lacks the host's managed mark (= not adopted) after
 /// `PRE_CLOAK_LIMIT` is uncloaked by the sink itself.
 static PRE_CLOAKED: Mutex<Vec<(isize, Instant)>> = Mutex::new(Vec::new());
 const PRE_CLOAK_LIMIT: Duration = Duration::from_secs(3);
@@ -218,7 +216,7 @@ fn expire_pre_cloaked(app: AppKind) {
     for raw in expired {
         let h = HWND(raw as *mut c_void);
         if !is_cloakable(h, app) {
-            // Never adopted (still has its caption): make it visible again.
+            // Never adopted (no managed mark): make it visible again.
             set_cloak(h, false);
         }
     }
@@ -248,7 +246,7 @@ fn is_own_app_window(target: HWND, app: AppKind) -> bool {
     }
 }
 
-/// `true` when `target` is a live, OffTab-managed (caption-stripped) document window of
+/// `true` when `target` is a live, OffTab-managed (marked) document window of
 /// this process. Refusing anything else means a stray message can never hide a window
 /// OffTab does not manage.
 fn is_cloakable(target: HWND, app: AppKind) -> bool {
@@ -266,10 +264,7 @@ fn is_cloakable(target: HWND, app: AppKind) -> bool {
         if String::from_utf16_lossy(&buf[..len]) != app.window_class() {
             return false;
         }
-        needs_restore(WindowStyles {
-            style: GetWindowLongPtrW(target, GWL_STYLE) as u32,
-            ex_style: GetWindowLongPtrW(target, GWL_EXSTYLE) as u32,
-        })
+        crate::office::is_managed_window(target)
     }
 }
 

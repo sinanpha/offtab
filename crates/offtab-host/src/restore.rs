@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 
 use offtab_core::app::AppKind;
+use offtab_core::filter;
 use offtab_core::state::PersistedState;
 use offtab_core::style::{default_restored, needs_restore};
 use windows::Win32::Foundation::HWND;
@@ -11,7 +12,10 @@ use windows::Win32::UI::Shell::{ITaskbarList, TaskbarList};
 use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOW};
 
 use crate::win::discover::office_windows;
-use crate::win::window::{get_styles, is_window, set_rect, set_styles, window_class};
+use crate::win::window::{
+    get_styles, has_managed_mark, is_visible, is_window, set_managed_mark, set_rect, set_styles,
+    window_class, window_text,
+};
 
 /// Result of a `--restore-all` run. Skipping a healthy window is neither.
 pub struct Outcome {
@@ -20,9 +24,10 @@ pub struct Outcome {
     pub failed: usize,
 }
 
-/// Puts caption, frame and taskbar entry back on every Office window that lost them.
-/// Windows that already look normal are left untouched. Success is verified by reading
-/// the styles back, never by trusting a return value (UIPI silently blocks writes to
+/// Gives back every Office window OffTab managed: uncloaks it, clears the managed mark, puts
+/// its taskbar entry back and shows it, and repairs the caption / frame an older OffTab
+/// stripped. Windows that were never managed are left untouched. Style repairs are verified by
+/// reading the styles back, never by trusting a return value (UIPI silently blocks writes to
 /// elevated windows).
 pub fn restore_all() -> Outcome {
     let windows = match office_windows() {
@@ -41,22 +46,25 @@ pub fn restore_all() -> Outcome {
         restored: 0,
         failed: 0,
     };
-    for (hwnd, _kind, title) in windows {
+    for (hwnd, kind, title) in windows {
         // A tab cloaked by a still-running add-in must become visible again too.
         crate::cloak::uncloak_if_cloaked(hwnd);
+        let marked = has_managed_mark(hwnd);
         let current = get_styles(hwnd);
-        if !needs_restore(current) {
+        let stripped = needs_restore(current);
+        if !marked && !stripped {
             continue;
         }
-        set_styles(hwnd, default_restored(current));
-        if needs_restore(get_styles(hwnd)) {
-            eprintln!("không khôi phục được: {title}");
-            out.failed += 1;
-            continue;
+        set_managed_mark(hwnd, false);
+        if stripped {
+            set_styles(hwnd, default_restored(current));
+            if needs_restore(get_styles(hwnd)) {
+                eprintln!("không khôi phục được: {title}");
+                out.failed += 1;
+                continue;
+            }
         }
-        taskbar_set_tab(hwnd, true);
-        // SAFETY: no pointers; the return value is the previous visibility, not an error.
-        let _ = unsafe { ShowWindow(hwnd, SW_SHOW) };
+        give_back(hwnd, kind, &title);
         println!("đã khôi phục: {title}");
         out.restored += 1;
     }
@@ -67,8 +75,9 @@ pub fn restore_all() -> Outcome {
 /// Restores windows recorded as orphans by a previous host run that exited abnormally.
 ///
 /// Only touches a window when all three hold (Ruling R22): `IsWindow`, its class is an
-/// Office frame class, and `needs_restore` is true (protecting healthy windows if Windows
-/// recycled the HWND). Every orphan entry is cleared from `state.orphans` regardless.
+/// Office frame class, and it carries OffTab's managed mark or the caption / frame an older
+/// OffTab stripped (protecting healthy windows if Windows recycled the HWND). Every orphan
+/// entry is cleared from `state.orphans` regardless.
 pub fn restore_orphans(state: &mut PersistedState) -> Outcome {
     if state.orphans.is_empty() {
         return Outcome {
@@ -87,33 +96,48 @@ pub fn restore_orphans(state: &mut PersistedState) -> Outcome {
         if !is_window(hwnd) {
             continue;
         }
-        let is_office = window_class(hwnd)
+        let Some(kind) = window_class(hwnd)
             .as_deref()
             .and_then(AppKind::from_window_class)
-            .is_some();
-        if !is_office {
+        else {
             continue;
-        }
+        };
         crate::cloak::uncloak_if_cloaked(hwnd);
-        if !needs_restore(get_styles(hwnd)) {
+        let marked = has_managed_mark(hwnd);
+        let stripped = needs_restore(get_styles(hwnd));
+        if !marked && !stripped {
             continue;
         }
+        set_managed_mark(hwnd, false);
 
-        set_styles(hwnd, orphan.original);
-        if needs_restore(get_styles(hwnd)) {
-            eprintln!("không khôi phục được orphan HWND 0x{:X}", orphan.hwnd);
-            out.failed += 1;
-            continue;
+        if stripped {
+            set_styles(hwnd, orphan.original);
+            if needs_restore(get_styles(hwnd)) {
+                eprintln!("không khôi phục được orphan HWND 0x{:X}", orphan.hwnd);
+                out.failed += 1;
+                continue;
+            }
         }
 
         set_rect(hwnd, orphan.original_rect);
-        taskbar_set_tab(hwnd, true);
-        // SAFETY: no pointers; return value is previous visibility, not an error.
-        let _ = unsafe { ShowWindow(hwnd, SW_SHOW) };
+        give_back(hwnd, kind, &window_text(hwnd));
         out.restored += 1;
     }
 
     out
+}
+
+/// Puts a recovered window back on the taskbar and on screen. A hidden window is only shown
+/// when it holds a document: Word parks closed documents' windows hidden in an internal pool,
+/// and showing one of those leaves a visible zombie window that keeps Word from exiting.
+fn give_back(hwnd: HWND, kind: AppKind, title: &str) {
+    let holds_document = filter::extract_document_name(title, kind).is_some_and(|n| !n.is_empty());
+    if !is_visible(hwnd) && !holds_document {
+        return;
+    }
+    taskbar_set_tab(hwnd, true);
+    // SAFETY: no pointers; the return value is the previous visibility, not an error.
+    let _ = unsafe { ShowWindow(hwnd, SW_SHOW) };
 }
 
 thread_local! {

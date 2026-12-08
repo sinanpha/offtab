@@ -8,6 +8,7 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
 use offtab_core::app::AppKind;
+use offtab_core::filter;
 use offtab_core::style::{default_restored, needs_restore, WindowStyles};
 use windows::core::{BOOL, BSTR, GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, MAX_PATH};
@@ -20,17 +21,18 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Ole::DISPID_PROPERTYPUT;
 
 const LOCALE_USER_DEFAULT: u32 = 0x0400;
+use windows::Win32::Foundation::{VARIANT_FALSE, VARIANT_TRUE};
 use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::System::Variant::{
     VariantClear, VARENUM, VARIANT, VARIANT_0_0, VT_BOOL, VT_BSTR, VT_BYREF, VT_DISPATCH, VT_I4,
     VT_INT,
 };
-use windows::Win32::Foundation::{VARIANT_FALSE, VARIANT_TRUE};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW,
+    EnumWindows, GetClassNameW, GetPropW, GetWindowLongPtrW, GetWindowTextW,
+    GetWindowThreadProcessId, IsWindow, IsWindowVisible, RemovePropW, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SW_SHOW,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -316,6 +318,7 @@ fn eq_ascii_utf16(wide: &[u16], ascii: &str) -> bool {
 pub fn restore_current_process_windows(app: AppKind) -> usize {
     struct Ctx {
         pid: u32,
+        app: AppKind,
         class_name: &'static str,
         restored: usize,
     }
@@ -341,23 +344,38 @@ pub fn restore_current_process_windows(app: AppKind) -> usize {
             style: GetWindowLongPtrW(hwnd, GWL_STYLE) as u32,
             ex_style: GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32,
         };
-        if !needs_restore(styles) {
+        let stripped = needs_restore(styles);
+        if !stripped && !has_managed_mark(hwnd) {
             return BOOL(1);
         }
+        set_managed_mark_off(hwnd);
 
-        let restored = default_restored(styles);
-        SetWindowLongPtrW(hwnd, GWL_STYLE, restored.style as _);
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, restored.ex_style as _);
-        let _ = SetWindowPos(
-            hwnd,
-            None,
-            0,
-            0,
-            0,
-            0,
-            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-        );
-        let _ = ShowWindow(hwnd, SW_SHOW);
+        if stripped {
+            // Left by an older OffTab that removed the caption / frame.
+            let restored = default_restored(styles);
+            SetWindowLongPtrW(hwnd, GWL_STYLE, restored.style as _);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, restored.ex_style as _);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+        // A hidden window is only shown when it holds a document: Word parks closed
+        // documents' windows hidden in an internal pool, and showing one leaves a visible
+        // zombie window that keeps Word from exiting.
+        let mut title_buf = [0u16; 512];
+        let n = GetWindowTextW(hwnd, &mut title_buf).max(0) as usize;
+        let title = String::from_utf16_lossy(&title_buf[..n]);
+        let holds_document =
+            filter::extract_document_name(&title, ctx.app).is_some_and(|d| !d.is_empty());
+        if IsWindowVisible(hwnd).as_bool() || holds_document {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
         ctx.restored += 1;
         BOOL(1)
     }
@@ -366,6 +384,7 @@ pub fn restore_current_process_windows(app: AppKind) -> usize {
     uncloak_all_process_windows(app);
     let mut ctx = Ctx {
         pid: unsafe { GetCurrentProcessId() },
+        app,
         class_name: app.window_class(),
         restored: 0,
     };
@@ -373,6 +392,32 @@ pub fn restore_current_process_windows(app: AppKind) -> usize {
         let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut Ctx as isize));
     }
     ctx.restored
+}
+
+/// True when `hwnd` carries OffTab's managed-window mark (the host sets it on adoption).
+pub(crate) fn has_managed_mark(hwnd: HWND) -> bool {
+    let name = windows::core::HSTRING::from(offtab_core::style::MANAGED_PROP);
+    // SAFETY: read-only property lookup; a stale handle just returns null.
+    !unsafe { GetPropW(hwnd, &name) }.0.is_null()
+}
+
+fn set_managed_mark_off(hwnd: HWND) {
+    let name = windows::core::HSTRING::from(offtab_core::style::MANAGED_PROP);
+    // SAFETY: property removal on a (possibly stale) handle; failure is harmless.
+    let _ = unsafe { RemovePropW(hwnd, &name) };
+}
+
+/// True when OffTab manages `hwnd`: it carries the managed mark, or it lost the caption /
+/// frame the way an older OffTab left managed windows.
+pub(crate) fn is_managed_window(hwnd: HWND) -> bool {
+    // SAFETY: read-only style queries on a (possibly stale) handle.
+    let styles = unsafe {
+        WindowStyles {
+            style: GetWindowLongPtrW(hwnd, GWL_STYLE) as u32,
+            ex_style: GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32,
+        }
+    };
+    has_managed_mark(hwnd) || needs_restore(styles)
 }
 
 #[allow(dead_code)]
@@ -512,11 +557,7 @@ impl DwmChrome {
             if !eq_ascii_utf16(&class_buf[..len], ctx.class_name) {
                 return BOOL(1);
             }
-            let styles = WindowStyles {
-                style: GetWindowLongPtrW(hwnd, GWL_STYLE) as u32,
-                ex_style: GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32,
-            };
-            if needs_restore(styles) {
+            if is_managed_window(hwnd) {
                 ctx.managed.push(hwnd.0 as isize);
             }
             BOOL(1)
