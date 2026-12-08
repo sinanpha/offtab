@@ -55,7 +55,7 @@ pub fn restore_all() -> Outcome {
         if !marked && !stripped {
             continue;
         }
-        set_managed_mark(hwnd, false);
+        set_managed_mark(hwnd, 0);
         if stripped {
             set_styles(hwnd, default_restored(current));
             if needs_restore(get_styles(hwnd)) {
@@ -108,7 +108,7 @@ pub fn restore_orphans(state: &mut PersistedState) -> Outcome {
         if !marked && !stripped {
             continue;
         }
-        set_managed_mark(hwnd, false);
+        set_managed_mark(hwnd, 0);
 
         if stripped {
             set_styles(hwnd, orphan.original);

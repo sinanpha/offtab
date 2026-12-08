@@ -2,8 +2,8 @@
 //!
 //! A thread keyboard hook on Office's UI thread (the thread that connects the add-in) sees
 //! each key before Office does. When the focus is in a document window OffTab has tabbed
-//! (it carries the managed mark) and the group has another tab, the key is swallowed and the
-//! host is asked to switch tabs. Everything else reaches Office untouched: detached windows
+//! (it carries the managed mark) and its group has another tab (the mark's value is the group's
+//! size), the key is swallowed and the host is asked to switch tabs. Everything else reaches Office untouched: detached windows
 //! (Excel keeps its own Ctrl+Tab window switching there), dialogs, a lone tab, Ctrl+Alt+Tab,
 //! and Word's Ctrl+Tab inside a table, which inserts a tab character.
 
@@ -13,22 +13,21 @@ use std::sync::Mutex;
 
 use offtab_core::app::AppKind;
 use offtab_core::ipc::ClientMsg;
-use windows::core::{Interface, BOOL};
+use windows::core::Interface;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Com::IDispatch;
-use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::AccessibleObjectFromWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetActiveWindow, GetFocus, GetKeyState, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN,
     VK_SHIFT, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, EnumWindows, GetAncestor, GetClassNameW, GetWindowThreadProcessId,
-    IsWindowVisible, SetWindowsHookExW, UnhookWindowsHookEx, GA_ROOT, HC_ACTION, HHOOK,
-    OBJID_NATIVEOM, WH_KEYBOARD,
+    CallNextHookEx, GetAncestor, GetClassNameW, SetWindowsHookExW, UnhookWindowsHookEx, GA_ROOT,
+    HC_ACTION, HHOOK, OBJID_NATIVEOM, WH_KEYBOARD,
 };
 
-use crate::office::{get_bool_prop_with_arg, get_dispatch_prop, has_managed_mark};
+use crate::office::{get_bool_prop_with_arg, get_dispatch_prop, managed_group_size};
 use crate::pipe_client::ClientSender;
 
 /// Word's document pane, the window that has the focus while typing.
@@ -122,10 +121,9 @@ fn cycle_request() -> Option<(ClientSender, ClientMsg)> {
     }
     // SAFETY: read-only query on a live window of this thread.
     let root = unsafe { GetAncestor(focus, GA_ROOT) };
-    if class_name(root) != app.window_class() || !has_managed_mark(root) {
-        return None;
-    }
-    if tabbed_window_count(app) < 2 {
+    // The host marks every tab with its group's size: a window it doesn't manage, or the
+    // only tab of its group, keeps Office's own Ctrl+Tab.
+    if class_name(root) != app.window_class() || managed_group_size(root) < 2 {
         return None;
     }
     if app == AppKind::Word
@@ -148,39 +146,6 @@ fn class_name(hwnd: HWND) -> String {
     // SAFETY: bounded read into a local buffer.
     let len = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;
     String::from_utf16_lossy(&buf[..len.min(buf.len())])
-}
-
-/// Visible, OffTab-marked document windows of this process (attached tabs).
-fn tabbed_window_count(app: AppKind) -> usize {
-    struct Ctx {
-        class: &'static str,
-        pid: u32,
-        count: usize,
-    }
-    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let ctx = &mut *(lparam.0 as *mut Ctx);
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == ctx.pid
-            && IsWindowVisible(hwnd).as_bool()
-            && class_name(hwnd) == ctx.class
-            && has_managed_mark(hwnd)
-        {
-            ctx.count += 1;
-        }
-        BOOL(1)
-    }
-    let mut ctx = Ctx {
-        class: app.window_class(),
-        // SAFETY: trivial query.
-        pid: unsafe { GetCurrentProcessId() },
-        count: 0,
-    };
-    // SAFETY: the callback only touches `ctx`, which outlives this synchronous call.
-    unsafe {
-        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut Ctx as isize));
-    }
-    ctx.count
 }
 
 /// `true` when Word's selection in the document pane `pane` is inside a table.

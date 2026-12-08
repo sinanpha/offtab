@@ -25,6 +25,17 @@ pub struct WindowStyles {
 /// guard) recognise a managed window.
 pub const MANAGED_PROP: &str = "OffTab.Managed";
 
+/// The `MANAGED_PROP` value for a tab of a group of `group_size` tabs; 0 means "remove the
+/// mark". The add-in reads it back to tell whether Ctrl+Tab has another tab to go to.
+pub fn mark_value(group_size: usize) -> usize {
+    group_size
+}
+
+/// The group size a `MANAGED_PROP` value stands for (0 when unmarked).
+pub fn group_size_from_mark(value: usize) -> usize {
+    value
+}
+
 const RESTORED_STYLE_ADD: u32 =
     WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
 const RESTORED_EX_ADD: u32 = WS_EX_WINDOWEDGE | WS_EX_APPWINDOW;
@@ -53,6 +64,16 @@ mod tests {
             style: w.style & !(WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX),
             ex_style: w.ex_style & !(WS_EX_APPWINDOW | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE),
         }
+    }
+
+    #[test]
+    fn mark_round_trips_group_size() {
+        assert_eq!(group_size_from_mark(mark_value(1)), 1);
+        assert_eq!(group_size_from_mark(mark_value(5)), 5);
+        // 0 means "remove the mark".
+        assert_eq!(mark_value(0), 0);
+        // A mark from an older host (any non-null value) still counts as a managed window.
+        assert!(group_size_from_mark(1) >= 1);
     }
 
     fn typical_word_window() -> WindowStyles {

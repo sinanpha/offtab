@@ -2289,6 +2289,11 @@ impl App {
             .iter()
             .map(|t| HWND(t.hwnd as *mut c_void))
             .collect();
+        // The add-in reads the group size off the mark: Ctrl+Tab in a one-tab group stays
+        // Office's.
+        for &h in &all_tabs {
+            win::window::set_managed_mark(h, all_tabs.len());
+        }
 
         let doc_rect = frame.document_rect();
         let frame_hwnd = frame.hwnd();

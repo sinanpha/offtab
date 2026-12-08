@@ -433,6 +433,15 @@ pub(crate) fn has_managed_mark(hwnd: HWND) -> bool {
     !unsafe { GetPropW(hwnd, &name) }.0.is_null()
 }
 
+/// The size of `hwnd`'s tab group, read off the managed mark (0 when unmarked). A mark set by an
+/// older host counts as a group of one.
+pub(crate) fn managed_group_size(hwnd: HWND) -> usize {
+    let name = windows::core::HSTRING::from(offtab_core::style::MANAGED_PROP);
+    // SAFETY: read-only property lookup; a stale handle just returns null.
+    let value = unsafe { GetPropW(hwnd, &name) }.0 as usize;
+    offtab_core::style::group_size_from_mark(value)
+}
+
 fn set_managed_mark_off(hwnd: HWND) {
     let name = windows::core::HSTRING::from(offtab_core::style::MANAGED_PROP);
     // SAFETY: property removal on a (possibly stale) handle; failure is harmless.

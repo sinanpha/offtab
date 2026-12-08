@@ -59,7 +59,7 @@ pub fn adopt(
     state::save(&paths::state_file(), state)?;
 
     // 2. Mark it as managed (the safety nets look for this mark) before changing anything.
-    set_managed_mark(hwnd, true);
+    set_managed_mark(hwnd, 1);
 
     // 3. If maximized or minimized, restore to normal state first so Windows releases
     //    maximized bounds before we position it into `doc_rect`.
@@ -92,7 +92,7 @@ pub fn adopt(
 pub fn release(tab: &Tab, state: &mut PersistedState) {
     let hwnd = HWND(tab.hwnd as *mut c_void);
     if is_window(hwnd) {
-        set_managed_mark(hwnd, false);
+        set_managed_mark(hwnd, 0);
         cloak::uncloak_if_cloaked(hwnd);
         if is_iconic(hwnd) {
             show_restore(hwnd);
@@ -133,7 +133,7 @@ pub fn release(tab: &Tab, state: &mut PersistedState) {
 pub fn release_recycled(tab: &Tab, state: &mut PersistedState) {
     let hwnd = HWND(tab.hwnd as *mut c_void);
     if is_window(hwnd) {
-        set_managed_mark(hwnd, false);
+        set_managed_mark(hwnd, 0);
         // Office may reuse this pooled window for the next document: it must not stay cloaked.
         cloak::uncloak_if_cloaked(hwnd);
         // Preserve the window's live WS_VISIBLE bit so we NEVER resurrect Word's hidden

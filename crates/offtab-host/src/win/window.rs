@@ -79,15 +79,21 @@ pub fn is_in_move_size(hwnd: HWND) -> bool {
 /// Marks (or unmarks) `hwnd` as an Office window OffTab manages, via the `MANAGED_PROP`
 /// window property. Window properties work across processes, so the add-in in Office's own
 /// process and a later `--restore-all` run can both read it.
-pub fn set_managed_mark(hwnd: HWND, on: bool) {
+///
+/// The value is the size of the window's tab group (see `style::mark_value`); 0 removes it.
+pub fn set_managed_mark(hwnd: HWND, group_size: usize) {
     let name = windows::core::HSTRING::from(offtab_core::style::MANAGED_PROP);
+    let value = offtab_core::style::mark_value(group_size);
     // SAFETY: plain property write / removal on a (possibly stale) handle; failures are harmless.
+    // The property value is an integer, never dereferenced.
     unsafe {
-        if on {
+        if value != 0 {
             let _ = SetPropW(
                 hwnd,
                 &name,
-                Some(windows::Win32::Foundation::HANDLE(std::ptr::dangling_mut())),
+                Some(windows::Win32::Foundation::HANDLE(
+                    value as *mut std::ffi::c_void,
+                )),
             );
         } else {
             let _ = RemovePropW(hwnd, &name);
