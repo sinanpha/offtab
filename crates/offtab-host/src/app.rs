@@ -218,15 +218,23 @@ impl App {
         self.taskbar_owner.remove(&gid);
         self.zfix.retain(|&(g, _, _)| g != gid);
         self.reveal.retain(|r| r.group != gid);
-        // A drag whose group or capturing strip went away is over.
-        if self
+        // A drag whose group or capturing strip went away is over. A dragged group that
+        // outlives the strip it was pulled from ends the drag as if let go where it is.
+        if let Some(drag) = self
             .group_drag
-            .is_some_and(|d| d.group == gid || d.source == gid)
+            .filter(|d| d.group == gid || d.source == gid)
         {
             self.group_drag = None;
             for frame in self.frames.values() {
                 frame.set_drop_indicator(None);
             }
+            if drag.group != gid {
+                self.end_group_drag(drag.group, None);
+            }
+        }
+        // "Merge all" greys out on a group left alone in its app.
+        for app in AppKind::ALL {
+            self.update_merge_flags(app);
         }
     }
 
@@ -1850,8 +1858,12 @@ impl App {
             FrameMsg::TearOffMoved { screen_x, screen_y } => {
                 return self.tear_off_moved(screen_x, screen_y);
             }
-            FrameMsg::EndTearOff { screen_x, screen_y } => {
-                return self.end_tear_off(screen_x, screen_y);
+            FrameMsg::EndTearOff {
+                screen_x,
+                screen_y,
+                drop,
+            } => {
+                return self.end_tear_off(screen_x, screen_y, drop);
             }
             _ => {}
         }
@@ -2058,18 +2070,20 @@ impl App {
         let Some(new_gid) = self.model.split_off(raw) else {
             return;
         };
-        if self.place_new_group(gid, new_gid, raw, rect, true) {
+        if self.place_new_group(gid, new_gid, raw, index, rect, true) {
             self.model.touch(new_gid);
         }
     }
 
-    /// Gives group `new`, just split off `source` with tab `raw`, its own floating frame at
-    /// `rect`, then refreshes both groups. When no frame can be made the tab goes back.
+    /// Gives group `new`, just split off `source` with tab `raw` (at `index` there), its own
+    /// floating frame at `rect`, then refreshes both groups. When no frame can be made the tab
+    /// goes back to `index`.
     fn place_new_group(
         &mut self,
         source: GroupId,
         new: GroupId,
         raw: isize,
+        index: usize,
         rect: Rect,
         take_foreground: bool,
     ) -> bool {
@@ -2079,7 +2093,8 @@ impl App {
             .ensure_frame(new, seed, &monitors, FramePlacement::Floating(rect))
             .is_err()
         {
-            self.model.move_tab(raw, source, usize::MAX);
+            // The tab goes back where it was.
+            self.model.move_tab(raw, source, index);
             self.sync_group_inner(source, false);
             return false;
         }
@@ -2117,7 +2132,7 @@ impl App {
             let Some(new_gid) = self.model.split_off(tab.hwnd) else {
                 return;
             };
-            if !self.place_new_group(gid, new_gid, tab.hwnd, rect, false) {
+            if !self.place_new_group(gid, new_gid, tab.hwnd, index, rect, false) {
                 return;
             }
             new_gid
@@ -2158,8 +2173,15 @@ impl App {
         let target = self.drop_target_at(drag.group, x, y, drag.target);
         let target_gid = target.map(|(g, _)| g);
         if drag.target != target_gid {
-            if let Some(old) = drag.target.and_then(|g| self.frames.get(&g)) {
-                old.set_drop_indicator(None);
+            if let Some(old_gid) = drag.target {
+                if let Some(old) = self.frames.get(&old_gid) {
+                    old.set_drop_indicator(None);
+                    // The strip was raised over the dragged window: it goes back right below
+                    // its own document, under the dragged window again.
+                    if let Some(doc) = self.active_doc(old_gid) {
+                        win::window::place_behind(old.hwnd(), doc);
+                    }
+                }
             }
         }
         if let Some((tg, slot)) = target {
@@ -2184,11 +2206,15 @@ impl App {
         });
     }
 
-    fn end_tear_off(&mut self, x: i32, y: i32) {
+    fn end_tear_off(&mut self, x: i32, y: i32, drop: bool) {
         let Some(drag) = self.group_drag.take() else {
             return;
         };
-        let target = self.drop_target_at(drag.group, x, y, drag.target);
+        let target = if drop {
+            self.drop_target_at(drag.group, x, y, drag.target)
+        } else {
+            None
+        };
         for frame in self.frames.values() {
             frame.set_drop_indicator(None);
         }
@@ -2343,9 +2369,11 @@ impl App {
             .map(|t| HWND(t.hwnd as *mut c_void))
             .collect();
         // The add-in reads the group size off the mark: Ctrl+Tab in a one-tab group stays
-        // Office's.
-        for &h in &all_tabs {
-            win::window::set_managed_mark(h, all_tabs.len());
+        // Office's. PowerPoint windows released for a slideshow stay unmarked.
+        if !(app == AppKind::PowerPoint && self.ppt_slideshow_suspended) {
+            for &h in &all_tabs {
+                win::window::set_managed_mark(h, all_tabs.len());
+            }
         }
 
         let doc_rect = frame.document_rect();
@@ -3013,6 +3041,96 @@ mod tests {
     }
 
     #[test]
+    fn a_group_whose_source_strip_closes_mid_drag_is_finished_where_it_is() {
+        let mut app = App::new(true, PersistedState::default());
+        let g1 = add(&mut app, AppKind::Word, 1401, "A - Word");
+        add(&mut app, AppKind::Word, 1403, "B - Word");
+        add(&mut app, AppKind::Word, 1405, "C - Word");
+        let g2 = app.model.split_off(1403).unwrap();
+        let g3 = app.model.split_off(1405).unwrap();
+        app.model.touch(g3);
+        app.group_drag = Some(GroupDrag {
+            group: g2,
+            source: g1,
+            target: None,
+        });
+
+        // The strip holding the mouse capture goes away with its last document.
+        app.remove_dead_hwnd(1401);
+
+        assert!(app.group_drag.is_none());
+        assert_eq!(
+            app.model.recent_group(AppKind::Word),
+            Some(g2),
+            "the dragged group ends the drag in front, as if let go"
+        );
+    }
+
+    #[test]
+    fn merge_all_greys_out_once_the_other_group_closes() {
+        let mut app = App::new(true, PersistedState::default());
+        let g1 = add(&mut app, AppKind::Word, 1501, "A - Word");
+        add(&mut app, AppKind::Word, 1503, "B - Word");
+        let g2 = app.model.split_off(1503).unwrap();
+        app.frames.insert(g1, Frame::create(AppKind::Word).unwrap());
+        app.frames.insert(g2, Frame::create(AppKind::Word).unwrap());
+        app.update_merge_flags(AppKind::Word);
+        assert!(app.frames[&g1].can_merge());
+
+        app.remove_dead_hwnd(1503);
+
+        assert!(!app.frames[&g1].can_merge());
+    }
+
+    #[test]
+    fn a_sync_during_a_slideshow_leaves_released_powerpoint_windows_unmarked() {
+        let mut app = App::new(true, PersistedState::default());
+        // A real window stands in for the released presentation window.
+        let doc = Frame::create(AppKind::PowerPoint).unwrap();
+        let raw = doc.hwnd().0 as isize;
+        let g = add(&mut app, AppKind::PowerPoint, raw, "P.pptx - PowerPoint");
+        app.frames
+            .insert(g, Frame::create(AppKind::PowerPoint).unwrap());
+        app.ppt_slideshow_suspended = true;
+
+        app.sync_group_inner(g, false);
+
+        assert!(!win::window::has_managed_mark(doc.hwnd()));
+    }
+
+    #[test]
+    fn a_strip_the_cursor_left_goes_back_under_the_dragged_window() {
+        let mut app = App::new(true, PersistedState::default());
+        // Real windows stand in for the two groups' documents.
+        let doc1 = Frame::create(AppKind::Word).unwrap();
+        let doc2 = Frame::create(AppKind::Word).unwrap();
+        let g1 = add(&mut app, AppKind::Word, doc1.hwnd().0 as isize, "A - Word");
+        add(&mut app, AppKind::Word, doc2.hwnd().0 as isize, "B - Word");
+        let g2 = app.model.split_off(doc2.hwnd().0 as isize).unwrap();
+        app.frames.insert(g1, Frame::create(AppKind::Word).unwrap());
+        app.frames.insert(g2, Frame::create(AppKind::Word).unwrap());
+        let strip1 = app.frames[&g1].hwnd();
+        // g1's strip was the drop target, raised above the dragged group's document.
+        win::window::place_above(doc2.hwnd(), doc1.hwnd());
+        win::window::place_above(strip1, doc2.hwnd());
+        app.group_drag = Some(GroupDrag {
+            group: g2,
+            source: g2,
+            target: Some(g1),
+        });
+
+        // The cursor moves far from any strip.
+        app.tear_off_moved(-30_000, -30_000);
+
+        assert_eq!(app.group_drag.and_then(|d| d.target), None);
+        assert_eq!(
+            win::window::higher_in_zorder(doc2.hwnd(), strip1),
+            doc2.hwnd(),
+            "the old target strip no longer floats over the dragged window"
+        );
+    }
+
+    #[test]
     fn closing_a_document_mid_drag_ends_the_drag_cleanly() {
         let mut app = App::new(true, PersistedState::default());
         let g1 = add(&mut app, AppKind::Word, 901, "A - Word");
@@ -3041,6 +3159,7 @@ mod tests {
             FrameMsg::EndTearOff {
                 screen_x: 10,
                 screen_y: 10,
+                drop: true,
             },
         );
         assert_eq!(app.model.groups_of(AppKind::Word), vec![g1]);

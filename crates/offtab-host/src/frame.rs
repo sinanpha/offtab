@@ -83,10 +83,12 @@ pub enum FrameMsg {
         screen_x: i32,
         screen_y: i32,
     },
-    /// The torn-off group was let go at this screen point (or the drag was cut short).
+    /// The torn-off group was let go at this screen point (`drop`: on a strip there, if any),
+    /// or the drag was cut short by a lost capture (`drop: false`: it stays where it is).
     EndTearOff {
         screen_x: i32,
         screen_y: i32,
+        drop: bool,
     },
 }
 
@@ -96,6 +98,8 @@ struct TearOffDrag {
     hwnd: HWND,
     grab_x: i32,
     grab_y: i32,
+    /// The cursor point last reported, so a still cursor isn't reported again.
+    last: Option<(i32, i32)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -479,6 +483,11 @@ impl Frame {
         self.inner.view.borrow_mut().can_merge = can_merge;
     }
 
+    #[cfg(test)]
+    pub fn can_merge(&self) -> bool {
+        self.inner.view.borrow().can_merge
+    }
+
     /// Associates the active Office window and every attached Office window in this group
     /// without moving them immediately (caller positions/activates the active tab explicitly).
     pub fn set_group_docs(&self, active: Option<HWND>, attached: Vec<HWND>) {
@@ -550,6 +559,7 @@ impl Frame {
                 hwnd,
                 grab_x,
                 grab_y,
+                last: None,
             });
             true
         } else {
@@ -615,34 +625,44 @@ fn cancel_tooltip(hwnd: HWND, inner: &FrameInner) {
 /// Shows the strip's context menu at screen point `pt`: "Tách ra" for the tab at index `tab`
 /// when there is one, and "Gộp tất cả cửa sổ vào đây", enabled when the app has other groups.
 /// Queues the chosen action.
+/// The strip menu's commands and whether each is enabled, for a right-click on tab `tab`
+/// (`None`: the empty strip) of a strip with `tab_count` tabs.
+fn strip_menu_items(tab: Option<usize>, tab_count: usize, can_merge: bool) -> Vec<(u32, bool)> {
+    let mut items = Vec::new();
+    if tab.is_some() {
+        // A lone tab already is a group of its own.
+        items.push((CMD_DETACH, tab_count > 1));
+    }
+    items.push((CMD_MERGE_ALL, can_merge));
+    items
+}
+
 fn show_strip_menu(hwnd: HWND, tab: Option<usize>, pt: POINT) {
-    let can_merge = get_inner(hwnd).is_some_and(|inner| inner.view.borrow().can_merge);
+    let (can_merge, tab_count) = get_inner(hwnd).map_or((false, 0), |inner| {
+        let v = inner.view.borrow();
+        (v.can_merge, v.titles.len())
+    });
     let index = tab.unwrap_or(0);
     // SAFETY: creates a short-lived popup menu and destroys it immediately after.
     let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
         return;
     };
-    if tab.is_some() {
+    for (cmd, enabled) in strip_menu_items(tab, tab_count, can_merge) {
+        let flags = if enabled {
+            MF_STRING
+        } else {
+            MF_STRING | MF_GRAYED
+        };
         // SAFETY: appends to the menu created above.
         unsafe {
-            let _ = AppendMenuW(menu, MF_STRING, CMD_DETACH as usize, w!("Tách ra"));
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+            if cmd == CMD_DETACH {
+                let _ = AppendMenuW(menu, flags, cmd as usize, w!("Tách ra"));
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+            } else {
+                let _ = AppendMenuW(menu, flags, cmd as usize, w!("Gộp tất cả cửa sổ vào đây"));
+            }
         }
     }
-    let merge_flags = if can_merge {
-        MF_STRING
-    } else {
-        MF_STRING | MF_GRAYED
-    };
-    // SAFETY: appends to the menu created above.
-    let _ = unsafe {
-        AppendMenuW(
-            menu,
-            merge_flags,
-            CMD_MERGE_ALL as usize,
-            w!("Gộp tất cả cửa sổ vào đây"),
-        )
-    };
     // Required by Win32 so clicking outside the popup menu dismisses it.
     // SAFETY: foreground switch to this thread's own window.
     let _ = unsafe { SetForegroundWindow(hwnd) };
@@ -1609,6 +1629,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     if let Some(mut drag) = view.drag_tab {
                         if let Some(to) = drag.tear_off {
                             let (sx, sy) = cursor_screen(hwnd, x, y);
+                            if to.last == Some((sx, sy)) {
+                                // Moving the window under a still cursor sends another
+                                // `WM_MOUSEMOVE` at the same point: nothing to do.
+                                return LRESULT(0);
+                            }
+                            // `drag` is written back to `view.drag_tab` below.
+                            drag.tear_off = Some(TearOffDrag {
+                                last: Some((sx, sy)),
+                                ..to
+                            });
                             tear_off_move = Some((to.hwnd, sx - to.grab_x, sy - to.grab_y));
                             // One pending notification is enough: App reads the latest point.
                             let mut queue = inner.queue.borrow_mut();
@@ -2072,6 +2102,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         inner.queue.borrow_mut().push_back(FrameMsg::EndTearOff {
                             screen_x: sx,
                             screen_y: sy,
+                            drop: true,
                         });
                     } else if !drag.tear_off_requested {
                         inner.queue.borrow_mut().push_back(FrameMsg::FinishTabDrag);
@@ -2124,11 +2155,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     (tear_off, had_drop || had_hover)
                 };
                 if aborted_tear_off.is_some() {
-                    // Capture lost mid-drag: the group stays where the cursor left it.
+                    // Capture lost mid-drag (a dialog, Alt+Tab): the group stays where it is and
+                    // is not dropped on a strip that happens to be under the cursor.
                     let (sx, sy) = cursor_screen(hwnd, 0, 0);
                     inner.queue.borrow_mut().push_back(FrameMsg::EndTearOff {
                         screen_x: sx,
                         screen_y: sy,
+                        drop: false,
                     });
                 }
                 if need_redraw {
@@ -2262,6 +2295,74 @@ mod tests {
             frame.inner.queue.borrow().back(),
             Some(FrameMsg::TearOffMoved { .. })
         ));
+    }
+
+    fn tearing_off_frame() -> Frame {
+        let frame = Frame::create(AppKind::Word).expect("frame window");
+        frame.inner.view.borrow_mut().drag_tab = Some(TabDrag {
+            index: 0,
+            start_x: 0,
+            grab_dx: 0,
+            active: true,
+            tear_off: None,
+            tear_off_requested: true,
+        });
+        assert!(frame.attach_tear_off_drag(frame.hwnd, 0, 0));
+        frame
+    }
+
+    fn send_mouse_move(frame: &Frame, x: i32, y: i32) {
+        // SAFETY: synchronous message to a window this test thread owns.
+        unsafe {
+            SendMessageW(
+                frame.hwnd,
+                WM_MOUSEMOVE,
+                Some(WPARAM(0x0001)),
+                Some(LPARAM(((y << 16) | (x & 0xFFFF)) as isize)),
+            );
+        }
+    }
+
+    /// A lost capture (a dialog, Alt+Tab) ends the drag where it is, never as a drop.
+    #[test]
+    fn losing_the_capture_mid_tear_off_ends_the_drag_without_a_drop() {
+        let frame = tearing_off_frame();
+        // SAFETY: synchronous message to a window this test thread owns.
+        unsafe {
+            SendMessageW(frame.hwnd, WM_CAPTURECHANGED, None, None);
+        }
+        assert!(matches!(
+            frame.inner.queue.borrow().back(),
+            Some(FrameMsg::EndTearOff { drop: false, .. })
+        ));
+    }
+
+    /// Moving the window under a still cursor makes Windows send another `WM_MOUSEMOVE`
+    /// at the same point: that is not a drag step.
+    #[test]
+    fn a_still_cursor_reports_the_tear_off_position_once() {
+        let frame = tearing_off_frame();
+        send_mouse_move(&frame, 40, 30);
+        frame.inner.queue.borrow_mut().clear();
+        send_mouse_move(&frame, 40, 30);
+        assert!(frame.inner.queue.borrow().is_empty());
+    }
+
+    #[test]
+    fn detach_is_offered_only_when_the_group_has_another_tab() {
+        let lone = strip_menu_items(Some(0), 1, false);
+        assert_eq!(
+            lone[0],
+            (CMD_DETACH, false),
+            "a lone tab already is its own group"
+        );
+        let two = strip_menu_items(Some(1), 2, true);
+        assert_eq!(two, vec![(CMD_DETACH, true), (CMD_MERGE_ALL, true)]);
+        // Right-click on the empty strip: no tab to detach.
+        assert_eq!(
+            strip_menu_items(None, 3, false),
+            vec![(CMD_MERGE_ALL, false)]
+        );
     }
 
     #[test]

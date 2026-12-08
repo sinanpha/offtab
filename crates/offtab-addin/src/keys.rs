@@ -2,10 +2,11 @@
 //!
 //! A thread keyboard hook on Office's UI thread (the thread that connects the add-in) sees
 //! each key before Office does. When the focus is in a document window OffTab has tabbed
-//! (it carries the managed mark) and its group has another tab (the mark's value is the group's
-//! size), the key is swallowed and the host is asked to switch tabs. Everything else reaches Office untouched: detached windows
-//! (Excel keeps its own Ctrl+Tab window switching there), dialogs, a lone tab, Ctrl+Alt+Tab,
-//! and Word's Ctrl+Tab inside a table, which inserts a tab character.
+//! (it carries the managed mark) and its tab group has another tab (the mark's value is the
+//! group's size), the key is swallowed and the host is asked to switch tabs. Everything else
+//! reaches Office untouched: windows OffTab doesn't manage, the only tab of a group (Excel
+//! keeps its own Ctrl+Tab window switching there), dialogs, Ctrl+Alt+Tab, and Word's
+//! Ctrl+Tab inside a table, which inserts a tab character.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
