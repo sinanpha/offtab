@@ -44,7 +44,6 @@ pub enum ThemeMode {
 struct Palette {
     strip_bg: D2D1_COLOR_F,
     active_bg: D2D1_COLOR_F,
-    detached_bg: D2D1_COLOR_F,
     hover_pill: D2D1_COLOR_F,
     close_circle_hover: D2D1_COLOR_F,
     btn_hover: D2D1_COLOR_F,
@@ -53,10 +52,9 @@ struct Palette {
     bottom_hairline: D2D1_COLOR_F,
     text_active: D2D1_COLOR_F,
     text_inactive: D2D1_COLOR_F,
-    text_detached: D2D1_COLOR_F,
+    text_disabled: D2D1_COLOR_F,
     glyph: D2D1_COLOR_F,
     glyph_bright: D2D1_COLOR_F,
-    badge_detached: D2D1_COLOR_F,
     border_bgr: u32,
     demo_body_bgr: u32,
 }
@@ -68,7 +66,6 @@ impl Palette {
             ThemeMode::DarkGray => Self {
                 strip_bg: rgb(0x1F, 0x20, 0x24),
                 active_bg: rgb(0x44, 0x44, 0x44),
-                detached_bg: rgb(0x26, 0x28, 0x2C),
                 hover_pill: rgb(0x2F, 0x31, 0x36),
                 close_circle_hover: rgb(0x5C, 0x60, 0x66),
                 btn_hover: rgb(0x32, 0x35, 0x3B),
@@ -77,10 +74,9 @@ impl Palette {
                 bottom_hairline: rgb(0x34, 0x36, 0x3B),
                 text_active: rgb(0xF1, 0xF3, 0xF4),
                 text_inactive: rgb(0xBD, 0xC1, 0xC6),
-                text_detached: rgb(0x78, 0x7C, 0x82),
+                text_disabled: rgb(0x78, 0x7C, 0x82),
                 glyph: rgb(0xC4, 0xC7, 0xC5),
                 glyph_bright: rgb(0xFF, 0xFF, 0xFF),
-                badge_detached: rgb(0x5A, 0x5E, 0x66),
                 border_bgr: 0x0024_201F,
                 demo_body_bgr: 0x0044_4444,
             },
@@ -88,7 +84,6 @@ impl Palette {
             ThemeMode::DarkBlack => Self {
                 strip_bg: rgb(0x18, 0x19, 0x1C),
                 active_bg: rgb(0x2B, 0x2D, 0x30),
-                detached_bg: rgb(0x21, 0x23, 0x27),
                 hover_pill: rgb(0x26, 0x28, 0x2D),
                 close_circle_hover: rgb(0x4A, 0x4E, 0x54),
                 btn_hover: rgb(0x2C, 0x2E, 0x33),
@@ -97,10 +92,9 @@ impl Palette {
                 bottom_hairline: rgb(0x2A, 0x2C, 0x30),
                 text_active: rgb(0xF1, 0xF3, 0xF4),
                 text_inactive: rgb(0xBD, 0xC1, 0xC6),
-                text_detached: rgb(0x74, 0x78, 0x7E),
+                text_disabled: rgb(0x74, 0x78, 0x7E),
                 glyph: rgb(0xC4, 0xC7, 0xC5),
                 glyph_bright: rgb(0xFF, 0xFF, 0xFF),
-                badge_detached: rgb(0x52, 0x56, 0x5E),
                 border_bgr: 0x001C_1918,
                 demo_body_bgr: 0x0030_2D2B,
             },
@@ -108,7 +102,6 @@ impl Palette {
             ThemeMode::Light => Self {
                 strip_bg: rgb(0xDE, 0xE1, 0xE6),
                 active_bg: rgb(0xFF, 0xFF, 0xFF),
-                detached_bg: rgb(0xD5, 0xD9, 0xE0),
                 hover_pill: rgb(0xCD, 0xD2, 0xDA),
                 close_circle_hover: rgb(0xD0, 0xD4, 0xDA),
                 btn_hover: rgb(0xCB, 0xD0, 0xD8),
@@ -117,10 +110,9 @@ impl Palette {
                 bottom_hairline: rgb(0xC8, 0xCD, 0xD4),
                 text_active: rgb(0x1F, 0x1F, 0x1F),
                 text_inactive: rgb(0x4A, 0x4F, 0x55),
-                text_detached: rgb(0x8C, 0x92, 0x99),
+                text_disabled: rgb(0x8C, 0x92, 0x99),
                 glyph: rgb(0x4A, 0x4F, 0x55),
                 glyph_bright: rgb(0xFF, 0xFF, 0xFF),
-                badge_detached: rgb(0x9A, 0xA0, 0xA6),
                 border_bgr: 0x00E6_E1DE,
                 demo_body_bgr: 0x00FF_FFFF,
             },
@@ -178,18 +170,16 @@ fn read_hkcu_dword(subkey: PCWSTR, value: PCWSTR) -> Option<u32> {
 
 struct Brushes {
     active_bg: ID2D1SolidColorBrush,
-    detached_bg: ID2D1SolidColorBrush,
     hover_pill: ID2D1SolidColorBrush,
     close_circle_hover: ID2D1SolidColorBrush,
     btn_hover: ID2D1SolidColorBrush,
     close_group_red: ID2D1SolidColorBrush,
     accent: ID2D1SolidColorBrush,
-    badge_detached: ID2D1SolidColorBrush,
     divider: ID2D1SolidColorBrush,
     bottom_hairline: ID2D1SolidColorBrush,
     text_active: ID2D1SolidColorBrush,
     text_inactive: ID2D1SolidColorBrush,
-    text_detached: ID2D1SolidColorBrush,
+    text_disabled: ID2D1SolidColorBrush,
     glyph: ID2D1SolidColorBrush,
     glyph_bright: ID2D1SolidColorBrush,
 }
@@ -200,18 +190,16 @@ impl Brushes {
         unsafe {
             Ok(Self {
                 active_bg: rt.CreateSolidColorBrush(&p.active_bg, None)?,
-                detached_bg: rt.CreateSolidColorBrush(&p.detached_bg, None)?,
                 hover_pill: rt.CreateSolidColorBrush(&p.hover_pill, None)?,
                 close_circle_hover: rt.CreateSolidColorBrush(&p.close_circle_hover, None)?,
                 btn_hover: rt.CreateSolidColorBrush(&p.btn_hover, None)?,
                 close_group_red: rt.CreateSolidColorBrush(&p.close_group_red, None)?,
                 accent: rt.CreateSolidColorBrush(&accent_color(app), None)?,
-                badge_detached: rt.CreateSolidColorBrush(&p.badge_detached, None)?,
                 divider: rt.CreateSolidColorBrush(&p.divider, None)?,
                 bottom_hairline: rt.CreateSolidColorBrush(&p.bottom_hairline, None)?,
                 text_active: rt.CreateSolidColorBrush(&p.text_active, None)?,
                 text_inactive: rt.CreateSolidColorBrush(&p.text_inactive, None)?,
-                text_detached: rt.CreateSolidColorBrush(&p.text_detached, None)?,
+                text_disabled: rt.CreateSolidColorBrush(&p.text_disabled, None)?,
                 glyph: rt.CreateSolidColorBrush(&p.glyph, None)?,
                 glyph_bright: rt.CreateSolidColorBrush(&p.glyph_bright, None)?,
             })
@@ -402,7 +390,6 @@ impl TabStripRenderer {
         &mut self,
         hdc: HDC,
         titles: &[String],
-        detached: &[bool],
         active: Option<usize>,
         scroll_x: i32,
         dpi: u32,
@@ -491,7 +478,6 @@ impl TabStripRenderer {
                 active_geo,
                 &mut self.title_wide_buf,
                 titles,
-                detached,
                 active,
                 &self.slide,
                 self.raised,
@@ -783,7 +769,6 @@ fn paint_strip(
     active_geo: Option<&ID2D1PathGeometry>,
     title_wide_buf: &mut Vec<u16>,
     titles: &[String],
-    detached: &[bool],
     active: Option<usize>,
     slide: &[i32],
     raised: Option<usize>,
@@ -853,7 +838,6 @@ fn paint_strip(
             let x0f = x0 as f32;
             let x1f = x1 as f32;
             let is_active = active == Some(i);
-            let is_detached = !is_active && detached.get(i).copied().unwrap_or(false);
             let is_tab_hover = hover == Hit::Tab(i) || hover == Hit::TabClose(i);
             let is_close_hover = hover == Hit::TabClose(i);
 
@@ -888,20 +872,6 @@ fn paint_strip(
                     radiusY: 7.0 * scale_f,
                 };
                 rt.FillRoundedRectangle(&rr, &brushes.hover_pill);
-            } else if is_detached {
-                let inset_x = 3.5 * scale_f;
-                let inset_y = 4.0 * scale_f;
-                let rr = D2D1_ROUNDED_RECT {
-                    rect: rect_f(
-                        x0f + inset_x,
-                        inset_y,
-                        (x1f - inset_x).max(x0f + inset_x + 1.0),
-                        (strip_hf - inset_y).max(inset_y + 1.0),
-                    ),
-                    radiusX: 7.0 * scale_f,
-                    radiusY: 7.0 * scale_f,
-                };
-                rt.FillRoundedRectangle(&rr, &brushes.detached_bg);
             }
 
             // Subtle vertical divider between inactive, non-hovered adjacent tabs.
@@ -927,11 +897,7 @@ fn paint_strip(
                 badge_x0 + badge_size,
                 badge_y0 + badge_size,
             );
-            let badge_brush = if is_detached {
-                &brushes.badge_detached
-            } else {
-                &brushes.accent
-            };
+            let badge_brush = &brushes.accent;
             rt.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
                     rect: badge_rect,
@@ -956,8 +922,6 @@ fn paint_strip(
             title_wide_buf.extend(title.encode_utf16());
             let (text_brush, fmt) = if is_active {
                 (&brushes.text_active, active_format)
-            } else if is_detached {
-                (&brushes.text_detached, text_format)
             } else {
                 (&brushes.text_inactive, text_format)
             };
@@ -983,9 +947,7 @@ fn paint_strip(
                     &brushes.close_circle_hover,
                 );
             }
-            let close_brush = if is_detached {
-                &brushes.text_detached
-            } else if is_close_hover || is_active {
+            let close_brush = if is_close_hover || is_active {
                 &brushes.text_active
             } else {
                 &brushes.glyph
@@ -1033,7 +995,7 @@ fn paint_strip(
                 );
             }
             let left_brush = if !can_left {
-                &brushes.text_detached
+                &brushes.text_disabled
             } else if hover == Hit::ScrollLeft {
                 &brushes.text_active
             } else {
@@ -1067,7 +1029,7 @@ fn paint_strip(
                 );
             }
             let right_brush = if !can_right {
-                &brushes.text_detached
+                &brushes.text_disabled
             } else if hover == Hit::ScrollRight {
                 &brushes.text_active
             } else {

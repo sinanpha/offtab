@@ -3,7 +3,7 @@ use std::ffi::c_void;
 use offtab_core::app::AppKind;
 use offtab_core::filter;
 use offtab_core::layout::Rect;
-use offtab_core::model::{Tab, TabState};
+use offtab_core::model::Tab;
 use offtab_core::state::{self, Orphan, PersistedState};
 use offtab_core::style::{self, WindowStyles};
 use windows::Win32::Foundation::HWND;
@@ -84,7 +84,6 @@ pub fn adopt(
         path: None,
         original,
         original_rect,
-        state: TabState::Attached,
     })
 }
 

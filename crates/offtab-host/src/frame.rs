@@ -47,7 +47,6 @@ use crate::render::{TabStripRenderer, ThemeMode};
 /// `WM_MOUSELEAVE` from `winuser.h` (delivered after `TrackMouseEvent(TME_LEAVE)`).
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const CMD_DETACH: u32 = 1;
-const CMD_REATTACH: u32 = 2;
 const CMD_MERGE_ALL: u32 = 3;
 const TIMER_TOOLTIP: usize = 1;
 /// Frame tick of the sliding-tab animation.
@@ -67,8 +66,7 @@ pub enum FrameMsg {
     ToggleMaximize,
     CloseGroup,
     Detach(usize),
-    Reattach(usize),
-    /// Bring every window of this app back into the group (detached tabs and stray windows).
+    /// Bring every other group of this app, and any stray window of it, into this group.
     MergeAll,
     ReorderTab {
         from: usize,
@@ -107,9 +105,8 @@ struct TabDrag {
 struct ViewState {
     titles: Vec<String>,
     previews: Vec<TabPreview>,
-    /// Detached tabs of this group (standalone windows, not on the strip).
-    detached_count: usize,
-    detached: Vec<bool>,
+    /// The app has other groups to fold into this one ("merge all" enabled).
+    can_merge: bool,
     active: Option<usize>,
     active_doc: Option<HWND>,
     attached_docs: Vec<HWND>,
@@ -164,8 +161,7 @@ impl Frame {
             view: RefCell::new(ViewState {
                 titles: Vec::new(),
                 previews: Vec::new(),
-                detached_count: 0,
-                detached: Vec::new(),
+                can_merge: false,
                 active: None,
                 active_doc: None,
                 attached_docs: Vec::new(),
@@ -427,12 +423,7 @@ impl Frame {
         invalidate_frame(self.hwnd, self.inner.hollow_body);
     }
 
-    pub fn set_tabs_with_states(
-        &self,
-        titles: Vec<String>,
-        detached: Vec<bool>,
-        active: Option<usize>,
-    ) {
+    pub fn set_tabs(&self, titles: Vec<String>, active: Option<usize>) {
         let (w, _) = client_size(self.hwnd);
         let dpi = window_dpi(self.hwnd);
         let mut view = self.inner.view.borrow_mut();
@@ -447,7 +438,6 @@ impl Frame {
                 .collect();
         }
         view.titles = titles;
-        view.detached = detached;
         view.active = active;
         let count = view.titles.len();
         view.slide.sync_len(count);
@@ -477,9 +467,9 @@ impl Frame {
         self.inner.view.borrow_mut().previews = previews;
     }
 
-    /// How many of this group's tabs are detached windows (enables "merge all").
-    pub fn set_detached_count(&self, n: usize) {
-        self.inner.view.borrow_mut().detached_count = n;
+    /// Whether the app has other groups this one can fold in (enables "merge all").
+    pub fn set_can_merge(&self, can_merge: bool) {
+        self.inner.view.borrow_mut().can_merge = can_merge;
     }
 
     /// Associates the active Office window and every attached Office window in this group
@@ -642,32 +632,24 @@ fn cancel_tooltip(hwnd: HWND, inner: &FrameInner) {
     inner.tooltip.borrow_mut().hide();
 }
 
-/// Shows the strip's context menu at screen point `pt`: "Tách ra" / "Nhập lại" for the tab
-/// `tab` (visual index, detached?) when there is one, and "Gộp tất cả cửa sổ vào đây", enabled
-/// when the group has detached windows. Queues the chosen action.
-fn show_strip_menu(hwnd: HWND, tab: Option<(usize, bool)>, pt: POINT) {
-    let any_detached = get_inner(hwnd).is_some_and(|inner| {
-        let v = inner.view.borrow();
-        v.detached_count > 0 || v.detached.iter().any(|&d| d)
-    });
-    let index = tab.map_or(0, |(i, _)| i);
+/// Shows the strip's context menu at screen point `pt`: "Tách ra" for the tab at index `tab`
+/// when there is one, and "Gộp tất cả cửa sổ vào đây", enabled when the app has other groups.
+/// Queues the chosen action.
+fn show_strip_menu(hwnd: HWND, tab: Option<usize>, pt: POINT) {
+    let can_merge = get_inner(hwnd).is_some_and(|inner| inner.view.borrow().can_merge);
+    let index = tab.unwrap_or(0);
     // SAFETY: creates a short-lived popup menu and destroys it immediately after.
     let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
         return;
     };
-    if let Some((_, is_detached)) = tab {
-        let (cmd_id, label) = if is_detached {
-            (CMD_REATTACH as usize, w!("Nhập lại"))
-        } else {
-            (CMD_DETACH as usize, w!("Tách ra"))
-        };
+    if tab.is_some() {
         // SAFETY: appends to the menu created above.
         unsafe {
-            let _ = AppendMenuW(menu, MF_STRING, cmd_id, label);
+            let _ = AppendMenuW(menu, MF_STRING, CMD_DETACH as usize, w!("Tách ra"));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         }
     }
-    let merge_flags = if any_detached {
+    let merge_flags = if can_merge {
         MF_STRING
     } else {
         MF_STRING | MF_GRAYED
@@ -719,7 +701,6 @@ fn show_strip_menu(hwnd: HWND, tab: Option<(usize, bool)>, pt: POINT) {
 pub(crate) fn menu_cmd_to_msg(cmd: u32, index: usize) -> Option<FrameMsg> {
     match cmd {
         CMD_DETACH => Some(FrameMsg::Detach(index)),
-        CMD_REATTACH => Some(FrameMsg::Reattach(index)),
         CMD_MERGE_ALL => Some(FrameMsg::MergeAll),
         _ => None,
     }
@@ -982,7 +963,6 @@ fn reorder_view(view: &mut ViewState, from: usize, to: usize) {
         }
     }
     shift(&mut view.titles, from, to);
-    shift(&mut view.detached, from, to);
     shift(&mut view.previews, from, to);
     view.active = view.active.map(|a| moved_index(a, from, to));
 }
@@ -1357,7 +1337,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     renderer.draw(
                         hdc,
                         &v.titles,
-                        &v.detached,
                         v.active,
                         v.scroll_x,
                         dpi,
@@ -1700,8 +1679,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                                         dpi,
                                         view.scroll_x,
                                     );
-                                    let attached_count =
-                                        view.detached.iter().filter(|&&d| !d).count();
+                                    let attached_count = view.titles.len();
                                     if attached_count >= 2 {
                                         // Like Chrome: the tab follows the cursor and swaps
                                         // with a neighbour once its centre crosses into it.
@@ -2013,9 +1991,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         inner.queue.borrow_mut().push_back(FrameMsg::SelectTab(i));
                         let can_drag = {
                             let mut v = inner.view.borrow_mut();
-                            let is_attached = !v.detached.get(i).copied().unwrap_or(true);
-                            let attached_count = v.detached.iter().filter(|&&d| !d).count();
-                            if is_attached && attached_count >= 2 {
+                            if tab_count >= 2 {
                                 let sl = layout::strip_layout(w, tab_count, dpi, scroll_x);
                                 let tab_x0 = sl.tabs_left + i as i32 * sl.tab_w - sl.scroll_x
                                     + v.slide.offset_px(i);
@@ -2236,10 +2212,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let view = inner.view.borrow();
                 let hit = layout::hit_test_scrolled(w, view.titles.len(), dpi, view.scroll_x, x, y);
                 match hit {
-                    Hit::Tab(i) | Hit::TabClose(i) if i < view.titles.len() => {
-                        let is_detached = view.detached.get(i).copied().unwrap_or(false);
-                        Some(Some((i, is_detached)))
-                    }
+                    Hit::Tab(i) | Hit::TabClose(i) if i < view.titles.len() => Some(Some(i)),
                     // Empty strip space: only the group-wide entry.
                     Hit::Nothing | Hit::Caption => Some(None),
                     _ => None,
@@ -2341,12 +2314,8 @@ mod tests {
     }
 
     #[test]
-    fn menu_cmd_to_msg_maps_detach_reattach_and_cancel() {
+    fn menu_cmd_to_msg_maps_detach_merge_and_cancel() {
         assert_eq!(menu_cmd_to_msg(CMD_DETACH, 2), Some(FrameMsg::Detach(2)));
-        assert_eq!(
-            menu_cmd_to_msg(CMD_REATTACH, 1),
-            Some(FrameMsg::Reattach(1))
-        );
         assert_eq!(menu_cmd_to_msg(CMD_MERGE_ALL, 0), Some(FrameMsg::MergeAll));
         assert_eq!(menu_cmd_to_msg(0, 0), None);
         assert_eq!(menu_cmd_to_msg(99, 0), None);

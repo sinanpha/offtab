@@ -289,7 +289,6 @@ fn run_demo(app: AppKind) -> windows::core::Result<()> {
             ],
         ),
     };
-    let mut detached = vec![false; titles.len()];
     let mut active: Option<usize> = Some(0);
     let mut next_doc = 1usize;
 
@@ -301,7 +300,7 @@ fn run_demo(app: AppKind) -> windows::core::Result<()> {
         right: 160 + w,
         bottom: 120 + h,
     });
-    frame.set_tabs_with_states(titles.clone(), detached.clone(), active);
+    frame.set_tabs(titles.clone(), active);
     frame.show();
 
     let mut msg = MSG::default();
@@ -317,58 +316,32 @@ fn run_demo(app: AppKind) -> windows::core::Result<()> {
             println!("{fmsg:?}");
             match fmsg {
                 FrameMsg::SelectTab(i) => {
-                    if i < titles.len() && !detached[i] {
+                    if i < titles.len() {
                         active = Some(i);
-                        frame.set_tabs_with_states(titles.clone(), detached.clone(), active);
+                        frame.set_tabs(titles.clone(), active);
                         frame.redraw();
                     }
                 }
                 FrameMsg::CloseTab(i) => {
                     if i < titles.len() {
                         titles.remove(i);
-                        detached.remove(i);
-                        active = detached.iter().position(|&d| !d);
-                        frame.set_tabs_with_states(titles.clone(), detached.clone(), active);
+                        active = (!titles.is_empty()).then_some(0);
+                        frame.set_tabs(titles.clone(), active);
                         frame.redraw();
                     }
                 }
                 FrameMsg::NewTab => {
                     titles.push(format!("Tai lieu {next_doc}.{ext}"));
-                    detached.push(false);
                     next_doc += 1;
                     active = Some(titles.len() - 1);
-                    frame.set_tabs_with_states(titles.clone(), detached.clone(), active);
+                    frame.set_tabs(titles.clone(), active);
                     frame.redraw();
                 }
-                FrameMsg::Detach(i) => {
-                    if i < detached.len() {
-                        detached[i] = true;
-                        if active == Some(i) {
-                            active = detached.iter().position(|&d| !d);
-                        }
-                        frame.set_tabs_with_states(titles.clone(), detached.clone(), active);
-                        frame.redraw();
-                    }
-                }
-                FrameMsg::Reattach(i) => {
-                    if i < detached.len() {
-                        detached[i] = false;
-                        active = Some(i);
-                        frame.set_tabs_with_states(titles.clone(), detached.clone(), active);
-                        frame.redraw();
-                    }
-                }
-                FrameMsg::MergeAll => {
-                    detached.iter_mut().for_each(|d| *d = false);
-                    frame.set_tabs_with_states(titles.clone(), detached.clone(), active);
-                    frame.redraw();
-                }
+                FrameMsg::Detach(_) | FrameMsg::MergeAll => {}
                 FrameMsg::ReorderTab { from, to } => {
                     if from < titles.len() && to < titles.len() && from != to {
                         let t = titles.remove(from);
-                        let d = detached.remove(from);
                         titles.insert(to, t);
-                        detached.insert(to, d);
                         if let Some(a) = active {
                             active = Some(if a == from {
                                 to
@@ -380,7 +353,7 @@ fn run_demo(app: AppKind) -> windows::core::Result<()> {
                                 a
                             });
                         }
-                        frame.set_tabs_with_states(titles.clone(), detached.clone(), active);
+                        frame.set_tabs(titles.clone(), active);
                         frame.redraw();
                     }
                 }
