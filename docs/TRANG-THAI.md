@@ -47,8 +47,9 @@ Kế hoạch đã chạy xong:
   ~16 ms tới khi tài liệu hiện; kéo tài liệu bằng thanh tiêu đề ~5–6% CPU của host.
 
 - Bộ cài: [`docs/kiem-thu/bang-kiem-setup-2026-12-09.md`](kiem-thu/bang-kiem-setup-2026-12-09.md)
-  — dòng lệnh đạt 11/11 (cả cập nhật và tắt khi Word đang mở); phần bấm giao diện chưa thử
-  (máy khoá). `cargo build --release` của `offtab-setup` cần payload: chạy script build trước.
+  — dòng lệnh đạt 11/11 (cả cập nhật và tắt khi Word đang mở); bấm thật trên cửa sổ đạt 9/9
+  (công tắc, tắt tổng, gỡ, cài, Installed apps, Alt+F4), một lần gạt công tắc lệch registry
+  chưa tái hiện được. `cargo build --release` của `offtab-setup` cần payload: chạy script build trước.
 ## Cấu trúc mã host
 
 `crates/offtab-host/src/app/` (logic, theo mối quan tâm): `adoption`, `window_events`,
