@@ -62,7 +62,8 @@ Kế hoạch đã chạy xong:
 
 ## Còn mở
 
-- Ctrl+P trong Word không phản hồi (2 lần, chưa tái hiện): cần trace của đúng lúc đó.
+Không còn lỗi nào đã biết. Ctrl+P trong Word "không phản hồi" (bảng kiểm 2026-12-09) không
+phải lỗi của OffTab: xem ghi chú mục 3 trong `kiem-thu/bang-kiem-2026-12-09.md`.
 
 Cố ý không làm: khi host thoát (do `--restore-all` hay do lỗi), add-in trong Office đang mở
 không bật lại host cho phiên đó; mở lại Office là có dải tab. Tự bật lại sẽ phá ý nghĩa của nút
