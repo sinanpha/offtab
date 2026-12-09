@@ -186,9 +186,32 @@ pub fn match_sandbox_path(
     None
 }
 
+/// Whether an Excel window that just turned into the bare, empty "Excel" shell should be
+/// closed: only one OffTab asked to close (its last workbook went through COM, which leaves
+/// the shell behind), still on screen, with no other document open in that Excel process
+/// (closing the shell quits `EXCEL.EXE`).
+pub fn should_close_bare_excel_shell(
+    asked_to_close: bool,
+    shell_visible: bool,
+    other_documents_in_process: usize,
+) -> bool {
+    asked_to_close && shell_visible && other_documents_in_process == 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_shell_left_by_an_offtab_close_with_nothing_else_open_is_closed() {
+        assert!(should_close_bare_excel_shell(true, true, 0));
+        // The user closed the workbook in Excel itself (File > Close): keep Excel open.
+        assert!(!should_close_bare_excel_shell(false, true, 0));
+        // Hidden pool window, not something on screen.
+        assert!(!should_close_bare_excel_shell(true, false, 0));
+        // WM_CLOSE on it would quit EXCEL.EXE with these documents.
+        assert!(!should_close_bare_excel_shell(true, true, 1));
+    }
 
     fn real_doc() -> WindowFacts {
         WindowFacts {

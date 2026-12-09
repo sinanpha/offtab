@@ -76,6 +76,9 @@ pub struct App {
     taskbar_hidden: BTreeSet<isize>,
     path_resolver: office_com::PathResolver,
     excel_closer: office_com::ExcelCloser,
+    /// Excel windows OffTab asked to close, and when: until they are gone (or the user had
+    /// time to cancel a "Save changes?" prompt) they no longer count as workbooks staying open.
+    excel_closing: BTreeMap<isize, Instant>,
     saved_checker: office_com::SavedChecker,
     /// Visible Office windows still titled with a bare app name (e.g. PowerPoint's Start
     /// screen). Re-checked on a fast timer because PowerPoint renames them into documents
@@ -172,6 +175,7 @@ impl App {
             taskbar_hidden: BTreeSet::new(),
             path_resolver: office_com::PathResolver::new(),
             excel_closer: office_com::ExcelCloser::new(),
+            excel_closing: BTreeMap::new(),
             saved_checker: office_com::SavedChecker::new(),
             pending_bare: BTreeSet::new(),
             precloaked_at: BTreeMap::new(),
@@ -749,6 +753,7 @@ impl App {
         let Some(tab) = self.model.remove(raw) else {
             return;
         };
+        let asked_to_close = self.excel_closing.remove(&raw).is_some();
         self.last_moved_fix.remove(&raw);
         self.moved_recheck.remove(&raw);
         self.clear_taskbar_tracking(raw);
@@ -760,6 +765,9 @@ impl App {
             self.sync_group(gid);
         }
         adopt::release_recycled(&tab, &mut self.persisted);
+        if app == AppKind::Excel {
+            self.close_left_excel_shell(HWND(raw as *mut c_void), asked_to_close);
+        }
         self.update_watched_hwnds();
         if !group_left {
             self.persist_group_geometry(gid, app);
@@ -778,6 +786,7 @@ impl App {
         };
         // Review Focus #1: never call set_styles on a destroyed handle.
         self.model.remove(raw);
+        self.excel_closing.remove(&raw);
         self.last_moved_fix.remove(&raw);
         self.moved_recheck.remove(&raw);
         self.clear_taskbar_tracking(raw);
@@ -1745,9 +1754,9 @@ impl App {
         // destroys the closed `XLMAIN` cleanly with no grey shell or bare "Excel" title),
         // close ONLY this workbook / Protected View window via COM: a raw `WM_CLOSE` on an
         // OffTab-managed `XLMAIN` quits the entire `EXCEL.EXE`.
-        if app == AppKind::Excel && self.com_hints(app).len() >= 2 {
-            let raw_title = win::window::window_text(hwnd);
-            self.excel_closer.close_tab(hwnd, raw_title);
+        if app == AppKind::Excel {
+            let via_com = self.excel_close_via_com(raw_hwnd);
+            self.close_excel_window(hwnd, via_com);
         } else {
             adopt::request_close(hwnd);
         }
@@ -1766,8 +1775,8 @@ impl App {
         if saved == office_com::SavedState::Saved && still_inactive {
             // Nothing to save: close it where it is; the current tab stays on screen.
             if app == AppKind::Excel {
-                let raw_title = win::window::window_text(hwnd);
-                self.excel_closer.close_tab(hwnd, raw_title);
+                let via_com = self.excel_close_via_com(raw_hwnd);
+                self.close_excel_window(hwnd, via_com);
             } else {
                 adopt::request_close(hwnd);
             }
@@ -1807,7 +1816,82 @@ impl App {
     /// Excel group is open, and a raw `WM_CLOSE` on a managed `XLMAIN` quits all of Excel.
     fn group_close_uses_excel_com(&self, gid: GroupId) -> bool {
         self.group_app(gid) == Some(AppKind::Excel)
-            && self.com_hints(AppKind::Excel).len() > self.group_hwnds(gid).len()
+            && self.excel_staying_open(&self.group_hwnds(gid)) > 0
+    }
+
+    /// Whether closing Excel window `raw` must go through COM (another workbook stays open:
+    /// a raw `WM_CLOSE` on a managed `XLMAIN` would quit `EXCEL.EXE` with it) rather than
+    /// `WM_CLOSE` (it is the last one: COM would leave an empty grey "Excel" shell).
+    fn excel_close_via_com(&self, raw: isize) -> bool {
+        self.excel_staying_open(&[raw]) > 0
+    }
+
+    /// Excel workbook windows outside `closing` that are not already on their way out.
+    fn excel_staying_open(&self, closing: &[isize]) -> usize {
+        let now = Instant::now();
+        self.com_hints(AppKind::Excel)
+            .into_iter()
+            .filter(|h| !closing.contains(h))
+            .filter(|h| {
+                !self
+                    .excel_closing
+                    .get(h)
+                    .is_some_and(|&at| now.duration_since(at) < EXCEL_CLOSE_PENDING)
+            })
+            .count()
+    }
+
+    fn note_excel_closing(&mut self, raw: isize) {
+        let now = Instant::now();
+        self.excel_closing
+            .retain(|_, at| now.duration_since(*at) < EXCEL_CLOSE_PENDING);
+        self.excel_closing.insert(raw, now);
+    }
+
+    /// Asks Excel to close workbook window `hwnd`, through COM when `via_com`.
+    fn close_excel_window(&mut self, hwnd: HWND, via_com: bool) {
+        self.note_excel_closing(hwnd.0 as isize);
+        if via_com {
+            let raw_title = win::window::window_text(hwnd);
+            self.excel_closer.close_tab(hwnd, raw_title);
+        } else {
+            adopt::request_close(hwnd);
+        }
+    }
+
+    /// An Excel window OffTab closed turned into the empty "Excel" shell (its last workbook
+    /// went through COM after all): close the shell too, quitting that empty Excel, unless the
+    /// process still shows another document.
+    fn close_left_excel_shell(&self, hwnd: HWND, asked_to_close: bool) {
+        if !asked_to_close || !win::window::is_window(hwnd) {
+            return;
+        }
+        let pid = win::window::window_pid(hwnd);
+        let others = win::discover::office_windows()
+            .map(|ws| {
+                ws.iter()
+                    .filter(|(h, app, title)| {
+                        *h != hwnd
+                            && *app == AppKind::Excel
+                            && win::window::window_pid(*h) == pid
+                            && win::window::is_visible(*h)
+                            && !filter::is_bare_app_title(title)
+                    })
+                    .count()
+            })
+            // Could not look: never risk quitting Excel with something open.
+            .unwrap_or(1);
+        if filter::should_close_bare_excel_shell(
+            asked_to_close,
+            win::window::is_visible(hwnd),
+            others,
+        ) {
+            crate::trace::log(format_args!(
+                "empty Excel shell {:?} left after closing its workbook: closing it",
+                hwnd.0
+            ));
+            win::window::post_close(hwnd);
+        }
     }
 
     fn com_hints(&self, app: AppKind) -> Vec<isize> {
@@ -2187,9 +2271,8 @@ impl App {
                     } else if !win::window::is_visible(hwnd) {
                         win::window::show_window(hwnd);
                     }
-                    if via_excel_com {
-                        let raw_title = win::window::window_text(hwnd);
-                        self.excel_closer.close_tab(hwnd, raw_title);
+                    if app == AppKind::Excel {
+                        self.close_excel_window(hwnd, via_excel_com);
                     } else {
                         adopt::request_close(hwnd);
                     }
@@ -2752,6 +2835,10 @@ pub(crate) fn clean_tab_title(raw_title: &str, path: Option<&str>, app: AppKind)
 /// How long OffTab leaves a document alone after putting it back below the strip, so it never
 /// fights Office move for move.
 const MOVED_FIX_PAUSE: Duration = Duration::from_millis(250);
+
+/// How long an Excel window OffTab asked to close stops counting as staying open (long enough
+/// for Excel to close it, short enough that a cancelled "Save changes?" counts again).
+const EXCEL_CLOSE_PENDING: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum MovedFix {
@@ -3396,6 +3483,35 @@ mod tests {
         assert!(app.model.group(g2).is_none() && app.model.group(g3).is_none());
         assert!(!app.taskbar_owner.contains_key(&g2));
         assert_eq!(app.group_hwnds(excel), vec![801], "other apps untouched");
+    }
+
+    /// Excel leaves an empty grey "Excel" shell when its last workbook closes through COM.
+    /// A workbook already being closed (two tabs closed in quick succession) must not count
+    /// as one that stays open.
+    #[test]
+    fn the_last_excel_workbook_not_already_closing_quits_excel_instead_of_com() {
+        let mut app = App::new(true, PersistedState::default());
+        add(&mut app, AppKind::Excel, 1101, "A - Excel");
+        add(&mut app, AppKind::Excel, 1103, "B - Excel");
+
+        assert!(app.excel_close_via_com(1101), "B stays open");
+        app.note_excel_closing(1101);
+        assert!(
+            !app.excel_close_via_com(1103),
+            "A is on its way out: B is the last one"
+        );
+    }
+
+    #[test]
+    fn an_excel_group_closes_whole_excel_when_the_other_group_is_already_closing() {
+        let mut app = App::new(true, PersistedState::default());
+        let g1 = add(&mut app, AppKind::Excel, 1101, "A - Excel");
+        add(&mut app, AppKind::Excel, 1105, "C - Excel");
+        app.model.split_off(1105).unwrap();
+
+        assert!(app.group_close_uses_excel_com(g1));
+        app.note_excel_closing(1105);
+        assert!(!app.group_close_uses_excel_com(g1));
     }
 
     #[test]

@@ -552,6 +552,14 @@ pub fn set_foreground(hwnd: HWND) {
     crate::trace::log(format_args!("set_foreground {:?} ok={ok}", hwnd.0));
 }
 
+/// Id of the process that owns `hwnd` (0 for a dead handle).
+pub fn window_pid(hwnd: HWND) -> u32 {
+    let mut pid = 0u32;
+    // SAFETY: read-only PID lookup; a dead handle leaves `pid` at 0.
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    pid
+}
+
 pub fn post_close(hwnd: HWND) {
     // SAFETY: asynchronous polite close request so Office can show "Save changes?" if needed.
     let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
