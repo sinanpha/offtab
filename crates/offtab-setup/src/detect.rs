@@ -25,13 +25,6 @@ impl Bitness {
             Bitness::X86 => "x86 (32-bit)",
         }
     }
-
-    pub fn addin_bundle_filename(self) -> &'static str {
-        match self {
-            Bitness::X64 => "offtab_addin_x64.dll",
-            Bitness::X86 => "offtab_addin_x86.dll",
-        }
-    }
 }
 
 #[derive(Debug, Clone)]

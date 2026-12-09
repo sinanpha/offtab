@@ -16,19 +16,18 @@ mod install;
 #[allow(dead_code)]
 mod machine;
 // Một phần API (OfficeApp, master switch, ...) được các màn hình GUI ở task sau dùng.
-// Tạm thời Payload chưa nhúng.
 #[allow(dead_code)]
 mod payload;
 // Một phần API (OfficeApp, master switch, ...) được các màn hình GUI ở task sau dùng.
 #[allow(dead_code)]
 mod registry;
+mod ui;
 
-use std::fs;
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
-use detect::{detect_office, Bitness, OfficeEnvironment};
+use detect::{detect_office, OfficeEnvironment};
 
 fn main() -> ExitCode {
     unsafe {
@@ -162,49 +161,11 @@ fn pause_if_interactive(skip: bool) {
     let _ = io::stdin().read_line(&mut dummy);
 }
 
-fn load_payload(bitness: Bitness) -> Result<payload::Payload, String> {
-    let exe_path = std::env::current_exe().map_err(|e| format!("current_exe lỗi: {e}"))?;
-    let exe_dir = exe_path
-        .parent()
-        .ok_or_else(|| "Không xác định được thư mục chứa offtab-setup.exe.".to_string())?;
-
-    let host_src = exe_dir.join("offtab.exe");
-    if !host_src.is_file() {
-        return Err(format!(
-            "Không tìm thấy '{}' nằm cùng thư mục với offtab-setup.exe.",
-            host_src.display()
-        ));
-    }
-
-    let addin_named = exe_dir.join(bitness.addin_bundle_filename());
-    let addin_plain = exe_dir.join("offtab_addin.dll");
-    let addin_src = if addin_named.is_file() {
-        addin_named
-    } else if addin_plain.is_file() {
-        addin_plain
-    } else {
-        return Err(format!(
-            "Không tìm thấy '{}' hoặc '{}' nằm cùng thư mục với offtab-setup.exe.",
-            addin_named.display(),
-            addin_plain.display()
-        ));
-    };
-
-    let read = |p: &Path| -> Result<&'static [u8], String> {
-        let bytes = fs::read(p).map_err(|e| format!("Không đọc được '{}': {e}", p.display()))?;
-        // Tạm thời (tới khi nhúng payload): giữ bytes suốt đời tiến trình CLI.
-        Ok(Box::leak(bytes.into_boxed_slice()))
-    };
-    let addin = read(&addin_src)?;
-    Ok(payload::Payload {
-        host: read(&host_src)?,
-        addin_x64: if bitness == Bitness::X64 { addin } else { &[] },
-        addin_x86: if bitness == Bitness::X86 { addin } else { &[] },
-    })
-}
-
 fn run_install(env: &OfficeEnvironment) -> Result<PathBuf, String> {
-    let payload = load_payload(env.bitness)?;
+    let payload = payload::embedded();
+    if !payload.is_complete() {
+        return Err("bản build này thiếu payload".to_string());
+    }
     let paths = install::Paths::real()?;
     let self_exe = std::env::current_exe().map_err(|e| format!("current_exe lỗi: {e}"))?;
     let office = machine::office_summary(env);
