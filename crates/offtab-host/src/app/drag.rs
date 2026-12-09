@@ -279,12 +279,24 @@ impl App {
         }
     }
 
-    /// The dragged group stays in front of `fg`, the foreground window, when that is another
-    /// group's document: Windows puts a window shown by a background app (the new group's)
-    /// right behind the foreground one, so the group being dragged would slide under it.
+    /// The dragged group stays in front of `fg`, the foreground window: Windows puts a window
+    /// shown by a background app (the new group's) right behind the foreground one, so the
+    /// group being dragged would slide under it. The strip never takes the focus, so `fg` is
+    /// another group's document or just as well another app (Chrome on the other monitor).
     pub(super) fn keep_dragged_group_above(&self, dragged: GroupId, fg: HWND) {
-        let Some((owner_gid, owner)) = self.find_managed_owner(fg) else {
-            return;
+        let (owner_gid, owner) = match self.find_managed_owner(fg) {
+            Some(found) => (Some(found.0), found.1),
+            None => {
+                let root = win::window::root_owner(fg).unwrap_or(fg);
+                // Never right above an always-on-top window: that would pin the group on top.
+                if root.0.is_null()
+                    || !win::window::is_visible(root)
+                    || win::window::is_topmost(root)
+                {
+                    return;
+                }
+                (None, root)
+            }
         };
         let (Some(frame), Some(doc)) = (
             self.frames.get(&dragged).map(Frame::hwnd),
@@ -292,7 +304,11 @@ impl App {
         ) else {
             return;
         };
-        if owner_gid == dragged || win::window::higher_in_zorder(doc, owner) == doc {
+        if owner_gid == Some(dragged)
+            || owner == frame
+            || owner == doc
+            || win::window::higher_in_zorder(doc, owner) == doc
+        {
             return;
         }
         win::window::place_above(doc, owner);

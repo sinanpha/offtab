@@ -814,6 +814,40 @@ fn a_dragged_group_rises_above_the_foreground_document_of_another_group() {
     assert_eq!(win::window::higher_in_zorder(frame, doc_a.hwnd()), frame);
 }
 
+/// The strip never takes the focus, so a tab grabbed while another app (Chrome on the other
+/// monitor) is in front is torn off with that app still foreground: the dragged group must
+/// still come above it, not only above other groups' documents.
+#[test]
+fn a_dragged_group_rises_above_another_apps_foreground_window() {
+    let mut app = App::new(true, PersistedState::default());
+    let doc = Frame::create(AppKind::Word).unwrap();
+    add(&mut app, AppKind::Word, doc.hwnd().0 as isize, "A - Word");
+    let gid = app.model.group_of(doc.hwnd().0 as isize).unwrap();
+    app.frames
+        .insert(gid, Frame::create(AppKind::Word).unwrap());
+    let frame = app.frames[&gid].hwnd();
+    // Not an Office window OffTab manages: stands in for Chrome. Shown (a foreground window
+    // is), off every monitor so the test flashes nothing.
+    let other_app = Frame::create(AppKind::Excel).unwrap();
+    other_app.set_geometry(Rect {
+        left: -21_000,
+        top: -21_000,
+        right: -20_200,
+        bottom: -20_400,
+    });
+    other_app.show();
+    win::window::place_behind(doc.hwnd(), frame);
+    win::window::place_above(other_app.hwnd(), frame);
+
+    app.keep_dragged_group_above(gid, other_app.hwnd());
+
+    assert_eq!(
+        win::window::higher_in_zorder(doc.hwnd(), other_app.hwnd()),
+        doc.hwnd()
+    );
+    assert_eq!(win::window::higher_in_zorder(frame, doc.hwnd()), frame);
+}
+
 #[test]
 fn a_strip_let_go_on_another_strip_merges_its_whole_group_there() {
     let (mut app, g1, g2) = two_groups_with_frames();

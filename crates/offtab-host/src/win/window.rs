@@ -275,6 +275,14 @@ pub fn place_behind(hwnd: HWND, after: HWND) {
     };
 }
 
+/// `true` for an always-on-top window (taskbar, a pinned player): nothing may be put right
+/// above it without becoming always-on-top itself.
+pub fn is_topmost(hwnd: HWND) -> bool {
+    // SAFETY: read-only style query; a dead handle reads 0.
+    let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+    ex & windows::Win32::UI::WindowsAndMessaging::WS_EX_TOPMOST.0 != 0
+}
+
 /// Puts `hwnd` (one of OffTab's own windows) directly above `target` in Z-order without
 /// activating, moving or resizing it. Does nothing when it already is.
 pub fn place_above(hwnd: HWND, target: HWND) {
