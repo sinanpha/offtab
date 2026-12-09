@@ -12,6 +12,7 @@ Kế hoạch đã chạy xong:
 | [`2026-12-06-offtab-addin.md`](superpowers/plans/2026-12-06-offtab-addin.md) | Mốc 4–6: IPC Named Pipe, COM add-in x64/x86, trình cài `offtab-setup.exe` |
 | [`2026-12-08-chrome-like-tabs.md`](superpowers/plans/2026-12-08-chrome-like-tabs.md) | Tab kiểu Chrome: Ctrl+Tab, kéo trượt sắp xếp, tách/gắn lại, thẻ xem trước |
 | [`2026-12-08-d2-multi-group.md`](superpowers/plans/2026-12-08-d2-multi-group.md) | Nhiều nhóm tab mỗi ứng dụng (`GroupId`), kéo tab giữa các nhóm |
+| [`2026-12-09-offtab-setup-gui.md`](superpowers/plans/2026-12-09-offtab-setup-gui.md) | `OffTab-Setup.exe` một file, giao diện Windows 11: cài/cập nhật, bật/tắt, gỡ |
 
 ## Đã có
 
@@ -27,12 +28,17 @@ Kế hoạch đã chạy xong:
 - Đóng tab: tab không hiện mà không có gì để lưu thì đóng ngầm; Excel đóng qua COM khi còn
   workbook khác, `WM_CLOSE` cho workbook cuối (không để lại vỏ "Excel" rỗng).
 - Tạm dừng dải PowerPoint khi trình chiếu; khôi phục khi thoát.
+- **Bộ cài `OffTab-Setup.exe`** (một file, build bằng `scripts/build-release.ps1`): giao diện
+  Windows 11 (Mica, sáng/tối theo Windows) để cài/cập nhật, bật/tắt OffTab và từng app, gỡ;
+  không cần Admin, cập nhật không bắt đóng Office; lối tắt Start menu và mục Installed apps.
+  Dòng lệnh: `--install --yes`, `--uninstall --yes`, `--enable`/`--disable [--app …]`, `--check`
+  (exe không có console: gọi bằng `Start-Process … -Wait` để lấy mã thoát).
 - Lưới an toàn: `--restore-all` (dừng host đang chạy trước rồi khôi phục cửa sổ), add-in tự
   gỡ cloak khi host chết, `state.json` ghi orphan.
 
 ## Kiểm thử
 
-- 214 test đơn vị (`cargo test --workspace`: core 107, host 97, add-in 7, setup 3);
+- 259 test đơn vị (`cargo test --workspace`: core 107, host 97, add-in 7, setup 48);
   `cargo clippy --all-targets` và `cargo fmt --check` sạch.
 - Bảng kiểm tay 7 mục trên Word, Excel, PowerPoint thật:
   [`docs/kiem-thu/bang-kiem-2026-12-09.md`](kiem-thu/bang-kiem-2026-12-09.md) — đạt, một
@@ -40,6 +46,9 @@ Kế hoạch đã chạy xong:
 - Đo hiệu năng trên Word thật (2026-12-09): host rảnh ~0% CPU, ~27 MB RAM; chuyển tab
   ~16 ms tới khi tài liệu hiện; kéo tài liệu bằng thanh tiêu đề ~5–6% CPU của host.
 
+- Bộ cài: [`docs/kiem-thu/bang-kiem-setup-2026-12-09.md`](kiem-thu/bang-kiem-setup-2026-12-09.md)
+  — dòng lệnh đạt 11/11 (cả cập nhật và tắt khi Word đang mở); phần bấm giao diện chưa thử
+  (máy khoá). `cargo build --release` của `offtab-setup` cần payload: chạy script build trước.
 ## Cấu trúc mã host
 
 `crates/offtab-host/src/app/` (logic, theo mối quan tâm): `adoption`, `window_events`,
