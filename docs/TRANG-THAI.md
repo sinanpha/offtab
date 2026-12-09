@@ -63,10 +63,10 @@ Kế hoạch đã chạy xong:
 ## Còn mở
 
 - Ctrl+P trong Word không phản hồi (2 lần, chưa tái hiện): cần trace của đúng lúc đó.
-- Sau `--restore-all` (host đã thoát), add-in trong Office đang mở không tự bật lại host cho
-  phiên đó; mở lại Office là có dải tab. Chấp nhận được cho nút thoát hiểm và trình gỡ cài đặt.
-- `OFFTAB_SANDBOX_1.pptx` trong sandbox bị hỏng (PowerPoint đòi sửa); dùng
-  `OFFTAB_SANDBOX_2.pptx`.
+
+Cố ý không làm: khi host thoát (do `--restore-all` hay do lỗi), add-in trong Office đang mở
+không bật lại host cho phiên đó; mở lại Office là có dải tab. Tự bật lại sẽ phá ý nghĩa của nút
+thoát hiểm và có thể lặp vô hạn nếu host lỗi ngay khi khởi động.
 
 ## Phán quyết lúc dựng mốc 0–6 (lịch sử)
 
