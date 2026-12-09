@@ -1,48 +1,69 @@
-# OffTab — trạng thái thực thi (mốc 0–6)
+# OffTab — trạng thái
 
-Cập nhật 2026-12-06. Nhánh `feat/offtab-host`.
+Cập nhật 2026-12-09. Nhánh chính `main`.
 
-Kế hoạch 1 (mốc 0–3): [`docs/superpowers/plans/2026-12-06-offtab-host.md`](superpowers/plans/2026-12-06-offtab-host.md)
-Kế hoạch 2 (mốc 4–5): [`docs/superpowers/plans/2026-12-06-offtab-addin.md`](superpowers/plans/2026-12-06-offtab-addin.md)
 Thiết kế: [`docs/design/2026-12-06-offtab-design.md`](design/2026-12-06-offtab-design.md)
 
-Chạy theo lối subagent-driven: mỗi task một implementer mới, review sau mỗi task,
-fix loop, rồi review toàn nhánh ở cuối.
+Kế hoạch đã chạy xong:
 
-## Đã xong
+| Kế hoạch | Nội dung |
+|---|---|
+| [`2026-12-06-offtab-host.md`](superpowers/plans/2026-12-06-offtab-host.md) | Mốc 0–3: host, dải tab, chuyển/đóng tab, theo dõi cửa sổ, Excel & PowerPoint |
+| [`2026-12-06-offtab-addin.md`](superpowers/plans/2026-12-06-offtab-addin.md) | Mốc 4–6: IPC Named Pipe, COM add-in x64/x86, trình cài `offtab-setup.exe` |
+| [`2026-12-08-chrome-like-tabs.md`](superpowers/plans/2026-12-08-chrome-like-tabs.md) | Tab kiểu Chrome: Ctrl+Tab, kéo trượt sắp xếp, tách/gắn lại, thẻ xem trước |
+| [`2026-12-08-d2-multi-group.md`](superpowers/plans/2026-12-08-d2-multi-group.md) | Nhiều nhóm tab mỗi ứng dụng (`GroupId`), kéo tab giữa các nhóm |
 
-| Task | Nội dung | Trạng thái | Commit |
-|---|---|---|---|
-| 1 | Workspace + `AppKind` | xong, review sạch | `67186d9` |
-| 2 | `style.rs` — phép tính style | xong, review sạch (1 fix round) | `..0858b0f` |
-| 3 | `offtab.exe --restore-all` | xong, review sạch (1 fix round) + **kiểm tay ĐẠT** | `..7022c61` |
-| 4 | `layout.rs` — hình học, hit test | xong, review sạch (2 fix round) | `..cbd070d` |
-| 5 | `model.rs` — mô hình tab | xong, review **Approved** | `73d7fd3` |
-| 6 | `state.rs` + `paths.rs` + `restore_orphans` | xong + **kiểm tay ĐẠT** | `f72364a` |
-| 7 | `frame.rs` + `render.rs` + `--demo` | code xong + smoke test ĐẠT (chờ kiểm tay hiển thị/DPI) | `54aa45b` |
-| 8 | `filter.rs` + `adopt.rs` + `win/process.rs` + `--sandbox-only` | code xong (chờ kiểm tay Step 7–8 + bảng kiểm 7 mục trên Word thật) | `89deaff` |
-| 9 | `app.rs` — chuyển tab, đóng tab (`WM_CLOSE`), nút `+` | code xong (chờ kiểm tay Step 4–5 với 3 file sandbox) | `65c8a5c` |
-| 10 | `nonclient.rs` — thanh tiêu đề thay thế, Snap, thu nhỏ/khôi phục, DPI/màn hình | code xong + smoke test ĐẠT (chờ kiểm tay `--demo` & Word thật) | `124e6da` |
-| 11 | `watch.rs` — theo dõi vòng đời cửa sổ bằng `WinEventHook` | code xong (chờ kiểm tay Step 5–6 trên Word thật) | `d0e4f01` |
-| 12 | Tách và nhập lại (`WM_RBUTTONUP`, `detached_paths`, tab mờ) | code xong + smoke test `--demo` ĐẠT (chờ kiểm tay Step 5–6) | `3a80905` |
-| 13 | Excel & PowerPoint, tạm dừng khi trình chiếu, build release 2 bitness | code xong + **build release `x86_64` & `i686` ĐẠT** (chờ kiểm tay 3 app thật) | `2b01674` |
-| P2.1–2 | `offtab-core::ipc` + `offtab-host` Named Pipe server, mutex `Local\OffTab.Host`, watchdog PID Office, `--from-addin` | xong + **105/105 test xanh** (gồm test Named Pipe thật) | `79144ea` |
-| P2.3 | `crates/offtab-addin` (`cdylib` COM `IClassFactory` + `IDTExtensibility2`, `exports.def` x64/x86, Lưới an toàn lớp 1) | xong + **109/109 test xanh**, release `x86_64` & `i686` ĐẠT | `56c56dd` |
-| M6 | `crates/offtab-setup` (`offtab-setup.exe`: dò Office 16+ & PE bitness, chặn Store/Policy, ghi HKCU, SmartScreen notice, `--uninstall` chạy `--restore-all` trước) | xong + **112/112 test xanh**, `--check` thực tế ĐẠT, đã đóng gói `dist/OffTab-x64` & `dist/OffTab-x64.zip` | (commit hiện tại) |
+## Đã có
 
-112 test xanh (79 core + 26 host + 4 addin + 3 setup), `cargo fmt --check` sạch, `cargo build --release --workspace` xanh 0 cảnh báo cho cả `x86_64-pc-windows-msvc` và `i686-pc-windows-msvc`, `cargo tree -p offtab-core` không kéo `windows` (R5), kiểm toán cấm API (`SetParent`, `GWLP_HWNDPARENT`, `AttachThreadInput`, `RegisterHotKey`, `WH_KEYBOARD_LL`, `TerminateProcess`, `WM_DESTROY`) sạch 0 dòng mã gọi.
+- **Dải tab kiểu Chrome** dán trên cửa sổ Office (Word, Excel, PowerPoint), theo theme
+  Office (sáng/tối), nhiều màn hình và DPI khác nhau; cuộn khi nhiều tab.
+- **Shell mode**: không đổi style cửa sổ Office; host chỉ đánh dấu cửa sổ được quản lý
+  (`OffTab.Managed`) và giữ khung resize của Office. Tab không hiện được che bằng DWM cloak
+  qua add-in (chuyển tab tức thì, không nháy, taskbar chỉ một nút mỗi nhóm).
+- **Nhiều nhóm mỗi ứng dụng**: kéo tab ra khỏi dải tạo nhóm mới; kéo tab hoặc **cả nhóm**
+  (bằng vùng trống của dải hoặc thanh tiêu đề Office) thả lên dải khác thì gộp; "Gộp tất cả".
+- Ctrl+Tab / Ctrl+Shift+Tab trong nhóm (để lại cho Office khi nhóm một tab hoặc đang trong
+  bảng Word); thẻ xem trước khi rê chuột (DWM thumbnail); nút `+` mở tài liệu mới vào đúng nhóm.
+- Đóng tab: tab không hiện mà không có gì để lưu thì đóng ngầm; Excel đóng qua COM khi còn
+  workbook khác, `WM_CLOSE` cho workbook cuối (không để lại vỏ "Excel" rỗng).
+- Tạm dừng dải PowerPoint khi trình chiếu; khôi phục khi thoát.
+- Lưới an toàn: `--restore-all`, add-in tự gỡ cloak khi host chết, `state.json` ghi orphan.
 
-Kết quả kiểm tay Task 3: [`docs/kiem-thu/task-3.md`](kiem-thu/task-3.md).
+## Kiểm thử
 
-## Điểm tiếp tục
+- 212 test đơn vị (`cargo test --workspace`: core 107, host 95, add-in 7, setup 3);
+  `cargo clippy --all-targets` và `cargo fmt --check` sạch.
+- Bảng kiểm tay 7 mục trên Word, Excel, PowerPoint thật:
+  [`docs/kiem-thu/bang-kiem-2026-12-09.md`](kiem-thu/bang-kiem-2026-12-09.md) — đạt, một
+  ghi chú chưa tái hiện được (Ctrl+P trong Word không phản hồi 2 lần đầu).
+- Đo hiệu năng trên Word thật (2026-12-09): host rảnh ~0% CPU, ~27 MB RAM; chuyển tab
+  ~16 ms tới khi tài liệu hiện; kéo tài liệu bằng thanh tiêu đề ~5–6% CPU của host.
 
-**Toàn bộ mã mốc 0–6 (Host, IPC, COM Add-in DLL x64/x86 và Trình cài đặt `offtab-setup.exe`) đã hoàn tất và đóng gói tại `dist/OffTab-x64/` + `dist/OffTab-x64.zip`.**
+## Cấu trúc mã host
 
-Việc cần làm tiếp theo:
-1. Người dùng chạy `dist/OffTab-x64/offtab-setup.exe` để cài đặt vào `%LOCALAPPDATA%\OffTab\bin\` (không cần quyền Admin).
-2. Kiểm tay bảng kiểm 7 mục trên Office thật (Ctrl+H, F12, Ctrl+P, Insert Table, gõ tiếng Việt, đóng khi chưa lưu, `--restore-all`) + PowerPoint trình chiếu F5/Esc.
+`crates/offtab-host/src/app/` (logic, theo mối quan tâm): `adoption`, `window_events`,
+`drag`, `closing`, `slideshow`, `ipc_events`, `tests`; `mod.rs` giữ trạng thái `App`,
+đồng bộ nhóm và xử lý thông điệp từ dải tab.
 
-## Phán quyết đã ra (không có trong kế hoạch)
+`crates/offtab-host/src/frame/` (cửa sổ dải tab): `wndproc` (phân phối thông điệp),
+`input` (chuột, timer, đổi kích thước), `group_move`, `clicks`, `doc_sync`, `tests`;
+`mod.rs` giữ `Frame` và trạng thái hiển thị. Vẽ ở `render.rs` (Direct2D), thẻ xem trước ở
+`preview.rs`.
+
+## Còn mở
+
+- Ctrl+P trong Word không phản hồi (2 lần, chưa tái hiện): cần trace của đúng lúc đó.
+- Bản sửa "tên tab không đổi sau Save As" (`152dcae`) chưa kiểm lại trên Office thật.
+- `--restore-all` khi host còn sống: cửa sổ về bình thường nhưng host quản lý lại ở lần
+  đồng bộ sau; có thể cho nó báo người dùng thoát host trước.
+- `OFFTAB_SANDBOX_1.pptx` trong sandbox bị hỏng (PowerPoint đòi sửa); dùng
+  `OFFTAB_SANDBOX_2.pptx`.
+
+## Phán quyết lúc dựng mốc 0–6 (lịch sử)
+
+Ghi lại quyết định lúc dựng; vài điều đã đổi sau đó: host không còn bỏ thanh tiêu đề hay
+đổi style cửa sổ Office (shell mode), mô hình tab đã khóa theo `GroupId`, và đóng tab Excel có
+lúc đi qua COM. R8/R14 vẫn là cách `--restore-all` cứu cửa sổ.
 
 Ledger đầy đủ ở `.superpowers/sdd/2026-12-06-offtab-host/progress.md` (bị
 gitignore). Những phán quyết còn hiệu lực cho các task sau:
@@ -135,11 +156,12 @@ gitignore). Những phán quyết còn hiệu lực cho các task sau:
 
 1. `--restore-all` phải chạy được **trước** mỗi lần chạy thử. Đã xong và đã kiểm
    tay ĐẠT.
-2. Chỉ dùng tài liệu bỏ đi. Từ Task 8, host chỉ quản lý cửa sổ có đường dẫn dưới
-   `%LOCALAPPDATA%\OffTab\sandbox\` (cờ `--sandbox-only`).
+2. Chỉ dùng tài liệu bỏ đi trong `%LOCALAPPDATA%\OffTab\sandbox\` khi thử. Host cài thật
+   chạy `--from-addin` và quản lý mọi tài liệu; `--sandbox-only` chỉ để phát triển.
 3. **Hỏi người dùng trước mỗi lần cần đóng Word hoặc cần Word không còn tài liệu
    nào mở.**
 
 Không bao giờ `SetParent`, đổi owner, hay `AttachThreadInput` cửa sổ tài liệu
 Office — spike đã chứng minh mỗi cái đều âm thầm giết hộp thoại modal của Word.
-Đóng tab chỉ gửi `WM_CLOSE`.
+Đóng tab chỉ nhờ Office đóng (`WM_CLOSE`, hoặc COM `Workbook.Close` cho Excel khi còn
+workbook khác) — không bao giờ phá cửa sổ.
