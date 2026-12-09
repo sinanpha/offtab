@@ -615,6 +615,15 @@ impl App {
             }
             let mut changed = false;
             if let Some(tab) = self.model.tab_mut(raw) {
+                // Save As: the title names another file now, so the known path is stale.
+                if tab
+                    .path
+                    .as_deref()
+                    .is_some_and(|p| !path_names_title(p, &raw_title, app))
+                {
+                    tab.path = None;
+                    changed = true;
+                }
                 let cleaned = clean_tab_title(&raw_title, tab.path.as_deref(), app);
                 if !cleaned.is_empty() && tab.title != cleaned {
                     tab.title = cleaned;
@@ -2815,8 +2824,22 @@ pub(crate) fn pick_close_sibling(attached_hwnds: &[isize], closing_hwnd: isize) 
     }
 }
 
+/// Whether the window title is about the file at `path` (its name, with or without the
+/// extension), or names no document at all. `false` after Save As renamed the document.
+pub(crate) fn path_names_title(path: &str, raw_title: &str, app: AppKind) -> bool {
+    let Some(name) = filter::extract_document_name(raw_title, app).filter(|n| !n.is_empty()) else {
+        return true;
+    };
+    let p = Path::new(path);
+    let same = |part: Option<&std::ffi::OsStr>| {
+        part.and_then(|s| s.to_str())
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case(name))
+    };
+    same(p.file_name()) || same(p.file_stem())
+}
+
 pub(crate) fn clean_tab_title(raw_title: &str, path: Option<&str>, app: AppKind) -> String {
-    if let Some(p) = path {
+    if let Some(p) = path.filter(|p| path_names_title(p, raw_title, app)) {
         if let Some(name) = Path::new(p).file_name().and_then(|s| s.to_str()) {
             let trimmed = name.trim();
             if !trimmed.is_empty() {
@@ -3840,6 +3863,39 @@ mod tests {
         // Its place below the strip changed meanwhile: put it there right away.
         let other = Rect { top: 100, ..place };
         assert_eq!(moved_fix(Some((place, t0)), other, soon), MovedFix::PutBack);
+    }
+
+    /// Save As renames the document: the window title names the new file while the path
+    /// OffTab knew still names the old one, which must not keep labelling the tab.
+    #[test]
+    fn a_title_naming_another_document_wins_over_the_old_path() {
+        let old = r"C:\s\OFFTAB_SANDBOX_2.docx";
+        assert!(!path_names_title(
+            old,
+            "OFFTAB_SANDBOX_SAVEAS  -  Last saved by user - Word",
+            AppKind::Word
+        ));
+        assert_eq!(
+            clean_tab_title("OFFTAB_SANDBOX_SAVEAS - Word", Some(old), AppKind::Word),
+            "OFFTAB_SANDBOX_SAVEAS"
+        );
+        // The same document, with or without its extension in the title: the path's name.
+        assert!(path_names_title(
+            old,
+            "OFFTAB_SANDBOX_2 - Compatibility Mode - Word",
+            AppKind::Word
+        ));
+        assert!(path_names_title(
+            r"C:\s\Book.xlsx",
+            "book.xlsx - Excel",
+            AppKind::Excel
+        ));
+        assert_eq!(
+            clean_tab_title("OFFTAB_SANDBOX_2 - Word", Some(old), AppKind::Word),
+            "OFFTAB_SANDBOX_2.docx"
+        );
+        // No document name in the title (bare app title): keep trusting the path.
+        assert!(path_names_title(old, "Word", AppKind::Word));
     }
 
     #[test]

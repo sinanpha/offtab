@@ -105,6 +105,16 @@ pub fn extract_document_name(title: &str, app: AppKind) -> Option<&str> {
                 break;
             }
         }
+        // Word's "Last saved by <author>" note after a recovered or shared document's name.
+        if !stripped {
+            if let Some((before, note)) = s.rsplit_once(" - ") {
+                let before = before.trim_end();
+                if note.trim_start().starts_with("Last saved by") && !before.is_empty() {
+                    s = before;
+                    stripped = true;
+                }
+            }
+        }
         if !stripped {
             break;
         }
@@ -332,6 +342,29 @@ mod tests {
             assert!(!is_document_window(&f), "title {title:?} must be rejected");
         }
         assert!(!is_bare_app_title("CV_giam_gia_Dong_Da - Word"));
+    }
+
+    #[test]
+    fn extract_document_name_drops_a_last_saved_by_note() {
+        assert_eq!(
+            extract_document_name(
+                "OFFTAB_SANDBOX_SAVEAS  -  Last saved by user - Word",
+                AppKind::Word
+            ),
+            Some("OFFTAB_SANDBOX_SAVEAS")
+        );
+        assert_eq!(
+            extract_document_name(
+                "Bao cao  -  Last saved by Nam  -  Compatibility Mode - Word",
+                AppKind::Word
+            ),
+            Some("Bao cao")
+        );
+        // A document that is itself called that keeps its name.
+        assert_eq!(
+            extract_document_name("Last saved by user - Word", AppKind::Word),
+            Some("Last saved by user")
+        );
     }
 
     #[test]
