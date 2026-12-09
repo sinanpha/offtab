@@ -26,20 +26,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     GetAncestor, GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow,
     GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, RegisterClassExW, SendMessageW,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu,
-    WindowFromPoint, CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GA_ROOT, GWLP_USERDATA,
-    HTCAPTION, HTCLOSE, HTMAXBUTTON, HTMINBUTTON, IDC_ARROW, MA_NOACTIVATE, MF_GRAYED,
-    MF_SEPARATOR, MF_STRING, NCCALCSIZE_PARAMS, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED,
-    SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SW_HIDE, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNA, SW_SHOWNOACTIVATE, TPM_NONOTIFY,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOWPOS, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_MOVING, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK,
-    WM_NCLBUTTONDOWN, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NCRBUTTONUP, WM_PAINT, WM_RBUTTONUP,
-    WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_CLIPCHILDREN,
-    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
+    IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, PostMessageW, RegisterClassExW,
+    SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TrackPopupMenu, WindowFromPoint, CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GA_ROOT,
+    GWLP_USERDATA, HTCAPTION, HTCLOSE, HTMAXBUTTON, HTMINBUTTON, HWND_TOP, IDC_ARROW,
+    MA_NOACTIVATE, MF_GRAYED, MF_SEPARATOR, MF_STRING, NCCALCSIZE_PARAMS, SIZE_MAXIMIZED,
+    SIZE_MINIMIZED, SIZE_RESTORED, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNA,
+    SW_SHOWNOACTIVATE, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOWPOS, WM_ACTIVATE,
+    WM_CAPTURECHANGED, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND,
+    WM_EXITSIZEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_MOVING, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST,
+    WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NCRBUTTONUP,
+    WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WM_WINDOWPOSCHANGED, WNDCLASSEXW,
+    WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
 };
 
 use crate::preview::{PreviewCard, TabPreview};
@@ -113,6 +113,7 @@ struct TearOffDrag {
 struct TabDrag {
     index: usize,
     start_x: i32,
+    start_y: i32,
     /// Cursor x minus the dragged tab's left edge, so the tab stays under the same spot.
     grab_dx: i32,
     active: bool,
@@ -1283,10 +1284,69 @@ fn group_move_step(hwnd: HWND, inner: &FrameInner, x: i32, y: i32) {
     }
 }
 
+/// Like Chrome, the only tab of a strip carries its window as soon as it is dragged past
+/// `threshold` either way (`dx`, `dy`: cursor travel since the press). A strip of several tabs
+/// instead reorders sideways and tears the tab off when pulled out of the strip.
+fn lone_tab_carries_window(tab_count: usize, dx: i32, dy: i32, threshold: i32) -> bool {
+    tab_count == 1 && (dx.abs() >= threshold || dy.abs() >= threshold)
+}
+
+/// Hands a lone tab's drag to Windows' own move loop, as if the strip's empty area had been
+/// pressed at client point `(x, y)`: the group moves smoothly, snaps, and can drop on another
+/// strip (`WM_MOVING`), exactly like a drag by the empty area.
+fn hand_to_move_loop(hwnd: HWND, x: i32, y: i32) {
+    let (sx, sy) = cursor_screen(hwnd, x, y);
+    let point = ((sy as u16 as u32) << 16) | (sx as u16 as u32);
+    // SAFETY: releases this window's own capture, then posts a plain caption press to it. The
+    // post (not a send) lets this `WM_MOUSEMOVE` return before the modal move loop starts;
+    // the loop ends at once if the button is already up.
+    unsafe {
+        let _ = ReleaseCapture();
+        let _ = PostMessageW(
+            Some(hwnd),
+            WM_NCLBUTTONDOWN,
+            WPARAM(HTCAPTION as usize),
+            LPARAM(point as i32 as isize),
+        );
+    }
+}
+
+/// Strip `hwnd` starts moving (Windows' move loop): like Chrome, its group comes to the front,
+/// strip right above its document. A strip click never activates it (`WS_EX_NOACTIVATE`), so
+/// without this a group behind others would be dragged around under them.
+fn raise_group_for_move(hwnd: HWND, inner: &FrameInner) {
+    let doc = inner.view.borrow().active_doc;
+    let top = doc.unwrap_or(hwnd);
+    // SAFETY: pure z-order change on a live window; no move, resize or activation.
+    let _ = unsafe {
+        SetWindowPos(
+            top,
+            Some(HWND_TOP),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+    };
+    if top != hwnd {
+        crate::win::window::place_above(hwnd, top);
+    }
+}
+
 /// Strip `hwnd`'s move by its empty area ended (`cancelled`: by Esc, back where it began).
 /// Let go on another strip, it asks the host to fold the whole group in there.
 fn group_move_end(hwnd: HWND, inner: &FrameInner, cancelled: bool) {
-    let Some(t) = inner.view.borrow_mut().group_drop.take() else {
+    let target = inner.view.borrow_mut().group_drop.take();
+    let Some(t) = target else {
+        // Moved somewhere: like Chrome, the group's document takes the focus.
+        let active = inner.view.borrow().active;
+        if let (false, Some(index)) = (cancelled, active) {
+            inner
+                .queue
+                .borrow_mut()
+                .push_back(FrameMsg::SelectTab(index));
+        }
         return;
     };
     let Some(o) = peer_frame(hwnd, t) else {
@@ -1539,10 +1599,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_ENTERSIZEMOVE => {
             if let Some(inner) = get_inner(hwnd) {
                 cancel_tooltip(hwnd, inner);
-                let mut view = inner.view.borrow_mut();
-                view.in_size_move = true;
-                view.group_drop = None;
-                hide_inactive_docs(&view);
+                {
+                    let mut view = inner.view.borrow_mut();
+                    view.in_size_move = true;
+                    view.group_drop = None;
+                    hide_inactive_docs(&view);
+                }
+                raise_group_for_move(hwnd, inner);
             }
             LRESULT(0)
         }
@@ -1781,10 +1844,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 // Moving a window this thread owns (a lone tab drags its own frame) is
                 // synchronous and re-enters this procedure: move only once `view` is released.
                 let mut tear_off_move: Option<(HWND, i32, i32)> = None;
+                // Client point the press on a lone tab began at, once it is dragged away.
+                let mut move_loop_from: Option<(i32, i32)> = None;
                 let drag_handled = {
                     let mut view = inner.view.borrow_mut();
                     if let Some(mut drag) = view.drag_tab {
-                        if let Some(to) = drag.tear_off {
+                        if drag.tear_off.is_none()
+                            && !drag.tear_off_requested
+                            && lone_tab_carries_window(
+                                view.titles.len(),
+                                x - drag.start_x,
+                                y - drag.start_y,
+                                layout::scale(6, dpi),
+                            )
+                        {
+                            move_loop_from = Some((drag.start_x, drag.start_y));
+                        } else if let Some(to) = drag.tear_off {
                             let (sx, sy) = cursor_screen(hwnd, x, y);
                             if to.last == Some((sx, sy)) {
                                 // Moving the window under a still cursor sends another
@@ -1871,12 +1946,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                                 }
                             }
                         }
-                        view.drag_tab = Some(drag);
+                        view.drag_tab = move_loop_from.is_none().then_some(drag);
                         true
                     } else {
                         false
                     }
                 };
+                if let Some((cx, cy)) = move_loop_from {
+                    hand_to_move_loop(hwnd, cx, cy);
+                    return LRESULT(0);
+                }
                 if let Some((to, left, top)) = tear_off_move {
                     crate::win::window::move_async(to, left, top);
                 }
@@ -2160,6 +2239,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                                 v.drag_tab = Some(TabDrag {
                                     index: i,
                                     start_x: x,
+                                    start_y: y,
                                     grab_dx: x - tab_x0,
                                     active: false,
                                     tear_off: None,
@@ -2429,6 +2509,7 @@ mod tests {
         frame.inner.view.borrow_mut().drag_tab = Some(TabDrag {
             index: 0,
             start_x: 0,
+            start_y: 0,
             grab_dx: 0,
             active: true,
             tear_off: None,
@@ -2452,6 +2533,49 @@ mod tests {
             frame.inner.queue.borrow().back(),
             Some(FrameMsg::TearOffMoved { .. })
         ));
+    }
+
+    #[test]
+    fn only_a_lone_tab_carries_its_window_and_only_past_the_threshold() {
+        assert!(!lone_tab_carries_window(1, 5, -5, 6));
+        assert!(lone_tab_carries_window(1, 6, 0, 6));
+        assert!(lone_tab_carries_window(1, 0, -6, 6));
+        assert!(
+            !lone_tab_carries_window(2, 40, 40, 6),
+            "several tabs reorder / tear off"
+        );
+    }
+
+    /// Like Chrome: dragging the only tab, even within the strip, hands the move to Windows'
+    /// move loop (as a drag by the empty area does) instead of waiting for a tear-off.
+    #[test]
+    fn dragging_the_only_tab_within_the_strip_moves_the_window() {
+        let frame = shown_frame(AppKind::Word, -37_000, -37_000);
+        frame.set_tabs(vec!["A".into()], Some(0));
+        frame.inner.view.borrow_mut().drag_tab = Some(TabDrag {
+            index: 0,
+            start_x: 20,
+            start_y: 4,
+            grab_dx: 0,
+            active: false,
+            tear_off: None,
+            tear_off_requested: false,
+        });
+        let (x, y) = (20i32, 4 + layout::scale(6, frame.dpi()));
+        // SAFETY: synchronous message to a window this test thread owns.
+        unsafe {
+            SendMessageW(
+                frame.hwnd,
+                WM_MOUSEMOVE,
+                Some(WPARAM(0x0001)),
+                Some(LPARAM(((y << 16) | (x & 0xFFFF)) as isize)),
+            );
+        }
+        assert!(frame.inner.view.borrow().drag_tab.is_none());
+        assert!(!frame
+            .drain_msgs()
+            .iter()
+            .any(|m| matches!(m, FrameMsg::BeginTearOff { .. })));
     }
 
     /// A shown frame of `app` with two tabs, off every monitor at `(left, top)` so the test
@@ -2510,7 +2634,7 @@ mod tests {
         assert_eq!(target.inner.view.borrow().drop_indicator, None);
 
         group_move_end(mover.hwnd, &mover.inner, false);
-        assert!(mover.drain_msgs().is_empty());
+        assert_eq!(mover.drain_msgs(), vec![FrameMsg::SelectTab(0)]);
     }
 
     /// Esc puts the strip back where the move started: nothing is merged.
@@ -2525,6 +2649,32 @@ mod tests {
 
         assert_eq!(target.inner.view.borrow().drop_indicator, None);
         assert!(mover.drain_msgs().is_empty());
+    }
+
+    /// Like Chrome: a group moved by its strip comes to the front for the move, document too.
+    #[test]
+    fn moving_a_strip_brings_its_group_to_the_front() {
+        let other = shown_frame(AppKind::Word, -35_000, -35_000);
+        let doc = shown_frame(AppKind::Word, -34_000, -34_000);
+        let mover = shown_frame(AppKind::Word, -34_500, -34_500);
+        mover.inner.view.borrow_mut().active_doc = Some(doc.hwnd);
+        crate::win::window::place_above(other.hwnd, mover.hwnd);
+
+        raise_group_for_move(mover.hwnd, &mover.inner);
+
+        use crate::win::window::higher_in_zorder;
+        assert_eq!(higher_in_zorder(doc.hwnd, other.hwnd), doc.hwnd);
+        assert_eq!(higher_in_zorder(mover.hwnd, other.hwnd), mover.hwnd);
+    }
+
+    /// Let go anywhere but on another strip, the moved group's document takes the focus.
+    #[test]
+    fn a_strip_move_ending_off_any_strip_focuses_its_document() {
+        let mover = shown_frame(AppKind::Word, -36_000, -36_000);
+
+        group_move_end(mover.hwnd, &mover.inner, false);
+
+        assert_eq!(mover.drain_msgs(), vec![FrameMsg::SelectTab(0)]);
     }
 
     #[test]
@@ -2543,6 +2693,7 @@ mod tests {
         frame.inner.view.borrow_mut().drag_tab = Some(TabDrag {
             index: 0,
             start_x: 0,
+            start_y: 0,
             grab_dx: 0,
             active: true,
             tear_off: None,
