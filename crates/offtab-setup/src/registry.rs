@@ -666,6 +666,7 @@ pub(crate) fn set_reg_binary(subkey: &str, name: &str, data: &[u8]) {
     assert!(!res.is_err(), "set {name}: {res:?}");
 }
 
+#[cfg(test)]
 pub(crate) fn utf16_blob(path: &str) -> Vec<u8> {
     let mut blob = vec![1, 0, 0, 0];
     blob.extend(path.encode_utf16().flat_map(u16::to_le_bytes));
