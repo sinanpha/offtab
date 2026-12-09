@@ -9,6 +9,9 @@
 //!   offtab-setup.exe --uninstall   Khôi phục mọi cửa sổ Office (--restore-all), xoá HKCU và file
 
 mod detect;
+// Được các màn hình GUI ở task sau dùng.
+#[allow(dead_code)]
+mod machine;
 // Một phần API (OfficeApp, master switch, ...) được các màn hình GUI ở task sau dùng.
 #[allow(dead_code)]
 mod registry;
