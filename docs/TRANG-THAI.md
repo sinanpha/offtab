@@ -27,11 +27,12 @@ Kế hoạch đã chạy xong:
 - Đóng tab: tab không hiện mà không có gì để lưu thì đóng ngầm; Excel đóng qua COM khi còn
   workbook khác, `WM_CLOSE` cho workbook cuối (không để lại vỏ "Excel" rỗng).
 - Tạm dừng dải PowerPoint khi trình chiếu; khôi phục khi thoát.
-- Lưới an toàn: `--restore-all`, add-in tự gỡ cloak khi host chết, `state.json` ghi orphan.
+- Lưới an toàn: `--restore-all` (dừng host đang chạy trước rồi khôi phục cửa sổ), add-in tự
+  gỡ cloak khi host chết, `state.json` ghi orphan.
 
 ## Kiểm thử
 
-- 212 test đơn vị (`cargo test --workspace`: core 107, host 95, add-in 7, setup 3);
+- 214 test đơn vị (`cargo test --workspace`: core 107, host 97, add-in 7, setup 3);
   `cargo clippy --all-targets` và `cargo fmt --check` sạch.
 - Bảng kiểm tay 7 mục trên Word, Excel, PowerPoint thật:
   [`docs/kiem-thu/bang-kiem-2026-12-09.md`](kiem-thu/bang-kiem-2026-12-09.md) — đạt, một
@@ -50,12 +51,20 @@ Kế hoạch đã chạy xong:
 `mod.rs` giữ `Frame` và trạng thái hiển thị. Vẽ ở `render.rs` (Direct2D), thẻ xem trước ở
 `preview.rs`.
 
+## Đã sửa sau bảng kiểm 2026-12-09 (đã kiểm trên Office thật)
+
+- Tên tab không đổi sau Save As (Word, Excel) — `152dcae`.
+- `--restore-all` khi host còn sống: giờ yêu cầu host thoát (host trả mọi cửa sổ) rồi mới
+  khôi phục phần còn sót — `c0a5fbd`.
+- Kéo tab khi một ứng dụng khác (Chrome) đang ở trước: nhóm đang kéo nằm dưới ứng dụng đó
+  cho tới khi thả chuột; giờ luôn nằm trên (trừ cửa sổ luôn-trên-cùng) — `ac13d50`.
+- Không còn vỏ "Excel" xám rỗng khi đóng nhanh nhiều workbook — `b5f861e`.
+
 ## Còn mở
 
 - Ctrl+P trong Word không phản hồi (2 lần, chưa tái hiện): cần trace của đúng lúc đó.
-- Bản sửa "tên tab không đổi sau Save As" (`152dcae`) chưa kiểm lại trên Office thật.
-- `--restore-all` khi host còn sống: cửa sổ về bình thường nhưng host quản lý lại ở lần
-  đồng bộ sau; có thể cho nó báo người dùng thoát host trước.
+- Sau `--restore-all` (host đã thoát), add-in trong Office đang mở không tự bật lại host cho
+  phiên đó; mở lại Office là có dải tab. Chấp nhận được cho nút thoát hiểm và trình gỡ cài đặt.
 - `OFFTAB_SANDBOX_1.pptx` trong sandbox bị hỏng (PowerPoint đòi sửa); dùng
   `OFFTAB_SANDBOX_2.pptx`.
 
