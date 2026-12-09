@@ -346,6 +346,7 @@ fn losing_the_capture_mid_tear_off_ends_the_drag_without_a_drop() {
 /// at the same point: that is not a drag step.
 #[test]
 fn a_still_cursor_reports_the_tear_off_position_once() {
+    TEST_CURSOR.with(|c| c.set(Some((1_234, 567))));
     let frame = tearing_off_frame();
     send_mouse_move(&frame, 40, 30);
     frame.inner.queue.borrow_mut().clear();

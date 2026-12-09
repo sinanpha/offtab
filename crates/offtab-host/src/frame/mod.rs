@@ -723,12 +723,20 @@ fn client_size(hwnd: HWND) -> (i32, i32) {
     }
 }
 
-/// Screen-space bounds of the frame's client area. Because `WM_NCCALCSIZE` makes the
-/// client area cover the entire window when normal and `mi.rcWork` when maximized, this
-/// is exact in both states (avoiding Windows' 8px hidden maximized border inflation).
+#[cfg(test)]
+thread_local! {
+    // Where unit tests pretend the cursor is: the real one moves with whoever uses the PC.
+    pub(super) static TEST_CURSOR: std::cell::Cell<Option<(i32, i32)>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// The cursor's screen position, or client point `(x, y)` of `hwnd` mapped to the screen
 /// when the cursor position cannot be read.
 fn cursor_screen(hwnd: HWND, x: i32, y: i32) -> (i32, i32) {
+    #[cfg(test)]
+    if let Some(p) = TEST_CURSOR.with(std::cell::Cell::get) {
+        return p;
+    }
     let mut pt = POINT { x, y };
     // SAFETY: plain cursor query; the fallback maps a point of this live window.
     unsafe {
@@ -740,6 +748,9 @@ fn cursor_screen(hwnd: HWND, x: i32, y: i32) -> (i32, i32) {
     (pt.x, pt.y)
 }
 
+/// Screen-space bounds of the frame's client area. Because `WM_NCCALCSIZE` makes the
+/// client area cover the entire window when normal and `mi.rcWork` when maximized, this
+/// is exact in both states (avoiding Windows' 8px hidden maximized border inflation).
 pub(crate) fn client_rect_screen(hwnd: HWND) -> Option<Rect> {
     let mut rc = RECT::default();
     // SAFETY: valid out-pointer for this live frame handle.
