@@ -9,6 +9,8 @@
 //!   offtab-setup.exe --uninstall   Khôi phục mọi cửa sổ Office (--restore-all), xoá HKCU và file
 
 mod detect;
+// Một phần API (OfficeApp, master switch, ...) được các màn hình GUI ở task sau dùng.
+#[allow(dead_code)]
 mod registry;
 
 use std::fs;
@@ -203,7 +205,13 @@ fn run_install(env: &OfficeEnvironment) -> Result<PathBuf, String> {
         let _ = copy_if_different(&cur_exe, &setup_dst);
     }
 
-    registry::register_hkcu(env.bitness, &addin_dst, &setup_dst)?;
+    let size_kb = [&host_dst, &addin_dst, &setup_dst]
+        .iter()
+        .filter_map(|p| fs::metadata(p).ok())
+        .map(|m| m.len())
+        .sum::<u64>()
+        .div_ceil(1024) as u32;
+    registry::Reg::real().register(env.bitness, &addin_dst, &setup_dst, [true; 3], size_kb)?;
     Ok(bin_dir)
 }
 
@@ -248,7 +256,7 @@ fn run_uninstall() -> ExitCode {
 
     // Bước 2: xoá toàn bộ khoá HKCU ở cả 64-bit và 32-bit view.
     println!("  2. Xoá các khoá Registry HKCU của OffTab...");
-    registry::unregister_hkcu();
+    registry::Reg::real().unregister();
 
     // Bước 3: xoá file nhị phân, state.json và thư mục nếu rỗng.
     if let Ok(bin_dir) = install_bin_dir() {
