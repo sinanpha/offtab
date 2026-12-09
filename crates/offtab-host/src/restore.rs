@@ -17,6 +17,71 @@ use crate::win::window::{
     window_class, window_text,
 };
 
+/// Asks every other running OffTab host to give its windows back and exit, and waits up to
+/// 5 s for each. Without this `--restore-all` would restore the windows only for the running
+/// host to take them back at its next sync, and the uninstaller could not delete the exe.
+/// A host quits its message loop on `WM_QUIT` and then releases everything it managed.
+pub fn stop_running_hosts() -> usize {
+    use windows::Win32::Foundation::{CloseHandle, LPARAM, WAIT_OBJECT_0, WPARAM};
+    use windows::Win32::System::Threading::{
+        GetCurrentProcessId, OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowThreadProcessId, PostThreadMessageW, WM_QUIT,
+    };
+
+    unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
+        // SAFETY: lparam is the `&mut Vec` passed below, alive for the synchronous enumeration.
+        let found = unsafe { &mut *(lparam.0 as *mut Vec<(String, u32, u32)>) };
+        if let Some(class) = window_class(hwnd) {
+            let mut pid = 0u32;
+            // SAFETY: read-only owner lookup on an enumerated window.
+            let tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+            found.push((class, pid, tid));
+        }
+        windows::core::BOOL(1)
+    }
+
+    let mut windows: Vec<(String, u32, u32)> = Vec::new();
+    // SAFETY: `windows` outlives the synchronous enumeration; the callback is its only user.
+    let _ = unsafe { EnumWindows(Some(collect), LPARAM(&mut windows as *mut _ as isize)) };
+    // SAFETY: always returns this process's id.
+    let own = unsafe { GetCurrentProcessId() };
+    let mut stopped = 0;
+    for (pid, tid) in host_ui_threads(&windows, own) {
+        // SAFETY: SYNCHRONIZE-only handle, closed below.
+        let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }.ok();
+        // SAFETY: plain thread message; the host's GetMessageW loop ends on WM_QUIT.
+        if unsafe { PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)) }.is_err() {
+            eprintln!("không gửi được yêu cầu thoát tới host OffTab (pid {pid})");
+        } else if let Some(h) = process {
+            // SAFETY: waits on the handle opened above.
+            if unsafe { WaitForSingleObject(h, 5000) } == WAIT_OBJECT_0 {
+                println!("host OffTab đang chạy (pid {pid}) đã trả cửa sổ và thoát");
+                stopped += 1;
+            } else {
+                eprintln!("host OffTab (pid {pid}) chưa thoát sau 5 giây");
+            }
+        }
+        if let Some(h) = process {
+            // SAFETY: handle opened above, closed once.
+            let _ = unsafe { CloseHandle(h) };
+        }
+    }
+    stopped
+}
+
+/// `(pid, ui thread)` of every other process that owns OffTab tab strips, without repeats.
+pub(crate) fn host_ui_threads(windows: &[(String, u32, u32)], own_pid: u32) -> Vec<(u32, u32)> {
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    for (class, pid, tid) in windows {
+        if *pid != own_pid && class.starts_with("OffTabFrame") && !out.contains(&(*pid, *tid)) {
+            out.push((*pid, *tid));
+        }
+    }
+    out
+}
+
 /// Result of a `--restore-all` run. Skipping a healthy window is neither.
 pub struct Outcome {
     pub restored: usize,
@@ -204,4 +269,30 @@ pub(crate) fn clear_taskbar_cache() {
             *cache = None;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn w(class: &str, pid: u32, tid: u32) -> (String, u32, u32) {
+        (class.to_string(), pid, tid)
+    }
+
+    /// `--restore-all` must first stop a running host, or the host takes the windows back at
+    /// its next sync. Its UI thread is the one that owns the tab strips.
+    #[test]
+    fn the_running_hosts_ui_thread_is_found_by_its_tab_strips() {
+        let windows = [
+            w("OffTabFrameWord", 40, 7),
+            w("OffTabFrameExcel", 40, 7),
+            w("OpusApp", 90, 3),
+            w("OffTabPreviewCard", 40, 7),
+            w("OffTabFramePpt", 41, 9),
+            // This very process (a `--demo` strip, say) is never asked to quit.
+            w("OffTabFrameWord", 12, 2),
+        ];
+        assert_eq!(host_ui_threads(&windows, 12), vec![(40, 7), (41, 9)]);
+        assert!(host_ui_threads(&[w("OpusApp", 90, 3)], 12).is_empty());
+    }
 }

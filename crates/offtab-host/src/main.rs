@@ -63,6 +63,7 @@ fn main() {
 
     match args.as_slice() {
         [flag] if flag == "--restore-all" => {
+            restore::stop_running_hosts();
             let out = restore::restore_all();
             println!("đã khôi phục {} cửa sổ", out.restored);
             if out.failed > 0 {
