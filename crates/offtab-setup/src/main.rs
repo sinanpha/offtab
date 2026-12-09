@@ -9,9 +9,16 @@
 //!   offtab-setup.exe --uninstall   Khôi phục mọi cửa sổ Office (--restore-all), xoá HKCU và file
 
 mod detect;
+// API cài/gỡ/bật-tắt được GUI ở task sau dùng.
+#[allow(dead_code)]
+mod install;
 // Được các màn hình GUI ở task sau dùng.
 #[allow(dead_code)]
 mod machine;
+// Một phần API (OfficeApp, master switch, ...) được các màn hình GUI ở task sau dùng.
+// Tạm thời Payload chưa nhúng.
+#[allow(dead_code)]
+mod payload;
 // Một phần API (OfficeApp, master switch, ...) được các màn hình GUI ở task sau dùng.
 #[allow(dead_code)]
 mod registry;
@@ -19,7 +26,7 @@ mod registry;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 
 use detect::{detect_office, Bitness, OfficeEnvironment};
 
@@ -155,13 +162,7 @@ fn pause_if_interactive(skip: bool) {
     let _ = io::stdin().read_line(&mut dummy);
 }
 
-fn install_bin_dir() -> Result<PathBuf, String> {
-    let local = std::env::var_os("LOCALAPPDATA")
-        .ok_or_else(|| "Không tìm thấy biến môi trường LOCALAPPDATA.".to_string())?;
-    Ok(PathBuf::from(local).join("OffTab").join("bin"))
-}
-
-fn resolve_payloads(bitness: Bitness) -> Result<(PathBuf, PathBuf), String> {
+fn load_payload(bitness: Bitness) -> Result<payload::Payload, String> {
     let exe_path = std::env::current_exe().map_err(|e| format!("current_exe lỗi: {e}"))?;
     let exe_dir = exe_path
         .parent()
@@ -189,108 +190,56 @@ fn resolve_payloads(bitness: Bitness) -> Result<(PathBuf, PathBuf), String> {
         ));
     };
 
-    Ok((host_src, addin_src))
+    let read = |p: &Path| -> Result<&'static [u8], String> {
+        let bytes = fs::read(p).map_err(|e| format!("Không đọc được '{}': {e}", p.display()))?;
+        // Tạm thời (tới khi nhúng payload): giữ bytes suốt đời tiến trình CLI.
+        Ok(Box::leak(bytes.into_boxed_slice()))
+    };
+    let addin = read(&addin_src)?;
+    Ok(payload::Payload {
+        host: read(&host_src)?,
+        addin_x64: if bitness == Bitness::X64 { addin } else { &[] },
+        addin_x86: if bitness == Bitness::X86 { addin } else { &[] },
+    })
 }
 
 fn run_install(env: &OfficeEnvironment) -> Result<PathBuf, String> {
-    let (host_src, addin_src) = resolve_payloads(env.bitness)?;
-    let bin_dir = install_bin_dir()?;
-    fs::create_dir_all(&bin_dir)
-        .map_err(|e| format!("Không tạo được thư mục '{}': {e}", bin_dir.display()))?;
-
-    let host_dst = bin_dir.join("offtab.exe");
-    let addin_dst = bin_dir.join("offtab_addin.dll");
-    let setup_dst = bin_dir.join("offtab-setup.exe");
-
-    copy_if_different(&host_src, &host_dst)?;
-    copy_if_different(&addin_src, &addin_dst)?;
-    if let Ok(cur_exe) = std::env::current_exe() {
-        let _ = copy_if_different(&cur_exe, &setup_dst);
-    }
-
-    let size_kb = [&host_dst, &addin_dst, &setup_dst]
-        .iter()
-        .filter_map(|p| fs::metadata(p).ok())
-        .map(|m| m.len())
-        .sum::<u64>()
-        .div_ceil(1024) as u32;
-    registry::Reg::real().register(env.bitness, &addin_dst, &setup_dst, [true; 3], size_kb)?;
-    Ok(bin_dir)
-}
-
-fn copy_if_different(src: &Path, dst: &Path) -> Result<(), String> {
-    if src == dst {
-        return Ok(());
-    }
-    let mut last_err = None;
-    for attempt in 0..8 {
-        match fs::copy(src, dst) {
-            Ok(_) => return Ok(()),
-            Err(e) => {
-                let locked =
-                    e.raw_os_error() == Some(32) || e.kind() == io::ErrorKind::PermissionDenied;
-                last_err = Some(e);
-                if !locked || attempt == 7 {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(400));
-            }
-        }
-    }
-    let err = last_err.unwrap();
-    Err(format!(
-        "Không thể sao chép '{}' -> '{}' (hãy đóng hết Word/Excel/PowerPoint hoặc kết thúc tiến trình offtab.exe nếu đang chạy): {err}",
-        src.display(),
-        dst.display()
-    ))
+    let payload = load_payload(env.bitness)?;
+    let paths = install::Paths::real()?;
+    let self_exe = std::env::current_exe().map_err(|e| format!("current_exe lỗi: {e}"))?;
+    let office = machine::office_summary(env);
+    install::install(
+        &registry::Reg::real(),
+        &paths,
+        &payload,
+        &self_exe,
+        &office,
+        &mut |_| {},
+    )?;
+    Ok(paths.bin)
 }
 
 fn run_uninstall() -> ExitCode {
     println!("Đang gỡ cài đặt OffTab...");
-
-    // Bước 1 (BẮT BUỘC theo thiết kế §10): khôi phục mọi cửa sổ Office trước khi xoá file.
-    if let Ok(bin_dir) = install_bin_dir() {
-        let host_exe = bin_dir.join("offtab.exe");
-        if host_exe.is_file() {
-            println!("  1. Chạy offtab.exe --restore-all để khôi phục mọi cửa sổ Office...");
-            let _ = Command::new(&host_exe).arg("--restore-all").status();
+    let paths = match install::Paths::real() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("[LOI] {e}");
+            return ExitCode::FAILURE;
         }
+    };
+    let running = std::env::current_exe().unwrap_or_default();
+    println!(
+        "  Khôi phục cửa sổ Office, xoá Registry HKCU và file trong {}...",
+        paths.bin.display()
+    );
+    let left = install::uninstall(&registry::Reg::real(), &paths, &running);
+    for f in &left {
+        eprintln!(
+            "     [CANH BAO] Chưa xoá được '{}' ngay; sẽ xoá sau khi thoát.",
+            f.display()
+        );
     }
-
-    // Bước 2: xoá toàn bộ khoá HKCU ở cả 64-bit và 32-bit view.
-    println!("  2. Xoá các khoá Registry HKCU của OffTab...");
-    registry::Reg::real().unregister();
-
-    // Bước 3: xoá file nhị phân, state.json và thư mục nếu rỗng.
-    if let Ok(bin_dir) = install_bin_dir() {
-        println!("  3. Dọn dẹp thư mục {}...", bin_dir.display());
-        let cur_exe = std::env::current_exe().ok();
-        for name in ["offtab.exe", "offtab_addin.dll", "offtab-setup.exe"] {
-            let p = bin_dir.join(name);
-            if name == "offtab-setup.exe" && cur_exe.as_deref() == Some(p.as_path()) {
-                continue;
-            }
-            if p.is_file() {
-                if let Err(e) = fs::remove_file(&p) {
-                    eprintln!(
-                        "     [CANH BAO] Không xoá được '{}' (có thể Office đang mở): {e}",
-                        p.display()
-                    );
-                }
-            }
-        }
-        let _ = fs::remove_dir(&bin_dir);
-        if let Some(root_dir) = bin_dir.parent() {
-            for state_name in ["state.json", "state.json.tmp"] {
-                let sp = root_dir.join(state_name);
-                if sp.is_file() {
-                    let _ = fs::remove_file(&sp);
-                }
-            }
-            let _ = fs::remove_dir(root_dir);
-        }
-    }
-
     println!("[THANH CONG] Đã gỡ cài đặt OffTab khỏi Microsoft Office.");
     ExitCode::SUCCESS
 }

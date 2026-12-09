@@ -1,0 +1,553 @@
+//! Cài, cập nhật, gỡ và bật/tắt OffTab (không giao diện).
+
+use std::fs;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use windows::core::{Interface, PCWSTR};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER,
+    COINIT_APARTMENTTHREADED,
+};
+use windows::Win32::System::Threading::{CREATE_NO_WINDOW, DETACHED_PROCESS};
+use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+
+use crate::detect::Bitness;
+use crate::machine::OfficeSummary;
+use crate::payload::Payload;
+use crate::registry::{AddinLoad, OfficeApp, Reg};
+
+const HOST_EXE: &str = "offtab.exe";
+const ADDIN_DLL: &str = "offtab_addin.dll";
+const SETUP_EXE: &str = "offtab-setup.exe";
+
+pub struct Paths {
+    pub root: PathBuf,
+    pub bin: PathBuf,
+    pub start_menu_lnk: PathBuf,
+}
+
+impl Paths {
+    pub fn real() -> Result<Paths, String> {
+        let local = std::env::var_os("LOCALAPPDATA")
+            .ok_or_else(|| "Không tìm thấy biến môi trường LOCALAPPDATA.".to_string())?;
+        let roaming = std::env::var_os("APPDATA")
+            .ok_or_else(|| "Không tìm thấy biến môi trường APPDATA.".to_string())?;
+        let root = PathBuf::from(local).join("OffTab");
+        Ok(Paths {
+            bin: root.join("bin"),
+            root,
+            start_menu_lnk: PathBuf::from(roaming)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs")
+                .join("OffTab.lnk"),
+        })
+    }
+
+    #[cfg(test)]
+    pub fn under(dir: &Path) -> Paths {
+        Paths {
+            root: dir.to_path_buf(),
+            bin: dir.join("bin"),
+            start_menu_lnk: dir.join("OffTab.lnk"),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum Placed {
+    Written,
+    ReplacedLocked { old: PathBuf },
+}
+
+/// Ghi `bytes` vào `dst`. Nếu file đang bị khoá (DLL đang nạp), đổi tên nó thành `dst.old-<stamp>` rồi ghi.
+pub fn place_file(bytes: &[u8], dst: &Path, stamp: u64) -> Result<Placed, String> {
+    let first = match fs::write(dst, bytes) {
+        Ok(()) => return Ok(Placed::Written),
+        Err(e) => e,
+    };
+    if !dst.exists() {
+        return Err(format!("Không ghi được '{}': {first}", dst.display()));
+    }
+    let mut old_name = dst.as_os_str().to_owned();
+    old_name.push(format!(".old-{stamp}"));
+    let old = PathBuf::from(old_name);
+    fs::rename(dst, &old).map_err(|e| {
+        format!(
+            "Không ghi được '{}' (hãy đóng Word/Excel/PowerPoint rồi thử lại): {first}; đổi tên cũng lỗi: {e}",
+            dst.display()
+        )
+    })?;
+    if let Err(e) = fs::write(dst, bytes) {
+        let _ = fs::rename(&old, dst);
+        return Err(format!("Không ghi được '{}': {e}", dst.display()));
+    }
+    Ok(Placed::ReplacedLocked { old })
+}
+
+/// Xoá mọi `*.old-*` trong `bin` xoá được; trả số file đã xoá.
+pub fn sweep_old_files(bin: &Path) -> usize {
+    let Ok(rd) = fs::read_dir(bin) else {
+        return 0;
+    };
+    rd.flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains(".old-"))
+        .filter(|e| fs::remove_file(e.path()).is_ok())
+        .count()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    Copying,
+    Registering,
+    Shortcut,
+    Done,
+}
+
+fn unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn install(
+    reg: &Reg,
+    paths: &Paths,
+    payload: &Payload,
+    self_exe: &Path,
+    office: &OfficeSummary,
+    progress: &mut dyn FnMut(Stage),
+) -> Result<(), String> {
+    progress(Stage::Copying);
+    sweep_old_files(&paths.bin);
+    fs::create_dir_all(&paths.bin)
+        .map_err(|e| format!("Không tạo được thư mục '{}': {e}", paths.bin.display()))?;
+    let stamp = unix_secs();
+    let host_dst = paths.bin.join(HOST_EXE);
+    let addin_dst = paths.bin.join(ADDIN_DLL);
+    let setup_dst = paths.bin.join(SETUP_EXE);
+    place_file(payload.host, &host_dst, stamp)?;
+    place_file(payload.addin_for(office.bitness), &addin_dst, stamp)?;
+    if self_exe != setup_dst {
+        let bytes = fs::read(self_exe)
+            .map_err(|e| format!("Không đọc được '{}': {e}", self_exe.display()))?;
+        place_file(&bytes, &setup_dst, stamp)?;
+    }
+
+    progress(Stage::Registering);
+    let size_kb = [&host_dst, &addin_dst, &setup_dst]
+        .iter()
+        .filter_map(|p| fs::metadata(p).ok())
+        .map(|m| m.len())
+        .sum::<u64>()
+        .div_ceil(1024) as u32;
+    let load = if reg.master_enabled() {
+        reg.remembered_choices()
+    } else {
+        [false; 3]
+    };
+    reg.register(office.bitness, &addin_dst, &setup_dst, load, size_kb)?;
+
+    progress(Stage::Shortcut);
+    // Lối tắt chỉ là tiện ích: lỗi ở đây không làm hỏng bản cài đã đăng ký xong.
+    let _ = create_shortcut(&paths.start_menu_lnk, &setup_dst);
+
+    progress(Stage::Done);
+    Ok(())
+}
+
+pub fn create_shortcut(lnk: &Path, target: &Path) -> Result<(), String> {
+    if let Some(parent) = lnk.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let wide = |p: &Path| -> Vec<u16> {
+        use std::os::windows::ffi::OsStrExt;
+        p.as_os_str().encode_wide().chain(Some(0)).collect()
+    };
+    let target_w = wide(target);
+    let dir_w = wide(target.parent().unwrap_or(Path::new("")));
+    let lnk_w = wide(lnk);
+    let desc: Vec<u16> = "OffTab Setup".encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let result = (|| -> windows::core::Result<()> {
+            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+            link.SetPath(PCWSTR(target_w.as_ptr()))?;
+            link.SetWorkingDirectory(PCWSTR(dir_w.as_ptr()))?;
+            link.SetDescription(PCWSTR(desc.as_ptr()))?;
+            let file: IPersistFile = link.cast()?;
+            file.Save(PCWSTR(lnk_w.as_ptr()), true)
+        })();
+        if hr.is_ok() {
+            CoUninitialize();
+        }
+        result.map_err(|e| format!("Không tạo được lối tắt '{}': {e}", lnk.display()))
+    }
+}
+
+/// Yêu cầu host đang chạy thoát và khôi phục mọi cửa sổ Office; chờ xong. Không có exe thì bỏ qua.
+pub fn stop_host(paths: &Paths) {
+    let exe = paths.bin.join(HOST_EXE);
+    if !exe.is_file() {
+        return;
+    }
+    let _ = Command::new(exe)
+        .arg("--restore-all")
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+fn apply_app(
+    reg: &Reg,
+    paths: &Paths,
+    app: OfficeApp,
+    on: bool,
+    bitness: Bitness,
+) -> Result<(), String> {
+    // set_addin_load tạo khoá nếu thiếu (biến Missing thành Off) nên bỏ qua app chưa đăng ký.
+    if reg.addin_load(app, bitness) == AddinLoad::Missing {
+        return Ok(());
+    }
+    reg.set_addin_load(app, on, bitness)?;
+    if on {
+        reg.clear_disabled_items(app, &paths.bin.join(ADDIN_DLL));
+    }
+    Ok(())
+}
+
+pub fn set_master(reg: &Reg, paths: &Paths, on: bool, bitness: Bitness) -> Result<(), String> {
+    if on {
+        reg.set_master_enabled(true)?;
+        let choices = reg.remembered_choices();
+        for app in OfficeApp::ALL {
+            apply_app(reg, paths, app, choices[app.index()], bitness)?;
+        }
+    } else {
+        stop_host(paths);
+        for app in OfficeApp::ALL {
+            apply_app(reg, paths, app, false, bitness)?;
+        }
+        reg.set_master_enabled(false)?;
+    }
+    Ok(())
+}
+
+pub fn set_app(
+    reg: &Reg,
+    paths: &Paths,
+    app: OfficeApp,
+    on: bool,
+    bitness: Bitness,
+) -> Result<(), String> {
+    let mut choices = reg.remembered_choices();
+    choices[app.index()] = on;
+    reg.remember_choices(choices)?;
+    if reg.master_enabled() {
+        apply_app(reg, paths, app, on, bitness)?;
+    }
+    Ok(())
+}
+
+#[derive(Debug, Default)]
+pub struct UninstallPlan {
+    pub delete_now: Vec<PathBuf>,
+    pub delete_after_exit: Vec<PathBuf>,
+}
+
+pub fn uninstall_plan(paths: &Paths, running_exe: &Path) -> UninstallPlan {
+    let is_running = |p: &Path| {
+        p.to_string_lossy()
+            .eq_ignore_ascii_case(&running_exe.to_string_lossy())
+    };
+    let mut plan = UninstallPlan::default();
+    if let Ok(rd) = fs::read_dir(&paths.bin) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if !p.is_file() {
+                continue;
+            }
+            if is_running(&p) {
+                plan.delete_after_exit.push(p);
+            } else {
+                plan.delete_now.push(p);
+            }
+        }
+    }
+    for name in [
+        "state.json",
+        "state.json.tmp",
+        "trace.on",
+        "trace.log",
+        "addin-trace.log",
+    ] {
+        let p = paths.root.join(name);
+        if p.is_file() {
+            plan.delete_now.push(p);
+        }
+    }
+    plan
+}
+
+/// Gỡ cài đặt; trả về các file chưa xoá được ngay (đã đưa vào hàng chờ xoá sau khi thoát).
+pub fn uninstall(reg: &Reg, paths: &Paths, running_exe: &Path) -> Vec<PathBuf> {
+    stop_host(paths);
+    reg.unregister();
+    let _ = fs::remove_file(&paths.start_menu_lnk);
+
+    let plan = uninstall_plan(paths, running_exe);
+    let mut deferred = plan.delete_after_exit;
+    let stamp = unix_secs();
+    for f in plan.delete_now {
+        if fs::remove_file(&f).is_ok() || !f.exists() {
+            continue;
+        }
+        let mut renamed = f.as_os_str().to_owned();
+        renamed.push(format!(".old-{stamp}"));
+        let renamed = PathBuf::from(renamed);
+        if fs::rename(&f, &renamed).is_ok() {
+            deferred.push(renamed);
+        } else {
+            deferred.push(f);
+        }
+    }
+    let dirs = [paths.bin.clone(), paths.root.clone()];
+    if !deferred.is_empty() {
+        schedule_delete_after_exit(&deferred, &dirs);
+    }
+    for d in &dirs {
+        let _ = fs::remove_dir(d);
+    }
+    deferred
+}
+
+fn schedule_delete_after_exit(files: &[PathBuf], dirs: &[PathBuf]) {
+    let mut script = String::from("ping -n 4 127.0.0.1 >nul");
+    for f in files {
+        script.push_str(&format!(" & del /f /q \"{}\"", f.display()));
+    }
+    for d in dirs {
+        // rmdir không có /s: chỉ xoá khi thư mục rỗng.
+        script.push_str(&format!(" & rmdir \"{}\"", d.display()));
+    }
+    let _ = Command::new("cmd.exe")
+        .raw_arg(format!("/c \"{script}\""))
+        .creation_flags(DETACHED_PROCESS.0 | CREATE_NO_WINDOW.0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::detect::Bitness;
+    use crate::machine::OfficeSummary;
+    use crate::payload::Payload;
+    use crate::registry::{AddinLoad, OfficeApp, Reg};
+    use std::fs;
+    use std::io::Read;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::path::PathBuf;
+    use windows::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("offtab-setup-test-{name}"));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn place_file_writes_then_overwrites() {
+        let d = tmp("place_file_writes");
+        let f = d.join("a.bin");
+        assert!(matches!(place_file(b"a", &f, 1), Ok(Placed::Written)));
+        assert!(matches!(place_file(b"b", &f, 1), Ok(Placed::Written)));
+        assert_eq!(fs::read(&f).unwrap(), b"b");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn place_file_renames_a_locked_file() {
+        let d = tmp("place_file_locked");
+        let f = d.join("x.dll");
+        fs::write(&f, b"old").unwrap();
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0)
+            .open(&f)
+            .unwrap();
+        let r = place_file(b"new", &f, 42).unwrap();
+        let old = d.join("x.dll.old-42");
+        match r {
+            Placed::ReplacedLocked { old: o } => assert_eq!(o, old),
+            Placed::Written => panic!("expected ReplacedLocked"),
+        }
+        assert_eq!(fs::read(&f).unwrap(), b"new");
+        assert!(old.exists());
+        drop(held);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn sweep_removes_unlocked_old_files_only() {
+        let d = tmp("sweep_old");
+        fs::write(d.join("a.dll.old-1"), b"1").unwrap();
+        fs::write(d.join("b.dll.old-2"), b"2").unwrap();
+        fs::write(d.join("keep.dll"), b"k").unwrap();
+        let mut held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0)
+            .open(d.join("b.dll.old-2"))
+            .unwrap();
+        let mut s = String::new();
+        held.read_to_string(&mut s).unwrap();
+        assert_eq!(sweep_old_files(&d), 1);
+        assert!(!d.join("a.dll.old-1").exists());
+        assert!(d.join("b.dll.old-2").exists());
+        assert!(d.join("keep.dll").exists());
+        drop(held);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn uninstall_plan_defers_the_running_exe() {
+        let d = tmp("uninstall_plan");
+        let paths = Paths::under(&d);
+        fs::create_dir_all(&paths.bin).unwrap();
+        for n in ["offtab.exe", "offtab_addin.dll", "offtab-setup.exe"] {
+            fs::write(paths.bin.join(n), b"x").unwrap();
+        }
+        fs::write(paths.root.join("state.json"), b"{}").unwrap();
+        let running = paths.bin.join("offtab-setup.exe");
+        let plan = uninstall_plan(&paths, &running);
+        assert_eq!(plan.delete_after_exit, vec![running.clone()]);
+        assert_eq!(plan.delete_now.len(), 3);
+        assert!(plan.delete_now.contains(&paths.bin.join("offtab.exe")));
+        assert!(plan
+            .delete_now
+            .contains(&paths.bin.join("offtab_addin.dll")));
+        assert!(plan.delete_now.contains(&paths.root.join("state.json")));
+        assert!(!plan.delete_now.contains(&running));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn master_off_then_on_restores_each_apps_choice() {
+        let d = tmp("master_toggle");
+        let paths = Paths::under(&d);
+        let reg = Reg::test("master_toggle");
+        reg.register(
+            Bitness::X64,
+            &paths.bin.join("offtab_addin.dll"),
+            &paths.bin.join("offtab-setup.exe"),
+            [true, false, true],
+            1,
+        )
+        .unwrap();
+        // register chỉ đặt LoadBehavior; lựa chọn nhớ được lưu riêng.
+        reg.remember_choices([true, false, true]).unwrap();
+        set_master(&reg, &paths, false, Bitness::X64).unwrap();
+        for app in OfficeApp::ALL {
+            assert_eq!(reg.addin_load(app, Bitness::X64), AddinLoad::Off);
+        }
+        assert!(!reg.master_enabled());
+        set_master(&reg, &paths, true, Bitness::X64).unwrap();
+        assert!(reg.master_enabled());
+        assert_eq!(reg.addin_load(OfficeApp::Word, Bitness::X64), AddinLoad::On);
+        assert_eq!(
+            reg.addin_load(OfficeApp::Excel, Bitness::X64),
+            AddinLoad::Off
+        );
+        assert_eq!(
+            reg.addin_load(OfficeApp::PowerPoint, Bitness::X64),
+            AddinLoad::On
+        );
+        reg.unregister();
+        reg.wipe_test_root();
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn app_switch_while_master_off_only_remembers() {
+        let d = tmp("app_switch_master_off");
+        let paths = Paths::under(&d);
+        let reg = Reg::test("app_switch_master_off");
+        reg.register(
+            Bitness::X64,
+            &paths.bin.join("offtab_addin.dll"),
+            &paths.bin.join("offtab-setup.exe"),
+            [true, false, true],
+            1,
+        )
+        .unwrap();
+        set_master(&reg, &paths, false, Bitness::X64).unwrap();
+        set_app(&reg, &paths, OfficeApp::Excel, true, Bitness::X64).unwrap();
+        assert!(reg.remembered_choices()[1]);
+        assert_eq!(
+            reg.addin_load(OfficeApp::Excel, Bitness::X64),
+            AddinLoad::Off
+        );
+        reg.unregister();
+        reg.wipe_test_root();
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn install_into_a_temp_root_registers_and_places_files() {
+        let d = tmp("install_temp_root");
+        let paths = Paths::under(&d);
+        let reg = Reg::test("install_temp_root");
+        let payload = Payload {
+            host: b"host",
+            addin_x64: b"addin64",
+            addin_x86: b"addin86",
+        };
+        let self_exe = d.join("src-setup.exe");
+        fs::write(&self_exe, b"setup").unwrap();
+        let office = OfficeSummary {
+            version: "16.0".into(),
+            bitness: Bitness::X64,
+            apps: vec![OfficeApp::Word],
+        };
+        let mut seen = Vec::new();
+        install(&reg, &paths, &payload, &self_exe, &office, &mut |s| {
+            seen.push(s)
+        })
+        .unwrap();
+        assert_eq!(
+            seen,
+            vec![
+                Stage::Copying,
+                Stage::Registering,
+                Stage::Shortcut,
+                Stage::Done
+            ]
+        );
+        assert_eq!(fs::read(paths.bin.join("offtab.exe")).unwrap(), b"host");
+        assert_eq!(
+            fs::read(paths.bin.join("offtab_addin.dll")).unwrap(),
+            b"addin64"
+        );
+        assert_eq!(
+            fs::read(paths.bin.join("offtab-setup.exe")).unwrap(),
+            b"setup"
+        );
+        assert!(paths.start_menu_lnk.exists());
+        assert_eq!(
+            reg.installed_version().as_deref(),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
+        reg.unregister();
+        reg.wipe_test_root();
+        let _ = fs::remove_dir_all(&d);
+    }
+}
