@@ -433,6 +433,7 @@ impl Frame {
     /// it is: it is mid-drag in its own move / size loop, and repositioning it would fight the
     /// user. Otherwise the document (and the cloaked tabs) are fitted below the strip.
     pub fn move_group_to(&self, group: Rect, keep_doc: bool) {
+        let size_before = window_size(self.hwnd);
         self.inner.view.borrow_mut().suppress_doc_sync = true;
         // SAFETY: live frame handle; SW_SHOWNOACTIVATE restores a maximized frame in place
         // without activating it (the Office document keeps focus).
@@ -452,7 +453,11 @@ impl Frame {
         if !keep_doc {
             sync_active_doc_for(self.hwnd, &self.inner, None, true);
         }
-        invalidate_frame(self.hwnd, self.inner.hollow_body);
+        // A plain move keeps what is drawn (DWM moves the pixels): repainting the strip on
+        // every mouse move of a document drag is wasted work. A new size re-lays it out.
+        if window_size(self.hwnd) != size_before {
+            invalidate_frame(self.hwnd, self.inner.hollow_body);
+        }
     }
 
     pub fn set_tabs(&self, titles: Vec<String>, active: Option<usize>) {
@@ -888,6 +893,14 @@ fn window_dpi(hwnd: HWND) -> u32 {
     } else {
         dpi
     }
+}
+
+/// Outer size of `hwnd` (including a maximized frame's off-screen edges).
+fn window_size(hwnd: HWND) -> Option<(i32, i32)> {
+    let mut rc = RECT::default();
+    // SAFETY: valid out-pointer for a read-only query on a window handle.
+    unsafe { GetWindowRect(hwnd, &mut rc) }.ok()?;
+    Some((rc.right - rc.left, rc.bottom - rc.top))
 }
 
 fn client_size(hwnd: HWND) -> (i32, i32) {
@@ -2561,6 +2574,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Graphics::Gdi::{GetUpdateRect, ValidateRect};
 
     /// A lone tab torn off its strip drags its own frame: the move runs synchronously on this
     /// thread and re-enters the window procedure (`WM_WINDOWPOSCHANGED`), which must not find
@@ -2824,6 +2838,42 @@ mod tests {
         group_move_step(mover.hwnd, &mover.inner, x, y);
 
         assert_eq!(target.inner.view.borrow().drop_indicator, None);
+    }
+
+    fn is_invalid(frame: &Frame) -> bool {
+        // SAFETY: read-only paint-state query on a window this test thread owns.
+        unsafe { GetUpdateRect(frame.hwnd, None, false) }.as_bool()
+    }
+
+    /// The document is dragged by its title bar and the strip rides along on every mouse
+    /// move: a move alone keeps what is drawn (DWM moves the pixels), only a new size repaints.
+    #[test]
+    fn moving_the_group_without_resizing_repaints_nothing() {
+        let frame = shown_frame(AppKind::Word, -37_000, -37_000);
+        // SAFETY: plain paint-state call on a window this test thread owns.
+        let _ = unsafe { ValidateRect(Some(frame.hwnd), None) };
+
+        frame.move_group_to(
+            Rect {
+                left: -36_900,
+                top: -36_950,
+                right: -36_100,
+                bottom: -36_350,
+            },
+            true,
+        );
+        assert!(!is_invalid(&frame));
+
+        frame.move_group_to(
+            Rect {
+                left: -36_900,
+                top: -36_950,
+                right: -36_000,
+                bottom: -36_350,
+            },
+            true,
+        );
+        assert!(is_invalid(&frame));
     }
 
     fn tearing_off_frame() -> Frame {

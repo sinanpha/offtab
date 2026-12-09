@@ -573,7 +573,10 @@ impl App {
 
     /// Handles a `WatchEvent` delivered by `watch::install` on the UI thread.
     pub fn handle_watch_event(&mut self, ev: WatchEvent) {
-        crate::trace::log(format_args!("watch {ev:?}"));
+        // A dragged document reports a move per mouse move: too many to trace one by one.
+        if !matches!(ev, WatchEvent::Moved(_)) {
+            crate::trace::log(format_args!("watch {ev:?}"));
+        }
         if let WatchEvent::Foreground(hwnd) = ev {
             crate::frame::note_foreground(hwnd);
         }
@@ -2528,6 +2531,10 @@ impl App {
             .into_iter()
             .filter(|&g| g != dragged)
             .collect();
+        if candidates.is_empty() {
+            // The usual case while a lone group's document is dragged: skip the z-order walk.
+            return None;
+        }
         let strips: Vec<(GroupId, Rect, usize, i32)> = self
             .frames_in_zorder(dragged_hwnd, candidates)
             .into_iter()
