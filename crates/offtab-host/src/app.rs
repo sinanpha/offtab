@@ -60,6 +60,9 @@ pub struct App {
     doc_dragging: Option<isize>,
     /// Last time the group was fitted to a Snap zone of a document: (doc, zone, when).
     last_zone_fill: Option<(isize, Rect, Instant)>,
+    /// The group whose `+` was clicked, for the app, and when: the next document window of that
+    /// app joins it, even if Office briefly re-activates a window of another group first.
+    new_tab_target: Option<(AppKind, GroupId, Instant)>,
     last_minimized: BTreeMap<GroupId, MinimizeGuard>,
     /// The tab of each group that owns the group's single taskbar button.
     taskbar_owner: BTreeMap<GroupId, isize>,
@@ -126,6 +129,9 @@ const REVEAL_MIN: Duration = Duration::from_millis(260);
 
 /// How long after a foreground change the strip keeps being re-glued to its document.
 const ZFIX_WINDOW: Duration = Duration::from_millis(600);
+/// How long after a `+` click a new document window still joins that group (Office can take
+/// a few seconds to show it, longer on a cold start).
+const NEW_TAB_TARGET_TTL: Duration = Duration::from_secs(15);
 
 impl App {
     pub fn new(sandbox_only: bool, persisted: PersistedState) -> Self {
@@ -143,6 +149,7 @@ impl App {
             last_moved_fix: BTreeMap::new(),
             doc_dragging: None,
             last_zone_fill: None,
+            new_tab_target: None,
             last_minimized: BTreeMap::new(),
             taskbar_owner: BTreeMap::new(),
             taskbar_hidden: BTreeSet::new(),
@@ -466,7 +473,10 @@ impl App {
             original: WindowStyles::default(),
             original_rect: Rect::default(),
         };
-        let gid = self.model.add(app, placeholder)?;
+        let gid = match self.take_new_tab_target(app, Instant::now()) {
+            Some(target) => self.model.add_to(target, app, placeholder)?,
+            None => self.model.add(app, placeholder)?,
+        };
         let created_new = !self.frames.contains_key(&gid);
         let doc_rect = self
             .ensure_frame(gid, hwnd, monitors, FramePlacement::Remembered)
@@ -479,6 +489,26 @@ impl App {
                 None
             }
         }
+    }
+
+    /// The user clicked `+` on group `gid` of `app` at `now`: its new document goes there.
+    fn remember_new_tab_target(&mut self, app: AppKind, gid: GroupId, now: Instant) {
+        self.new_tab_target = Some((app, gid, now));
+    }
+
+    /// The group a new `app` document window seen at `now` joins because its `+` was clicked
+    /// shortly before (used once). Another app's pending target is kept.
+    fn take_new_tab_target(&mut self, app: AppKind, now: Instant) -> Option<GroupId> {
+        let (target_app, gid, at) = self.new_tab_target?;
+        if now.saturating_duration_since(at) > NEW_TAB_TARGET_TTL {
+            self.new_tab_target = None;
+            return None;
+        }
+        if target_app != app {
+            return None;
+        }
+        self.new_tab_target = None;
+        self.model.group(gid).is_some().then_some(gid)
     }
 
     /// Fills the placeholder tab `begin_adopt` added with what `adopt::adopt` returned, the
@@ -2002,8 +2032,11 @@ impl App {
                 }
             }
             FrameMsg::NewTab => {
-                // The new document joins the most recently used group: make that this one.
+                // The new document joins this group. Office often re-activates the window
+                // that had the focus (maybe another group's) before it shows the new one, so
+                // the most recently used group alone would send it there.
                 self.model.touch(gid);
+                self.remember_new_tab_target(app, gid, Instant::now());
                 // Target the instance the user sees (prefer the active tab's window).
                 let hint = self
                     .active_doc(gid)
@@ -2357,8 +2390,9 @@ impl App {
     }
 
     /// Finishes dragging group `dragged`. Dropped on a strip (`target`: group, slot), its tabs
-    /// move there and the emptied group goes away; otherwise it stays where it was let go,
-    /// pulled fully onto a monitor. Either way the receiving group comes to the front.
+    /// move there and the emptied group goes away; otherwise it stays where it was let go, even
+    /// past a screen edge, moved only if its strip would be out of reach. Either way the
+    /// receiving group comes to the front.
     fn end_group_drag(&mut self, dragged: GroupId, target: Option<(GroupId, usize)>) {
         if self.model.group(dragged).is_none() {
             // Its document closed meanwhile.
@@ -2384,7 +2418,8 @@ impl App {
         }
         if let Some(frame) = self.frames.get(&dragged) {
             if let Some(r) = win::window::get_rect(frame.hwnd()) {
-                let fitted = layout::clamp_to_monitors(r, &win::discover::display_monitors());
+                let monitors = win::discover::display_monitors();
+                let fitted = layout::keep_strip_reachable(r, &monitors, frame.dpi());
                 if fitted != r {
                     frame.move_group_to(fitted, false);
                 }
@@ -3057,6 +3092,42 @@ mod tests {
         assert_eq!(app.model.recent_group(AppKind::Word), Some(g2));
         app.handle_watch_event(WatchEvent::Foreground(HWND(501 as *mut c_void)));
         assert_eq!(app.model.recent_group(AppKind::Word), Some(g1));
+    }
+
+    #[test]
+    fn a_new_tab_joins_the_group_whose_plus_was_clicked_even_if_another_is_focused_meanwhile() {
+        let mut app = App::new(true, PersistedState::default());
+        let g1 = add(&mut app, AppKind::Word, 601, "A - Word");
+        add(&mut app, AppKind::Word, 603, "B - Word");
+        let g2 = app.model.split_off(603).unwrap();
+        let t0 = Instant::now();
+        app.remember_new_tab_target(AppKind::Word, g1, t0);
+        // Word re-activates the other group's document before it shows the new one.
+        app.handle_watch_event(WatchEvent::Foreground(HWND(603 as *mut c_void)));
+        assert_eq!(app.model.recent_group(AppKind::Word), Some(g2));
+
+        // Another app's window does not use it up.
+        assert_eq!(app.take_new_tab_target(AppKind::Excel, t0), None);
+        assert_eq!(
+            app.take_new_tab_target(AppKind::Word, t0 + Duration::from_secs(2)),
+            Some(g1)
+        );
+        // Used once: the next window goes to the recent group again.
+        assert_eq!(app.take_new_tab_target(AppKind::Word, t0), None);
+    }
+
+    #[test]
+    fn a_stale_or_closed_new_tab_target_is_ignored() {
+        let mut app = App::new(true, PersistedState::default());
+        let g1 = add(&mut app, AppKind::Word, 701, "A - Word");
+        let t0 = Instant::now();
+        app.remember_new_tab_target(AppKind::Word, g1, t0);
+        let late = t0 + NEW_TAB_TARGET_TTL + Duration::from_secs(1);
+        assert_eq!(app.take_new_tab_target(AppKind::Word, late), None);
+
+        app.remember_new_tab_target(AppKind::Word, g1, t0);
+        app.model.remove(701);
+        assert_eq!(app.take_new_tab_target(AppKind::Word, t0), None);
     }
 
     #[test]

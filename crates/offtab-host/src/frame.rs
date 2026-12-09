@@ -36,10 +36,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_SHOWNOACTIVATE, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOWPOS, WM_ACTIVATE,
     WM_CAPTURECHANGED, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND,
     WM_EXITSIZEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_MOVING, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST,
-    WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NCRBUTTONUP,
-    WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WM_WINDOWPOSCHANGED, WNDCLASSEXW,
-    WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
+    WM_MOUSEWHEEL, WM_MOVING, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY,
+    WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE,
+    WM_NCRBUTTONUP, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER,
+    WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
 };
 
 use crate::preview::{PreviewCard, TabPreview};
@@ -145,6 +146,9 @@ struct ViewState {
     tracking_nc_leave: bool,
     was_minimized: bool,
     in_size_move: bool,
+    /// Set when the empty strip is pressed, cleared once Windows' move loop ended (a real
+    /// move): on release, a press that did not move the group still focuses its document.
+    caption_click_pending: bool,
     /// While the strip is moved by its empty area: the other strip showing the drop slot.
     group_drop: Option<HWND>,
     suppress_doc_sync: bool,
@@ -199,6 +203,7 @@ impl Frame {
                 tracking_nc_leave: false,
                 was_minimized: false,
                 in_size_move: false,
+                caption_click_pending: false,
                 group_drop: None,
                 suppress_doc_sync: false,
                 last_doc_rect: None,
@@ -938,9 +943,8 @@ pub(crate) fn client_rect_screen(hwnd: HWND) -> Option<Rect> {
     })
 }
 
-/// Maximized frames sit 100% edge-to-edge (`0px` border). Restored floating frames draw a
-/// slim `FRAME_BORDER_DIP` matching frame on left/right/bottom so all 8 resize edges & corners
-/// work smoothly via `WM_NCHITTEST` while keeping the document flush inside the frame.
+/// Maximized frames sit 100% edge-to-edge (`0px` border). Restored frames use
+/// `FRAME_BORDER_DIP` on left/right/bottom (none: the document's own resize frame does that job).
 fn frame_border_px(hwnd: HWND, hollow_body: bool, dpi: u32) -> i32 {
     if !hollow_body || unsafe { IsZoomed(hwnd).as_bool() } {
         0
@@ -1334,10 +1338,43 @@ fn raise_group_for_move(hwnd: HWND, inner: &FrameInner) {
     }
 }
 
+/// `WM_NCACTIVATE`'s lParam that makes DefWindowProc change the activation state without
+/// repainting the (classic) non-client frame.
+fn nc_activate_lparam() -> LPARAM {
+    LPARAM(-1)
+}
+
+/// The empty strip of `hwnd` was pressed: like Chrome, its group comes to the front right
+/// away, before (and whether or not) the user moves it.
+fn caption_pressed(hwnd: HWND, inner: &FrameInner) {
+    inner.view.borrow_mut().caption_click_pending = true;
+    raise_group_for_move(hwnd, inner);
+}
+
+/// The press on the empty strip is over. Without a move (Windows hands the foreground back to
+/// the window the user was in), the group's document takes the focus, so the group stays in
+/// front instead of the previously focused group's strip being glued back over it.
+fn caption_released(inner: &FrameInner) {
+    let (pending, active) = {
+        let mut view = inner.view.borrow_mut();
+        (std::mem::take(&mut view.caption_click_pending), view.active)
+    };
+    if let (true, Some(index)) = (pending, active) {
+        inner
+            .queue
+            .borrow_mut()
+            .push_back(FrameMsg::SelectTab(index));
+    }
+}
+
 /// Strip `hwnd`'s move by its empty area ended (`cancelled`: by Esc, back where it began).
 /// Let go on another strip, it asks the host to fold the whole group in there.
 fn group_move_end(hwnd: HWND, inner: &FrameInner, cancelled: bool) {
-    let target = inner.view.borrow_mut().group_drop.take();
+    let target = {
+        let mut view = inner.view.borrow_mut();
+        view.caption_click_pending = false;
+        view.group_drop.take()
+    };
     let Some(t) = target else {
         // Moved somewhere: like Chrome, the group's document takes the focus.
         let active = inner.view.borrow().active;
@@ -1449,7 +1486,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 // Win95/Aero ghost buttons over the Direct2D strip.
                 return LRESULT(0);
             }
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            let caption = ht == HTCAPTION;
+            if caption {
+                if let Some(inner) = get_inner(hwnd) {
+                    caption_pressed(hwnd, inner);
+                }
+            }
+            // On HTCAPTION this runs Windows' move loop and returns once the button is up.
+            let result = unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            if caption {
+                if let Some(inner) = get_inner(hwnd) {
+                    caption_released(inner);
+                }
+            }
+            result
         }
 
         WM_NCMOUSEMOVE => {
@@ -1521,6 +1571,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 fg.0
             ));
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        WM_NCACTIVATE => {
+            // The strip has no non-client area, but its window region keeps DWM from drawing a
+            // frame, so DefWindowProc paints the classic resize frame itself on every activation
+            // change, right over the strip's edges (a white ring after a click or a resize).
+            // lParam -1: update the activation state without repainting any frame.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, nc_activate_lparam()) }
         }
 
         WM_ERASEBKGND => LRESULT(1),
@@ -2674,6 +2732,60 @@ mod tests {
 
         group_move_end(mover.hwnd, &mover.inner, false);
 
+        assert_eq!(mover.drain_msgs(), vec![FrameMsg::SelectTab(0)]);
+    }
+
+    /// Activating or deactivating the strip (a click on it, its move/size loop) still goes
+    /// through, without Windows repainting a classic resize frame over the strip's edges (it
+    /// showed as a 13 px white ring around the strip on a 125% monitor; checked on screen).
+    #[test]
+    fn activation_changes_go_through_without_a_frame_repaint() {
+        let frame = shown_frame(AppKind::Word, -39_000, -39_000);
+        assert_eq!(nc_activate_lparam(), LPARAM(-1));
+        for active in [1usize, 0] {
+            // SAFETY: synchronous message to a window this test thread owns.
+            let r = unsafe {
+                SendMessageW(
+                    frame.hwnd,
+                    WM_NCACTIVATE,
+                    Some(WPARAM(active)),
+                    Some(LPARAM(0)),
+                )
+            };
+            assert_ne!(
+                r.0, 0,
+                "WM_NCACTIVATE({active}) must let the change proceed"
+            );
+        }
+    }
+
+    /// A press on the empty strip of a group behind another brings it to the front at once,
+    /// and a click (no move) then hands the focus to its document.
+    #[test]
+    fn clicking_the_empty_strip_brings_the_group_forward_and_focuses_its_document() {
+        let other = shown_frame(AppKind::Word, -37_000, -37_000);
+        let doc = shown_frame(AppKind::Word, -36_500, -36_500);
+        let clicked = shown_frame(AppKind::Word, -36_800, -36_800);
+        clicked.inner.view.borrow_mut().active_doc = Some(doc.hwnd);
+        crate::win::window::place_above(other.hwnd, clicked.hwnd);
+
+        caption_pressed(clicked.hwnd, &clicked.inner);
+        use crate::win::window::higher_in_zorder;
+        assert_eq!(higher_in_zorder(clicked.hwnd, other.hwnd), clicked.hwnd);
+        assert_eq!(higher_in_zorder(doc.hwnd, other.hwnd), doc.hwnd);
+
+        caption_released(&clicked.inner);
+        assert_eq!(clicked.drain_msgs(), vec![FrameMsg::SelectTab(0)]);
+    }
+
+    /// After a real move the move loop's own end already decided (focus or drop): the release
+    /// adds nothing.
+    #[test]
+    fn releasing_after_a_strip_move_adds_no_second_action() {
+        let mover = shown_frame(AppKind::Word, -38_000, -38_000);
+        caption_pressed(mover.hwnd, &mover.inner);
+        group_move_end(mover.hwnd, &mover.inner, false);
+        caption_released(&mover.inner);
         assert_eq!(mover.drain_msgs(), vec![FrameMsg::SelectTab(0)]);
     }
 

@@ -65,6 +65,22 @@ impl Model {
         Some(gid)
     }
 
+    /// Adds a tab to group `gid` (the one whose `+` the user clicked), whatever group was used
+    /// last. Falls back to `add` when `gid` is gone or belongs to another app. `None` (changing
+    /// nothing) if `hwnd` is already known.
+    pub fn add_to(&mut self, gid: GroupId, app: AppKind, tab: Tab) -> Option<GroupId> {
+        if self.tab(tab.hwnd).is_some() {
+            return None;
+        }
+        if !self.group(gid).is_some_and(|g| g.app == app) {
+            return self.add(app, tab);
+        }
+        let group = self.group_mut(gid)?;
+        group.tabs.push(tab);
+        Self::fix_active(group);
+        Some(gid)
+    }
+
     /// Removes the tab. Removing a group's last tab drops the group.
     pub fn remove(&mut self, hwnd: Hwnd) -> Option<Tab> {
         let gid = self.group_of(hwnd)?;
@@ -363,6 +379,36 @@ pub fn location_label(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn add_to_puts_the_tab_in_the_named_group_even_when_another_was_used_last() {
+        let mut m = Model::new();
+        let g1 = m.add(AppKind::Word, tab(1, "A", None)).unwrap();
+        m.add(AppKind::Word, tab(2, "B", None)).unwrap();
+        let g2 = m.split_off(2).unwrap();
+        m.touch(g2);
+        assert_eq!(m.add_to(g1, AppKind::Word, tab(3, "New", None)), Some(g1));
+        assert_eq!(m.group_of(3), Some(g1));
+        assert_eq!(m.recent_group(AppKind::Word), Some(g2));
+    }
+
+    #[test]
+    fn add_to_a_gone_or_other_app_group_falls_back_to_the_recent_one() {
+        let mut m = Model::new();
+        let word = m.add(AppKind::Word, tab(1, "A", None)).unwrap();
+        let excel = m.add(AppKind::Excel, tab(2, "Book1", None)).unwrap();
+        assert_eq!(
+            m.add_to(excel, AppKind::Word, tab(3, "New", None)),
+            Some(word)
+        );
+        m.remove(2);
+        assert_eq!(
+            m.add_to(excel, AppKind::Word, tab(4, "New", None)),
+            Some(word)
+        );
+        // A known window is never added twice.
+        assert_eq!(m.add_to(word, AppKind::Word, tab(3, "Again", None)), None);
+    }
 
     #[test]
     fn location_label_is_the_folder_of_a_local_path() {

@@ -8,8 +8,11 @@ pub const BUTTON_W_DIP: i32 = 46;
 /// Width of the `<` and `>` overflow scroll buttons shown only when tabs overflow.
 pub const SCROLL_BTN_W_DIP: i32 = 28;
 pub const RESIZE_EDGE_DIP: i32 = 8;
-/// Visible side/bottom resize frame thickness when the group is not maximized.
-pub const FRAME_BORDER_DIP: i32 = 5;
+/// Side/bottom frame the group draws around a restored document: none. Office documents keep
+/// their own `WS_THICKFRAME`, so Windows' invisible resize borders of the document already resize
+/// it on the left, right and bottom (the strip follows), and a painted band there only showed
+/// up as a dark or stale light outline around the document.
+pub const FRAME_BORDER_DIP: i32 = 0;
 /// Width of the close (x) button inside a tab, at the tab's right end.
 pub const TAB_CLOSE_W_DIP: i32 = 28;
 /// Vertical drag distance above the tab strip that triggers Chrome-style tear-off detach.
@@ -367,6 +370,53 @@ pub fn clamp_to_monitors(group: Rect, monitors: &[Rect]) -> Rect {
         top,
         right: left + w,
         bottom: top + h,
+    }
+}
+
+/// How much of a dropped group's tab strip stays on screen horizontally, so it can be grabbed.
+pub const REACHABLE_STRIP_DIP: i32 = 120;
+
+/// Where a group let go at the end of a drag settles: right where it was dropped, even when it
+/// hangs past a screen edge or spans two monitors (as Windows lets any window do). It only moves
+/// when its tab strip would be out of reach: the strip is kept between the top and the bottom of
+/// the work area it is most on, with at least `REACHABLE_STRIP_DIP` of it on that monitor. The
+/// size never changes. `monitors` are work areas.
+pub fn keep_strip_reachable(group: Rect, monitors: &[Rect], dpi: u32) -> Rect {
+    let strip_h = scale(STRIP_HEIGHT_DIP, dpi).min(group.height());
+    let strip = Rect {
+        bottom: group.top + strip_h,
+        ..group
+    };
+    let overlap = |r: Rect, m: Rect| -> i64 {
+        let w = (r.right.min(m.right) - r.left.max(m.left)).max(0) as i64;
+        let h = (r.bottom.min(m.bottom) - r.top.max(m.top)).max(0) as i64;
+        w * h
+    };
+    let most_on = |r: Rect| {
+        monitors
+            .iter()
+            .copied()
+            .map(|m| (overlap(r, m), m))
+            .filter(|&(a, _)| a > 0)
+            .max_by_key(|&(a, _)| a)
+            .map(|(_, m)| m)
+    };
+    let Some(m) = most_on(strip)
+        .or_else(|| most_on(group))
+        .or_else(|| monitors.first().copied())
+    else {
+        return group;
+    };
+
+    let w = group.width();
+    let keep = scale(REACHABLE_STRIP_DIP, dpi).min(w).min(m.width());
+    let left = group.left.clamp(m.left - (w - keep), m.right - keep);
+    let top = group.top.clamp(m.top, (m.bottom - strip_h).max(m.top));
+    Rect {
+        left,
+        top,
+        right: left + w,
+        bottom: top + group.height(),
     }
 }
 
@@ -802,6 +852,26 @@ mod tests {
     }
 
     #[test]
+    fn a_restored_document_sits_flush_with_the_group_edges() {
+        let group = Rect {
+            left: 3322,
+            top: 256,
+            right: 4216,
+            bottom: 790,
+        };
+        for dpi in [96, 120, 192] {
+            let border = scale(FRAME_BORDER_DIP, dpi);
+            let doc = document_rect_with_border(group, dpi, border);
+            assert_eq!(
+                (doc.left, doc.right, doc.bottom),
+                (group.left, group.right, group.bottom)
+            );
+            assert_eq!(doc.top, group.top + scale(STRIP_HEIGHT_DIP, dpi));
+            assert_eq!(group_rect_around_document(doc, dpi, border), group);
+        }
+    }
+
+    #[test]
     fn group_rect_around_document_inverts_document_rect_with_border() {
         let doc = Rect {
             left: 10,
@@ -869,6 +939,106 @@ mod tests {
         let c = clamp_to_monitors(orphaned, &[only]);
         assert!(c.left >= only.left && c.right <= only.right);
         assert_eq!(c.width(), orphaned.width()); // giu nguyen kich thuoc, chi doi vi tri
+    }
+
+    fn work_area() -> Rect {
+        Rect {
+            left: 0,
+            top: 0,
+            right: 2880,
+            bottom: 1704,
+        }
+    }
+
+    #[test]
+    fn a_dropped_group_hanging_past_the_screen_edge_stays_where_it_was_let_go() {
+        // Torn off at (1198, 514) on the 200% laptop: the group runs past the right and the
+        // bottom of the work area, but its strip is on screen.
+        let g = Rect {
+            left: 1100,
+            top: 480,
+            right: 3346,
+            bottom: 1866,
+        };
+        assert_eq!(keep_strip_reachable(g, &[work_area()], 192), g);
+    }
+
+    #[test]
+    fn a_dropped_group_spanning_two_monitors_stays_put() {
+        let m2 = Rect {
+            left: 2880,
+            top: 0,
+            right: 4980,
+            bottom: 1272,
+        };
+        let g = Rect {
+            left: 2000,
+            top: 200,
+            right: 3800,
+            bottom: 1100,
+        };
+        assert_eq!(keep_strip_reachable(g, &[work_area(), m2], 192), g);
+    }
+
+    #[test]
+    fn a_dropped_strip_above_or_below_the_work_area_comes_back_within_reach() {
+        let strip_h = scale(STRIP_HEIGHT_DIP, 192);
+        let above = Rect {
+            left: 100,
+            top: -40,
+            right: 1100,
+            bottom: 760,
+        };
+        let r = keep_strip_reachable(above, &[work_area()], 192);
+        assert_eq!((r.left, r.top, r.width(), r.height()), (100, 0, 1000, 800));
+
+        let below = Rect {
+            left: 100,
+            top: 1690,
+            right: 1100,
+            bottom: 2490,
+        };
+        let r = keep_strip_reachable(below, &[work_area()], 192);
+        assert_eq!(
+            (r.left, r.top, r.width(), r.height()),
+            (100, 1704 - strip_h, 1000, 800)
+        );
+    }
+
+    #[test]
+    fn a_dropped_strip_almost_off_the_side_keeps_a_grabbable_piece_on_screen() {
+        let keep = scale(REACHABLE_STRIP_DIP, 192);
+        let right = Rect {
+            left: 2860,
+            top: 300,
+            right: 3860,
+            bottom: 1100,
+        };
+        let r = keep_strip_reachable(right, &[work_area()], 192);
+        assert_eq!((r.left, r.top, r.width()), (2880 - keep, 300, 1000));
+
+        let left = Rect {
+            left: -990,
+            top: 300,
+            right: 10,
+            bottom: 1100,
+        };
+        let r = keep_strip_reachable(left, &[work_area()], 192);
+        assert_eq!((r.right, r.top, r.width()), (keep, 300, 1000));
+    }
+
+    #[test]
+    fn a_dropped_group_off_every_monitor_comes_back_onto_one() {
+        let lost = Rect {
+            left: 6000,
+            top: 3000,
+            right: 7000,
+            bottom: 3800,
+        };
+        let r = keep_strip_reachable(lost, &[work_area()], 192);
+        assert!(r.top >= 0 && r.top + scale(STRIP_HEIGHT_DIP, 192) <= 1704);
+        assert!(r.left < 2880 && r.right > 0);
+        assert_eq!((r.width(), r.height()), (1000, 800));
     }
 
     #[test]
