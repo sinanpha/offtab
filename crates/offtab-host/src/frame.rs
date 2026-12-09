@@ -1847,7 +1847,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     let monitors = crate::win::discover::display_monitors();
                     if !monitors.is_empty() {
                         if let Some(cur) = client_rect_screen(hwnd) {
-                            let clamped = layout::clamp_to_monitors(cur, &monitors);
+                            // Same rule as a dropped group: it may hang past a screen edge,
+                            // and only comes back when its strip would be out of reach (a
+                            // monitor went away, the resolution shrank).
+                            let clamped =
+                                layout::keep_strip_reachable(cur, &monitors, window_dpi(hwnd));
                             if clamped != cur {
                                 let _ = unsafe {
                                     SetWindowPos(
@@ -2733,6 +2737,28 @@ mod tests {
         group_move_end(mover.hwnd, &mover.inner, false);
 
         assert_eq!(mover.drain_msgs(), vec![FrameMsg::SelectTab(0)]);
+    }
+
+    /// A display change leaves a group hanging past a screen edge where the user put it (its
+    /// strip still in reach), like a dropped one.
+    #[test]
+    fn a_display_change_leaves_a_group_hanging_past_the_edge_where_it_is() {
+        let monitors = crate::win::discover::display_monitors();
+        let Some(&m) = monitors.first() else {
+            return;
+        };
+        let frame = Frame::create(AppKind::Word).expect("frame window");
+        // Never shown, so nothing flashes on screen; half of it past the monitor's right edge.
+        let hanging = Rect {
+            left: m.right - 400,
+            top: m.top + 100,
+            right: m.right + 400,
+            bottom: m.top + 700,
+        };
+        frame.set_geometry(hanging);
+        // SAFETY: synchronous message to a window this test thread owns.
+        unsafe { SendMessageW(frame.hwnd, WM_DISPLAYCHANGE, None, None) };
+        assert_eq!(frame.rect(), Some(hanging));
     }
 
     /// Activating or deactivating the strip (a click on it, its move/size loop) still goes

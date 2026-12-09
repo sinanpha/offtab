@@ -330,7 +330,8 @@ pub fn get_rect(hwnd: HWND) -> Option<Rect> {
 }
 
 /// Returns the window's normal (restored) rect when minimized or maximized, or its
-/// current screen rect otherwise. Avoids recording `-32000,-32000` for minimized windows.
+/// current screen rect otherwise, always in screen coordinates. Avoids recording
+/// `-32000,-32000` for minimized windows.
 pub fn get_restore_rect(hwnd: HWND) -> Rect {
     if is_iconic(hwnd) || is_zoomed(hwnd) {
         let mut wp = WINDOWPLACEMENT {
@@ -340,15 +341,52 @@ pub fn get_restore_rect(hwnd: HWND) -> Rect {
         // SAFETY: valid WINDOWPLACEMENT out-pointer with `length` initialized.
         if unsafe { GetWindowPlacement(hwnd, &mut wp) }.is_ok() {
             let r = wp.rcNormalPosition;
-            return Rect {
+            let rect = Rect {
                 left: r.left,
                 top: r.top,
                 right: r.right,
                 bottom: r.bottom,
             };
+            // `rcNormalPosition` is in workspace coordinates (they start at the work area, after
+            // a taskbar or app bar on the top / left edge), except for tool windows.
+            if get_styles(hwnd).ex_style & WS_EX_TOOLWINDOW.0 != 0 {
+                return rect;
+            }
+            let (dx, dy) = workspace_offset(r);
+            return offset_rect(rect, dx, dy);
         }
     }
     get_rect(hwnd).unwrap_or_default()
+}
+
+/// How far workspace coordinates near `r` are from screen coordinates: where the work area of
+/// `r`'s monitor starts inside that monitor.
+fn workspace_offset(r: RECT) -> (i32, i32) {
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: read-only monitor queries with a valid, sized out-pointer.
+    let ok = unsafe { GetMonitorInfoW(MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST), &mut mi) };
+    if !ok.as_bool() {
+        return (0, 0);
+    }
+    (
+        mi.rcWork.left - mi.rcMonitor.left,
+        mi.rcWork.top - mi.rcMonitor.top,
+    )
+}
+
+fn offset_rect(r: Rect, dx: i32, dy: i32) -> Rect {
+    Rect {
+        left: r.left + dx,
+        top: r.top + dy,
+        right: r.right + dx,
+        bottom: r.bottom + dy,
+    }
 }
 
 pub fn show_normal(hwnd: HWND) {
@@ -630,4 +668,60 @@ pub fn is_drop_target_visible_under(
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::core::w;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, SystemParametersInfoW, SPI_GETWORKAREA,
+        SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOW_EX_STYLE, WS_MINIMIZE, WS_OVERLAPPEDWINDOW,
+    };
+
+    /// A minimized (never shown) document-like window remembers where it was in screen
+    /// coordinates, even with a taskbar or app bar on the top or left edge (workspace
+    /// coordinates would put it that much higher / further left).
+    #[test]
+    fn the_restore_rect_of_a_minimized_window_is_in_screen_coordinates() {
+        let mut work = RECT::default();
+        // SAFETY: read-only system query into a valid RECT.
+        unsafe {
+            SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                Some(&mut work as *mut RECT as *mut _),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            )
+        }
+        .expect("work area");
+        let want = Rect {
+            left: work.left + 100,
+            top: work.top + 100,
+            right: work.left + 500,
+            bottom: work.top + 400,
+        };
+        // SAFETY: plain hidden top-level window of a system class, destroyed below.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("offtab restore-rect test"),
+                WS_OVERLAPPEDWINDOW | WS_MINIMIZE,
+                want.left,
+                want.top,
+                want.width(),
+                want.height(),
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("test window");
+        let got = get_restore_rect(hwnd);
+        // SAFETY: the window this test created.
+        let _ = unsafe { DestroyWindow(hwnd) };
+        assert_eq!(got, want);
+    }
 }

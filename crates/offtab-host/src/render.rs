@@ -672,6 +672,9 @@ impl TabStripRenderer {
         }
     }
 
+    // One plain number per edge, corner and flare of the tab outline: a struct would only
+    // rename them.
+    #[allow(clippy::too_many_arguments)]
     fn build_chrome_tab_geometry(
         &self,
         x0: f32,

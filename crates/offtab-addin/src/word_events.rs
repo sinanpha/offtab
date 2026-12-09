@@ -11,7 +11,7 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use windows::core::{Interface, GUID, HRESULT, IUnknown};
+use windows::core::{IUnknown, Interface, GUID, HRESULT};
 use windows::Win32::Foundation::{E_NOINTERFACE, E_NOTIMPL, E_POINTER, S_OK};
 use windows::Win32::System::Com::{
     IConnectionPoint, IConnectionPointContainer, IDispatch, DISPPARAMS,
@@ -56,7 +56,9 @@ fn trace(args: std::fmt::Arguments<'_>) {
 }
 
 pub(crate) fn trace_connect(app: offtab_core::app::AppKind, mode: i32, app_null: bool) {
-    trace(format_args!("OnConnection app={app:?} mode={mode} application_null={app_null}"));
+    trace(format_args!(
+        "OnConnection app={app:?} mode={mode} application_null={app_null}"
+    ));
 }
 
 /// What the sink knows about one document when deciding.
@@ -83,8 +85,8 @@ unsafe fn doc_facts(doc: &IDispatch) -> Option<DocFacts> {
     let saved = get_bool_prop(doc, "Saved")?;
     let blank = if untitled {
         // Only the main story (no header/footer/comment text), no text in it, no shapes.
-        let stories = get_dispatch_prop(doc, "StoryRanges")
-            .and_then(|s| get_i32_prop(&s, "Count"))?;
+        let stories =
+            get_dispatch_prop(doc, "StoryRanges").and_then(|s| get_i32_prop(&s, "Count"))?;
         let end = get_dispatch_prop(doc, "Content").and_then(|r| get_i32_prop(&r, "End"))?;
         let shapes = get_dispatch_prop(doc, "Shapes").and_then(|s| get_i32_prop(&s, "Count"))?;
         stories <= 1 && end <= 1 && shapes == 0
@@ -122,7 +124,9 @@ unsafe fn protect_blank_documents(any_doc: &IDispatch) {
         let facts = doc_facts(&doc);
         let protect = facts.is_some_and(|f| should_protect(count, f));
         let ok = protect && put_bool_prop(&doc, "Saved", false);
-        trace(format_args!("protect doc#{i}/{count} facts={facts:?} protect={protect} ok={ok}"));
+        trace(format_args!(
+            "protect doc#{i}/{count} facts={facts:?} protect={protect} ok={ok}"
+        ));
     }
 }
 
@@ -130,7 +134,9 @@ unsafe fn release_if_blank(doc: &IDispatch) {
     let facts = doc_facts(doc);
     let release = facts.is_some_and(should_release_on_close);
     let ok = release && put_bool_prop(doc, "Saved", true);
-    trace(format_args!("before-close facts={facts:?} release={release} ok={ok}"));
+    trace(format_args!(
+        "before-close facts={facts:?} release={release} ok={ok}"
+    ));
 }
 
 // ---------------------------------------------------------------------------
@@ -367,19 +373,49 @@ mod tests {
 
     #[test]
     fn protects_blank_untitled_documents_only_when_tabbed() {
-        assert!(!should_protect(1, BLANK_NEW), "a lone blank doc keeps Word's own behaviour");
+        assert!(
+            !should_protect(1, BLANK_NEW),
+            "a lone blank doc keeps Word's own behaviour"
+        );
         assert!(should_protect(2, BLANK_NEW));
-        assert!(!should_protect(3, DocFacts { blank: false, ..BLANK_NEW }));
-        assert!(!should_protect(3, DocFacts { untitled: false, ..BLANK_NEW }));
-        assert!(!should_protect(3, DocFacts { saved: false, ..BLANK_NEW }));
+        assert!(!should_protect(
+            3,
+            DocFacts {
+                blank: false,
+                ..BLANK_NEW
+            }
+        ));
+        assert!(!should_protect(
+            3,
+            DocFacts {
+                untitled: false,
+                ..BLANK_NEW
+            }
+        ));
+        assert!(!should_protect(
+            3,
+            DocFacts {
+                saved: false,
+                ..BLANK_NEW
+            }
+        ));
     }
 
     #[test]
     fn releases_only_blank_untitled_unsaved_documents_on_close() {
-        let protected = DocFacts { saved: false, ..BLANK_NEW };
+        let protected = DocFacts {
+            saved: false,
+            ..BLANK_NEW
+        };
         assert!(should_release_on_close(protected));
-        assert!(!should_release_on_close(DocFacts { blank: false, ..protected }));
-        assert!(!should_release_on_close(DocFacts { untitled: false, ..protected }));
+        assert!(!should_release_on_close(DocFacts {
+            blank: false,
+            ..protected
+        }));
+        assert!(!should_release_on_close(DocFacts {
+            untitled: false,
+            ..protected
+        }));
         assert!(!should_release_on_close(BLANK_NEW));
     }
 }

@@ -210,6 +210,7 @@ fn run_host(
             app.poll_pending_bare();
         }
         app.poll_zfix();
+        app.poll_moved_recheck();
         app.poll_reveal();
         let want = app.fast_poll_interval();
         if want != fast_interval {

@@ -42,7 +42,12 @@ fn sink() -> Option<&'static Sink> {
 pub fn log(args: Arguments<'_>) {
     if let Some(s) = sink() {
         if let Ok(mut f) = s.file.lock() {
-            let _ = writeln!(f, "{:>10.1} {}", s.start.elapsed().as_secs_f64() * 1000.0, args);
+            let _ = writeln!(
+                f,
+                "{:>10.1} {}",
+                s.start.elapsed().as_secs_f64() * 1000.0,
+                args
+            );
         }
     }
 }

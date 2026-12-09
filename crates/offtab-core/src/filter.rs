@@ -172,10 +172,7 @@ pub fn match_sandbox_path(
         if !is_path_in_sandbox(full, sandbox_dir) {
             continue;
         }
-        let file_name = full
-            .rsplit(|c| c == '\\' || c == '/')
-            .next()
-            .unwrap_or(full.as_str());
+        let file_name = full.rsplit(['\\', '/']).next().unwrap_or(full.as_str());
         let file_lc = file_name.to_lowercase();
         if file_lc == doc_lc {
             return Some(full.clone());

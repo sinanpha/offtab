@@ -3,6 +3,13 @@ use std::path::PathBuf;
 /// Directory holding OffTab's runtime data (`%LOCALAPPDATA%\OffTab`).
 /// Creates the directory if it does not exist yet.
 pub fn data_dir() -> PathBuf {
+    // Unit tests must never overwrite the running host's state.json (its orphan records are
+    // what restores Office windows after a crash): they get a private directory.
+    if cfg!(test) {
+        let dir = std::env::temp_dir().join(format!("offtab-host-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        return dir;
+    }
     let base = std::env::var_os("LOCALAPPDATA")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -45,4 +52,17 @@ pub fn sandbox_files() -> Vec<String> {
         })
         .map(|e| e.path().to_string_lossy().into_owned())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn tests_keep_their_state_away_from_the_real_data_directory() {
+        let real = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from);
+        let state = super::state_file();
+        assert!(state.starts_with(std::env::temp_dir()), "{state:?}");
+        if let Some(real) = real {
+            assert!(!state.starts_with(real.join("OffTab")), "{state:?}");
+        }
+    }
 }

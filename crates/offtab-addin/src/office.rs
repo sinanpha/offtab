@@ -160,14 +160,14 @@ unsafe fn get_dispid(disp: &IDispatch, name: &str) -> Option<i32> {
 
 unsafe fn invoke_prop_get(disp: &IDispatch, name: &str) -> Option<VARIANT> {
     let dispid = get_dispid(disp, name)?;
-    let mut params = DISPPARAMS::default();
+    let params = DISPPARAMS::default();
     let mut result = VARIANT::default();
     disp.Invoke(
         dispid,
         &GUID::zeroed(),
         LOCALE_USER_DEFAULT,
         DISPATCH_PROPERTYGET,
-        &mut params,
+        &params,
         Some(&mut result),
         None,
         None,
@@ -182,7 +182,7 @@ pub(crate) unsafe fn get_item_dispatch(
 ) -> Option<IDispatch> {
     let dispid = get_dispid(collection, "Item")?;
     let mut arg = variant_from_i32(index_1_based);
-    let mut params = DISPPARAMS {
+    let params = DISPPARAMS {
         rgvarg: &mut arg,
         rgdispidNamedArgs: std::ptr::null_mut(),
         cArgs: 1,
@@ -195,7 +195,7 @@ pub(crate) unsafe fn get_item_dispatch(
         &GUID::zeroed(),
         LOCALE_USER_DEFAULT,
         DISPATCH_METHOD | DISPATCH_PROPERTYGET,
-        &mut params,
+        &params,
         Some(&mut result),
         None,
         None,

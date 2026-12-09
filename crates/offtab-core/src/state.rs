@@ -86,9 +86,7 @@ pub fn save(path: &Path, s: &PersistedState) -> std::io::Result<()> {
         }
     }
     let _ = std::fs::remove_file(&tmp);
-    Err(last_err.unwrap_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::Other, "state.json rename failed")
-    }))
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("state.json rename failed")))
 }
 
 #[cfg(test)]

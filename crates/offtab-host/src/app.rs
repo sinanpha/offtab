@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use offtab_core::app::AppKind;
@@ -52,9 +54,14 @@ pub struct App {
     ppt_suspended_hwnds: Vec<isize>,
     /// Active tab of each PowerPoint group when the slide show started.
     ppt_suspended_active: Vec<isize>,
-    connected_clients: BTreeSet<(u32, AppKind)>,
+    /// Open add-in connections per Office process id. Counted, not a set: an add-in that
+    /// reconnects can say hello on its new pipe before its old pipe is seen closing.
+    connected_clients: BTreeMap<u32, usize>,
     ever_had_ipc_client: bool,
     last_moved_fix: BTreeMap<isize, (Rect, Instant)>,
+    /// Active documents Office moved again right after OffTab put them back below the strip,
+    /// with when to look again: the move that ends such a burst must not be lost.
+    moved_recheck: BTreeMap<isize, Instant>,
     /// The active document the user is dragging / resizing by its own title bar or edges (seen
     /// in its move / size loop), until its `MoveSizeEnd` is handled.
     doc_dragging: Option<isize>,
@@ -62,7 +69,7 @@ pub struct App {
     last_zone_fill: Option<(isize, Rect, Instant)>,
     /// The group whose `+` was clicked, for the app, and when: the next document window of that
     /// app joins it, even if Office briefly re-activates a window of another group first.
-    new_tab_target: Option<(AppKind, GroupId, Instant)>,
+    new_tab_target: Option<NewTabTarget>,
     last_minimized: BTreeMap<GroupId, MinimizeGuard>,
     /// The tab of each group that owns the group's single taskbar button.
     taskbar_owner: BTreeMap<GroupId, isize>,
@@ -92,6 +99,15 @@ pub struct App {
     /// changed it (a resize by its edge, never a group drop).
     doc_drag_size: Option<(i32, i32)>,
     doc_drag_resized: bool,
+}
+
+/// A `+` click waiting for its new document window (see `App::new_tab_target`).
+struct NewTabTarget {
+    app: AppKind,
+    group: GroupId,
+    at: Instant,
+    /// Set by the request when Office turned it down (busy): no window is coming.
+    gave_up: Arc<AtomicBool>,
 }
 
 struct PendingReveal {
@@ -144,9 +160,10 @@ impl App {
             ppt_slideshow_suspended: false,
             ppt_suspended_hwnds: Vec::new(),
             ppt_suspended_active: Vec::new(),
-            connected_clients: BTreeSet::new(),
+            connected_clients: BTreeMap::new(),
             ever_had_ipc_client: false,
             last_moved_fix: BTreeMap::new(),
+            moved_recheck: BTreeMap::new(),
             doc_dragging: None,
             last_zone_fill: None,
             new_tab_target: None,
@@ -491,22 +508,37 @@ impl App {
         }
     }
 
-    /// The user clicked `+` on group `gid` of `app` at `now`: its new document goes there.
-    fn remember_new_tab_target(&mut self, app: AppKind, gid: GroupId, now: Instant) {
-        self.new_tab_target = Some((app, gid, now));
+    /// The user clicked `+` on group `gid` of `app` at `now`: its new document goes there,
+    /// unless the request sets `gave_up` (Office was busy and opens nothing).
+    fn remember_new_tab_target(
+        &mut self,
+        app: AppKind,
+        gid: GroupId,
+        now: Instant,
+        gave_up: Arc<AtomicBool>,
+    ) {
+        self.new_tab_target = Some(NewTabTarget {
+            app,
+            group: gid,
+            at: now,
+            gave_up,
+        });
     }
 
     /// The group a new `app` document window seen at `now` joins because its `+` was clicked
     /// shortly before (used once). Another app's pending target is kept.
     fn take_new_tab_target(&mut self, app: AppKind, now: Instant) -> Option<GroupId> {
-        let (target_app, gid, at) = self.new_tab_target?;
-        if now.saturating_duration_since(at) > NEW_TAB_TARGET_TTL {
+        let target = self.new_tab_target.as_ref()?;
+        if now.saturating_duration_since(target.at) > NEW_TAB_TARGET_TTL
+            || target.gave_up.load(Ordering::Acquire)
+        {
             self.new_tab_target = None;
             return None;
         }
-        if target_app != app {
+        if target.app != app {
             return None;
         }
+        let gid = target.group;
         self.new_tab_target = None;
         self.model.group(gid).is_some().then_some(gid)
     }
@@ -715,6 +747,7 @@ impl App {
             return;
         };
         self.last_moved_fix.remove(&raw);
+        self.moved_recheck.remove(&raw);
         self.clear_taskbar_tracking(raw);
         // Show the next tab FIRST: restoring the recycled window's styles and saving
         // state.json below waits on Office (busy closing), and until the next tab is up the
@@ -743,6 +776,7 @@ impl App {
         // Review Focus #1: never call set_styles on a destroyed handle.
         self.model.remove(raw);
         self.last_moved_fix.remove(&raw);
+        self.moved_recheck.remove(&raw);
         self.clear_taskbar_tracking(raw);
         self.update_watched_hwnds();
         let before = self.persisted.orphans.len();
@@ -1032,13 +1066,38 @@ impl App {
             return;
         }
         let now = Instant::now();
-        if let Some((prev_rect, prev_at)) = self.last_moved_fix.get(&raw) {
-            if *prev_rect == expected && now.duration_since(*prev_at) < Duration::from_millis(250) {
-                return;
+        match moved_fix(self.last_moved_fix.get(&raw).copied(), expected, now) {
+            MovedFix::RecheckAt(due) => {
+                self.moved_recheck.insert(raw, due);
+            }
+            MovedFix::PutBack => {
+                self.moved_recheck.remove(&raw);
+                self.last_moved_fix.insert(raw, (expected, now));
+                win::window::set_rect_async(hwnd, win::window::doc_window_rect(hwnd, expected));
             }
         }
-        self.last_moved_fix.insert(raw, (expected, now));
-        win::window::set_rect_async(hwnd, win::window::doc_window_rect(hwnd, expected));
+    }
+
+    /// Looks again at active documents Office kept moving right after they were put back
+    /// below the strip (see `moved_recheck`), once their pause is over.
+    pub fn poll_moved_recheck(&mut self) {
+        if self.moved_recheck.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let due: Vec<isize> = self
+            .moved_recheck
+            .iter()
+            .filter(|&(_, &at)| at <= now)
+            .map(|(&raw, _)| raw)
+            .collect();
+        for raw in due {
+            self.moved_recheck.remove(&raw);
+            let hwnd = HWND(raw as *mut c_void);
+            if win::window::is_window(hwnd) {
+                self.on_moved(hwnd);
+            }
+        }
     }
 
     /// The user (by the document's own title bar or edges) or Windows Snap moved the active
@@ -1368,8 +1427,8 @@ impl App {
     /// Handles a message or lifecycle notification from `ipc::IpcServer` (add-in DLL).
     pub fn handle_ipc_event(&mut self, ev: IpcEvent) {
         match ev {
-            IpcEvent::Client(ClientMsg::Hello { pid, app }) => {
-                self.connected_clients.insert((pid, app));
+            IpcEvent::Client(ClientMsg::Hello { pid, .. }) => {
+                *self.connected_clients.entry(pid).or_default() += 1;
                 self.ever_had_ipc_client = true;
             }
             IpcEvent::Client(ClientMsg::WindowOpened {
@@ -1486,7 +1545,12 @@ impl App {
                     }
                     let hwnd = HWND(raw as *mut c_void);
                     let needs_show = !win::window::is_visible(hwnd) || win::window::is_iconic(hwnd);
-                    let switched = self.model.activate(raw);
+                    // `Model::activate` only says whether the window is known: a re-activation
+                    // of the tab already shown changes nothing and needs no resync.
+                    let switched = self.active_doc(gid) != Some(hwnd);
+                    if switched {
+                        self.model.activate(raw);
+                    }
                     if switched || frame_was_minimized || needs_show {
                         self.sync_group(gid);
                     }
@@ -1500,10 +1564,18 @@ impl App {
                     self.remove_dead_hwnd(raw);
                 }
             }
-            IpcEvent::Client(ClientMsg::Bye { pid })
-            | IpcEvent::ClientDisconnected { pid, .. }
-            | IpcEvent::ProcessExited { pid, .. } => {
-                self.connected_clients.retain(|&(p, _)| p != pid);
+            // One connection of the process ended (each says `Bye` or is seen closing, once).
+            IpcEvent::Client(ClientMsg::Bye { pid }) | IpcEvent::ClientDisconnected { pid, .. } => {
+                if let Some(n) = self.connected_clients.get_mut(&pid) {
+                    *n = n.saturating_sub(1);
+                    if *n == 0 {
+                        self.connected_clients.remove(&pid);
+                    }
+                }
+                self.prune_closed_tabs();
+            }
+            IpcEvent::ProcessExited { pid, .. } => {
+                self.connected_clients.remove(&pid);
                 self.prune_closed_tabs();
             }
         }
@@ -1789,7 +1861,11 @@ impl App {
     /// 25ms while a strip is being re-glued after a focus change; 150ms while a bare-title
     /// window is parked.
     pub fn fast_poll_interval(&self) -> Option<u32> {
-        if !self.zfix.is_empty() || !self.reveal.is_empty() || !self.precloaked_at.is_empty() {
+        if !self.zfix.is_empty()
+            || !self.reveal.is_empty()
+            || !self.precloaked_at.is_empty()
+            || !self.moved_recheck.is_empty()
+        {
             Some(25)
         } else if !self.pending_bare.is_empty() {
             Some(150)
@@ -1879,7 +1955,7 @@ impl App {
     pub fn prune_closed_tabs(&mut self) {
         self.reconcile_ppt_slideshow();
         let mut orphans_changed = false;
-        let mut modified: Vec<GroupId> = Vec::new();
+        let mut modified: Vec<(GroupId, AppKind)> = Vec::new();
 
         for gid in self.model.group_ids() {
             let (dead, recycled): (Vec<isize>, Vec<isize>) = self
@@ -1902,9 +1978,13 @@ impl App {
             if dead.is_empty() && recycled.is_empty() {
                 continue;
             }
+            let Some(app) = self.group_app(gid) else {
+                continue;
+            };
             for hwnd in dead {
                 self.model.remove(hwnd);
                 self.last_moved_fix.remove(&hwnd);
+                self.moved_recheck.remove(&hwnd);
                 self.clear_taskbar_tracking(hwnd);
                 let before = self.persisted.orphans.len();
                 self.persisted.orphans.retain(|o| o.hwnd != hwnd);
@@ -1915,11 +1995,12 @@ impl App {
             for hwnd in recycled {
                 if let Some(tab) = self.model.remove(hwnd) {
                     self.last_moved_fix.remove(&hwnd);
+                    self.moved_recheck.remove(&hwnd);
                     self.clear_taskbar_tracking(hwnd);
                     adopt::release_recycled(&tab, &mut self.persisted);
                 }
             }
-            modified.push(gid);
+            modified.push((gid, app));
         }
 
         if !modified.is_empty() {
@@ -1943,12 +2024,16 @@ impl App {
             }
         }
 
-        for gid in modified {
-            if self.model.group(gid).is_none() {
-                self.forget_group(gid);
-            } else {
+        for (gid, app) in modified {
+            if self.model.group(gid).is_some() {
                 self.sync_group(gid);
+                continue;
             }
+            // Its last tab went: like a close seen through Office's own events, remember where
+            // the group was and bring the app's next group forward.
+            self.persist_group_geometry(gid, app);
+            self.forget_group(gid);
+            self.front_after_group_closed(app);
         }
     }
 
@@ -2006,15 +2091,10 @@ impl App {
                 let Some(hwnd) = self.tab_at(gid, index).map(|t| t.hwnd) else {
                     return;
                 };
-                if self.model.activate(hwnd) {
-                    self.sync_group(gid);
-                } else {
-                    // Already active tab clicked: return keyboard focus straight to Office.
-                    let h = HWND(hwnd as *mut c_void);
-                    if win::window::is_window(h) {
-                        win::window::set_foreground(h);
-                    }
-                }
+                // Also for the tab already active (a click on it, or on the empty strip): the
+                // resync brings the group forward and hands the keyboard focus back to Office.
+                self.model.activate(hwnd);
+                self.sync_group(gid);
             }
             FrameMsg::CloseTab(index) => {
                 // Never remove the tab from `Model` here: Office may show "Save changes?"
@@ -2036,13 +2116,13 @@ impl App {
                 // that had the focus (maybe another group's) before it shows the new one, so
                 // the most recently used group alone would send it there.
                 self.model.touch(gid);
-                self.remember_new_tab_target(app, gid, Instant::now());
                 // Target the instance the user sees (prefer the active tab's window).
                 let hint = self
                     .active_doc(gid)
                     .map(|h| h.0 as isize)
                     .or_else(|| self.com_hints(app).first().copied());
-                office_com::spawn_new_document(app, hint);
+                let gave_up = office_com::spawn_new_document(app, hint);
+                self.remember_new_tab_target(app, gid, Instant::now(), gave_up);
             }
             FrameMsg::Minimize => {
                 if let Some(doc) = self.active_doc(gid).filter(|&h| win::window::is_window(h)) {
@@ -2607,6 +2687,7 @@ impl App {
         for hwnd in self.group_hwnds(gid) {
             if let Some(tab) = self.model.remove(hwnd) {
                 self.last_moved_fix.remove(&hwnd);
+                self.moved_recheck.remove(&hwnd);
                 self.clear_taskbar_tracking(hwnd);
                 if !already_released_for_slideshow {
                     adopt::release(&tab, &mut self.persisted);
@@ -2659,6 +2740,31 @@ pub(crate) fn clean_tab_title(raw_title: &str, path: Option<&str>, app: AppKind)
         }
     }
     raw_title.trim().to_string()
+}
+
+/// How long OffTab leaves a document alone after putting it back below the strip, so it never
+/// fights Office move for move.
+const MOVED_FIX_PAUSE: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MovedFix {
+    /// Put the document back below the strip now.
+    PutBack,
+    /// It was put back there a moment ago: look again at this time instead of now.
+    RecheckAt(Instant),
+}
+
+/// What to do about an active document found away from `expected` (its place below the strip)
+/// at `now`, given when it was last put back there (`last`: that place and when).
+fn moved_fix(last: Option<(Rect, Instant)>, expected: Rect, now: Instant) -> MovedFix {
+    match last {
+        Some((rect, at))
+            if rect == expected && now.saturating_duration_since(at) < MOVED_FIX_PAUSE =>
+        {
+            MovedFix::RecheckAt(at + MOVED_FIX_PAUSE)
+        }
+        _ => MovedFix::PutBack,
+    }
 }
 
 fn rects_close(a: Rect, b: Rect, tol: i32) -> bool {
@@ -2838,6 +2944,28 @@ mod tests {
     }
 
     #[test]
+    fn a_group_emptied_by_pruning_remembers_where_it_was() {
+        let mut app = App::new(true, PersistedState::default());
+        let g = add(&mut app, AppKind::Word, 123_456_791, "Gone.docx - Word");
+        let rect = Rect {
+            left: -20_000,
+            top: -20_000,
+            right: -19_200,
+            bottom: -19_400,
+        };
+        app.frames.insert(g, Frame::create(AppKind::Word).unwrap());
+        app.frames[&g].set_geometry(rect);
+        // The window is gone (!IsWindow) without any event having said so.
+        app.prune_closed_tabs();
+        assert!(app.model.group(g).is_none());
+        assert!(!app.frames.contains_key(&g));
+        assert_eq!(
+            app.persisted.groups.get(&AppKind::Word).map(|g| g.rect),
+            Some(rect)
+        );
+    }
+
+    #[test]
     fn destroyed_event_removes_tab_and_orphan_without_touching_dead_handle() {
         let mut persisted = PersistedState::default();
         persisted.orphans.push(state::Orphan {
@@ -2954,6 +3082,48 @@ mod tests {
             app: AppKind::Excel,
         });
         assert!(!app.has_ipc_clients());
+    }
+
+    #[test]
+    fn an_add_in_reconnecting_before_its_old_pipe_closes_stays_connected() {
+        let mut app = App::new(false, PersistedState::default());
+        let hello = || {
+            IpcEvent::Client(ClientMsg::Hello {
+                pid: 1001,
+                app: AppKind::Word,
+            })
+        };
+        app.handle_ipc_event(hello());
+        // The new pipe's hello arrives before the old pipe is seen closing.
+        app.handle_ipc_event(hello());
+        app.handle_ipc_event(IpcEvent::ClientDisconnected {
+            pid: 1001,
+            app: AppKind::Word,
+        });
+        assert!(app.has_ipc_clients());
+        app.handle_ipc_event(IpcEvent::Client(ClientMsg::Bye { pid: 1001 }));
+        assert!(!app.has_ipc_clients());
+        // A process that exits takes every connection of its with it.
+        app.handle_ipc_event(hello());
+        app.handle_ipc_event(hello());
+        app.handle_ipc_event(IpcEvent::ProcessExited {
+            pid: 1001,
+            app: AppKind::Word,
+        });
+        assert!(!app.has_ipc_clients());
+    }
+
+    #[test]
+    fn an_add_in_activation_switches_to_that_tab_only_when_it_is_not_shown_yet() {
+        let mut app = App::new(false, PersistedState::default());
+        let g = add(&mut app, AppKind::Word, 1101, "A.docx - Word");
+        add(&mut app, AppKind::Word, 1103, "B.docx - Word");
+        app.model.activate(1101);
+        app.handle_ipc_event(IpcEvent::Client(ClientMsg::WindowActivated { hwnd: 1103 }));
+        assert_eq!(app.active_doc(g), Some(HWND(1103 as *mut c_void)));
+        app.handle_ipc_event(IpcEvent::Client(ClientMsg::WindowActivated { hwnd: 1103 }));
+        assert_eq!(app.active_doc(g), Some(HWND(1103 as *mut c_void)));
+        assert_eq!(app.model.recent_group(AppKind::Word), Some(g));
     }
 
     #[test]
@@ -3101,7 +3271,7 @@ mod tests {
         add(&mut app, AppKind::Word, 603, "B - Word");
         let g2 = app.model.split_off(603).unwrap();
         let t0 = Instant::now();
-        app.remember_new_tab_target(AppKind::Word, g1, t0);
+        app.remember_new_tab_target(AppKind::Word, g1, t0, Arc::default());
         // Word re-activates the other group's document before it shows the new one.
         app.handle_watch_event(WatchEvent::Foreground(HWND(603 as *mut c_void)));
         assert_eq!(app.model.recent_group(AppKind::Word), Some(g2));
@@ -3121,13 +3291,31 @@ mod tests {
         let mut app = App::new(true, PersistedState::default());
         let g1 = add(&mut app, AppKind::Word, 701, "A - Word");
         let t0 = Instant::now();
-        app.remember_new_tab_target(AppKind::Word, g1, t0);
+        app.remember_new_tab_target(AppKind::Word, g1, t0, Arc::default());
         let late = t0 + NEW_TAB_TARGET_TTL + Duration::from_secs(1);
         assert_eq!(app.take_new_tab_target(AppKind::Word, late), None);
 
-        app.remember_new_tab_target(AppKind::Word, g1, t0);
+        app.remember_new_tab_target(AppKind::Word, g1, t0, Arc::default());
         app.model.remove(701);
         assert_eq!(app.take_new_tab_target(AppKind::Word, t0), None);
+    }
+
+    #[test]
+    fn a_new_tab_request_office_turned_down_leaves_no_target_behind() {
+        let mut app = App::new(true, PersistedState::default());
+        let g1 = add(&mut app, AppKind::Word, 711, "A - Word");
+        add(&mut app, AppKind::Word, 713, "B - Word");
+        let g2 = app.model.split_off(713).unwrap();
+        let gave_up = Arc::new(AtomicBool::new(false));
+        let t0 = Instant::now();
+        app.remember_new_tab_target(AppKind::Word, g1, t0, Arc::clone(&gave_up));
+        // Word was busy (a modal dialog): the request opened nothing.
+        gave_up.store(true, Ordering::Release);
+        app.model.touch(g2);
+        // A document opened some other way moments later goes to the recent group.
+        let soon = t0 + Duration::from_secs(3);
+        assert_eq!(app.take_new_tab_target(AppKind::Word, soon), None);
+        assert!(app.new_tab_target.is_none());
     }
 
     #[test]
@@ -3503,6 +3691,32 @@ mod tests {
         assert_eq!(app.model.groups_of(AppKind::Word), vec![g1]);
         assert_eq!(app.group_hwnds(g1), vec![901]);
         assert!(app.frames.is_empty());
+    }
+
+    #[test]
+    fn a_document_moved_again_right_after_being_put_back_is_looked_at_again_later() {
+        let place = Rect {
+            left: 0,
+            top: 68,
+            right: 800,
+            bottom: 600,
+        };
+        let t0 = Instant::now();
+        assert_eq!(moved_fix(None, place, t0), MovedFix::PutBack);
+        // Office moves it again 40 ms after it was put back: not now, but once the pause ends,
+        // so the last move of the burst is still undone.
+        let soon = t0 + Duration::from_millis(40);
+        assert_eq!(
+            moved_fix(Some((place, t0)), place, soon),
+            MovedFix::RecheckAt(t0 + MOVED_FIX_PAUSE)
+        );
+        assert_eq!(
+            moved_fix(Some((place, t0)), place, t0 + MOVED_FIX_PAUSE),
+            MovedFix::PutBack
+        );
+        // Its place below the strip changed meanwhile: put it there right away.
+        let other = Rect { top: 100, ..place };
+        assert_eq!(moved_fix(Some((place, t0)), other, soon), MovedFix::PutBack);
     }
 
     #[test]

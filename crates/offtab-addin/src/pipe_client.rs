@@ -210,7 +210,7 @@ fn run_worker(
                 }
                 idle_ticks = idle_ticks.saturating_add(1);
                 // Sync every 500ms during the first 4s startup window, then every 1000ms steady-state.
-                if idle_ticks <= 8 || idle_ticks % 2 == 0 {
+                if idle_ticks <= 8 || idle_ticks.is_multiple_of(2) {
                     dwm_chrome.sync();
                 }
             }

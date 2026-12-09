@@ -7,6 +7,7 @@
 use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -153,17 +154,22 @@ pub(crate) fn is_office_busy_hresult(code: i32) -> bool {
 /// `hint` is a window of the instance the user is looking at: with several instances running
 /// (a hidden automation instance left by another program, or Excel's extra instances) the
 /// ROT's "active" one can be invisible, and the new document would open where nobody sees it.
-pub fn spawn_new_document(app: AppKind, hint: Option<isize>) {
+pub fn spawn_new_document(app: AppKind, hint: Option<isize>) -> Arc<AtomicBool> {
+    // Set once it is known no new document window is coming (Office busy, e.g. a modal
+    // dialog is open), so the group whose `+` was clicked stops waiting for one.
+    let gave_up = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&gave_up);
     let spawned = std::thread::Builder::new()
         .name("offtab-new-tab".into())
         .spawn(move || match try_com_new_document(app, hint) {
             Ok(()) => {}
-            Err(code) if is_office_busy_hresult(code) => {}
+            Err(code) if is_office_busy_hresult(code) => flag.store(true, Ordering::Release),
             Err(_) => shell_execute_new_document(app),
         });
     if spawned.is_err() {
         shell_execute_new_document(app);
     }
+    gave_up
 }
 
 /// Pure matcher linking a Protected View `XLMAIN` window title (e.g.
@@ -494,14 +500,14 @@ unsafe fn excel_has_protected_view_match(
 
 unsafe fn invoke_zero_arg_method(disp: &IDispatch, name: &str) -> Result<(), i32> {
     let dispid = com_get_dispid(disp, name)?;
-    let mut params = DISPPARAMS::default();
+    let params = DISPPARAMS::default();
     let mut res = VARIANT::default();
     let invoke_res = disp.Invoke(
         dispid,
         &GUID::zeroed(),
         LOCALE_USER_DEFAULT,
         DISPATCH_METHOD,
-        &mut params,
+        &params,
         Some(&mut res),
         None,
         None,
@@ -691,14 +697,14 @@ fn try_com_new_document(app: AppKind, hint: Option<isize>) -> Result<(), i32> {
             let app_disp = office_application(app, hint)?;
 
             let prop_dispid = com_get_dispid(&app_disp, collection_prop)?;
-            let mut params = DISPPARAMS::default();
+            let params = DISPPARAMS::default();
             let mut col_var = VARIANT::default();
             let get_res = app_disp.Invoke(
                 prop_dispid,
                 &GUID::zeroed(),
                 LOCALE_USER_DEFAULT,
                 DISPATCH_PROPERTYGET,
-                &mut params,
+                &params,
                 Some(&mut col_var),
                 None,
                 None,
@@ -713,14 +719,14 @@ fn try_com_new_document(app: AppKind, hint: Option<isize>) -> Result<(), i32> {
             let col_disp = col_disp.ok_or(-1)?;
 
             let add_dispid = com_get_dispid(&col_disp, "Add")?;
-            let mut add_params = DISPPARAMS::default();
+            let add_params = DISPPARAMS::default();
             let mut add_res = VARIANT::default();
             let invoke_res = col_disp.Invoke(
                 add_dispid,
                 &GUID::zeroed(),
                 LOCALE_USER_DEFAULT,
                 DISPATCH_METHOD,
-                &mut add_params,
+                &add_params,
                 Some(&mut add_res),
                 None,
                 None,
@@ -784,14 +790,14 @@ unsafe fn com_get_dispid(disp: &IDispatch, name: &str) -> Result<i32, i32> {
 
 unsafe fn invoke_prop_get(disp: &IDispatch, name: &str) -> Option<VARIANT> {
     let dispid = com_get_dispid(disp, name).ok()?;
-    let mut params = DISPPARAMS::default();
+    let params = DISPPARAMS::default();
     let mut result = VARIANT::default();
     disp.Invoke(
         dispid,
         &GUID::zeroed(),
         LOCALE_USER_DEFAULT,
         DISPATCH_PROPERTYGET,
-        &mut params,
+        &params,
         Some(&mut result),
         None,
         None,
@@ -808,7 +814,7 @@ unsafe fn get_item_dispatch(collection: &IDispatch, index_1_based: i32) -> Optio
         inner.vt = VT_I4;
         inner.Anonymous.lVal = index_1_based;
     }
-    let mut params = DISPPARAMS {
+    let params = DISPPARAMS {
         rgvarg: &mut arg,
         cArgs: 1,
         ..Default::default()
@@ -820,7 +826,7 @@ unsafe fn get_item_dispatch(collection: &IDispatch, index_1_based: i32) -> Optio
             &GUID::zeroed(),
             LOCALE_USER_DEFAULT,
             DISPATCH_METHOD | DISPATCH_PROPERTYGET,
-            &mut params,
+            &params,
             Some(&mut result),
             None,
             None,

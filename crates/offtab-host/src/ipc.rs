@@ -242,22 +242,17 @@ fn handle_client(
     let mut client_info: Option<(u32, AppKind)> = None;
     let mut saw_bye = false;
 
-    loop {
-        match ipc::read_frame::<_, ClientMsg>(&mut stream) {
-            Ok(msg) => {
-                if let ClientMsg::Hello { pid, app } = msg {
-                    client_info = Some((pid, app));
-                    spawn_pid_watcher(pid, app, tx.clone(), wake_tid, &watched_pids);
-                }
-                let is_bye = matches!(msg, ClientMsg::Bye { .. });
-                let _ = tx.send(IpcEvent::Client(msg));
-                wake_ui(wake_tid);
-                if is_bye {
-                    saw_bye = true;
-                    break;
-                }
-            }
-            Err(_) => break,
+    while let Ok(msg) = ipc::read_frame::<_, ClientMsg>(&mut stream) {
+        if let ClientMsg::Hello { pid, app } = msg {
+            client_info = Some((pid, app));
+            spawn_pid_watcher(pid, app, tx.clone(), wake_tid, &watched_pids);
+        }
+        let is_bye = matches!(msg, ClientMsg::Bye { .. });
+        let _ = tx.send(IpcEvent::Client(msg));
+        wake_ui(wake_tid);
+        if is_bye {
+            saw_bye = true;
+            break;
         }
     }
 
