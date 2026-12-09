@@ -76,6 +76,10 @@ pub struct Model {
     pending: [bool; 3],
     /// Vừa bật công tắc tổng trong phiên này.
     master_hint: bool,
+    /// Việc bật/tắt đã xong, đang chờ trạng thái mới trước khi về trang Điều khiển.
+    awaiting_refresh: bool,
+    /// Lần cài gần nhất bắt đầu từ nút Cập nhật.
+    updating: bool,
 }
 
 impl Model {
@@ -99,7 +103,14 @@ impl Model {
             payload_ok,
             pending: [false; 3],
             master_hint: false,
+            awaiting_refresh: false,
+            updating: false,
         }
+    }
+
+    /// Màn "đã xong" vừa rồi là sau một lần Cập nhật (không phải cài mới).
+    pub fn finished_update(&self) -> bool {
+        self.updating
     }
 
     pub fn busy(&self) -> bool {
@@ -239,10 +250,11 @@ impl Model {
                 if self.screen != Screen::Working {
                     return vec![];
                 }
-                self.screen = match r {
-                    Ok(()) => Screen::Control,
-                    Err(e) => Screen::Error(e),
-                };
+                // Ok: ở lại "đang áp dụng" tới khi có trạng thái mới, để công tắc không nháy về cũ.
+                match r {
+                    Ok(()) => self.awaiting_refresh = true,
+                    Err(e) => self.screen = Screen::Error(e),
+                }
                 vec![Command::Refresh]
             }
             UiEvent::UninstallFinished(n) => {
@@ -253,6 +265,10 @@ impl Model {
             }
             UiEvent::StateRefreshed(s) => {
                 self.state = s;
+                if self.awaiting_refresh && self.screen == Screen::Working {
+                    self.screen = Screen::Control;
+                }
+                self.awaiting_refresh = false;
                 if self.screen == Screen::Control && self.state.installed.is_none() {
                     self.screen = Screen::Install;
                 }
@@ -261,7 +277,8 @@ impl Model {
         }
     }
 
-    fn start_install(&mut self) -> Vec<Command> {
+    fn start_install(&mut self, updating: bool) -> Vec<Command> {
+        self.updating = updating;
         self.screen = Screen::Installing(Stage::Copying);
         vec![Command::Install]
     }
@@ -273,9 +290,11 @@ impl Model {
             (Target::Close, _) | (Target::Done, Screen::Uninstalled { .. }) => {
                 vec![Command::Quit]
             }
-            (Target::Install, Screen::Install) if self.can_install() => self.start_install(),
-            (Target::Update, Screen::Control) if self.update_to().is_some() => self.start_install(),
-            (Target::Retry, Screen::InstallFailed(_)) => self.start_install(),
+            (Target::Install, Screen::Install) if self.can_install() => self.start_install(false),
+            (Target::Update, Screen::Control) if self.update_to().is_some() => {
+                self.start_install(true)
+            }
+            (Target::Retry, Screen::InstallFailed(_)) => self.start_install(self.updating),
             (Target::Done, Screen::InstallDone | Screen::Error(_)) => {
                 self.screen = Screen::Control;
                 vec![]
@@ -457,7 +476,33 @@ mod tests {
             m.handle(UiEvent::JobFinished(Ok(()))),
             vec![Command::Refresh]
         );
+        // Chưa có trạng thái mới thì chưa về Control (tránh nháy trạng thái cũ).
+        assert_eq!(m.screen, Screen::Working);
+        assert!(m.busy());
+        assert!(m.handle(UiEvent::Click(Target::Master)).is_empty());
+        m.handle(UiEvent::StateRefreshed(installed(
+            "0.2.0",
+            false,
+            [AddinLoad::Off; 3],
+        )));
         assert_eq!(m.screen, Screen::Control);
+        assert!(!m.master_on());
+    }
+
+    #[test]
+    fn finish_text_knows_whether_it_was_an_update() {
+        let mut m = model(installed("0.1.0", true, all_on()), GuiStart::Auto);
+        m.handle(UiEvent::Click(Target::Update));
+        m.handle(UiEvent::InstallFinished(Err("x".into())));
+        m.handle(UiEvent::Click(Target::Retry));
+        m.handle(UiEvent::InstallFinished(Ok(())));
+        assert_eq!(m.screen, Screen::InstallDone);
+        assert!(m.finished_update());
+
+        let mut m = model(fresh(), GuiStart::Auto);
+        m.handle(UiEvent::Click(Target::Install));
+        m.handle(UiEvent::InstallFinished(Ok(())));
+        assert!(!m.finished_update());
     }
 
     #[test]

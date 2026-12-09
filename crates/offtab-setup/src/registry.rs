@@ -328,12 +328,33 @@ impl Reg {
         Ok(())
     }
 
-    /// Xoá các mục `DisabledItems` (Office tự tắt add-in) trỏ tới `dll`; trả số mục đã xoá.
-    pub fn clear_disabled_items(&self, app: OfficeApp, dll: &Path) -> usize {
-        let key = self.path(&format!(
+    /// Office đã tự tắt add-in (DisabledItems có mục nhắc tới `dll`) dù LoadBehavior vẫn là 3.
+    pub fn disabled_by_office(&self, app: OfficeApp, dll: &Path) -> bool {
+        let key = self.disabled_items_key(app);
+        let dll = dll.to_string_lossy();
+        enum_binary_values(&key, KEY_WOW64_64KEY)
+            .iter()
+            .any(|(_, blob)| blob_mentions_path(blob, &dll))
+    }
+
+    /// Trạng thái thực: `On` nhưng Office đã tắt cứng add-in thì là `DisabledByOffice`.
+    pub fn effective_load(&self, app: OfficeApp, view: Bitness, dll: &Path) -> AddinLoad {
+        match self.addin_load(app, view) {
+            AddinLoad::On if self.disabled_by_office(app, dll) => AddinLoad::DisabledByOffice,
+            other => other,
+        }
+    }
+
+    fn disabled_items_key(&self, app: OfficeApp) -> String {
+        self.path(&format!(
             r"Software\Microsoft\Office\16.0\{}\Resiliency\DisabledItems",
             app.reg_name()
-        ));
+        ))
+    }
+
+    /// Xoá các mục `DisabledItems` (Office tự tắt add-in) trỏ tới `dll`; trả số mục đã xoá.
+    pub fn clear_disabled_items(&self, app: OfficeApp, dll: &Path) -> usize {
+        let key = self.disabled_items_key(app);
         let dll = dll.to_string_lossy();
         let mut removed = 0;
         for (name, blob) in enum_binary_values(&key, KEY_WOW64_64KEY) {
@@ -603,48 +624,58 @@ fn to_wide(s: &str) -> Vec<u16> {
 }
 
 #[cfg(test)]
+impl Reg {
+    /// Chỉ cho test: ghi một mục DisabledItems trỏ tới `dll` như Office làm sau khi add-in gây lỗi.
+    pub(crate) fn put_disabled_item_for_test(&self, app: OfficeApp, name: &str, dll: &Path) {
+        let key = self.disabled_items_key(app);
+        set_reg_binary(&key, name, &utf16_blob(&dll.to_string_lossy()));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_reg_binary(subkey: &str, name: &str, data: &[u8]) {
+    let subkey_w = to_wide(subkey);
+    let mut hkey = HKEY::default();
+    let st = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey_w.as_ptr()),
+            Some(0),
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE | KEY_WOW64_64KEY,
+            None,
+            &mut hkey,
+            None,
+        )
+    };
+    assert!(!st.is_err(), "create {subkey}: {st:?}");
+    let name_w = to_wide(name);
+    let res = unsafe {
+        RegSetValueExW(
+            hkey,
+            PCWSTR(name_w.as_ptr()),
+            Some(0),
+            REG_BINARY,
+            Some(data),
+        )
+    };
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    assert!(!res.is_err(), "set {name}: {res:?}");
+}
+
+pub(crate) fn utf16_blob(path: &str) -> Vec<u8> {
+    let mut blob = vec![1, 0, 0, 0];
+    blob.extend(path.encode_utf16().flat_map(u16::to_le_bytes));
+    blob.extend([0, 0]);
+    blob
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    fn set_reg_binary(subkey: &str, name: &str, data: &[u8]) {
-        let subkey_w = to_wide(subkey);
-        let mut hkey = HKEY::default();
-        let st = unsafe {
-            RegCreateKeyExW(
-                HKEY_CURRENT_USER,
-                PCWSTR(subkey_w.as_ptr()),
-                Some(0),
-                PCWSTR::null(),
-                REG_OPTION_NON_VOLATILE,
-                KEY_WRITE | KEY_WOW64_64KEY,
-                None,
-                &mut hkey,
-                None,
-            )
-        };
-        assert!(!st.is_err(), "create {subkey}: {st:?}");
-        let name_w = to_wide(name);
-        let res = unsafe {
-            RegSetValueExW(
-                hkey,
-                PCWSTR(name_w.as_ptr()),
-                Some(0),
-                REG_BINARY,
-                Some(data),
-            )
-        };
-        unsafe {
-            let _ = RegCloseKey(hkey);
-        }
-        assert!(!res.is_err(), "set {name}: {res:?}");
-    }
-
-    fn utf16_blob(path: &str) -> Vec<u8> {
-        let mut blob = vec![1, 0, 0, 0];
-        blob.extend(path.encode_utf16().flat_map(u16::to_le_bytes));
-        blob.extend([0, 0]);
-        blob
-    }
 
     #[test]
     fn load_behavior_values_map_to_states() {
@@ -736,6 +767,41 @@ mod tests {
             .map(|(n, _)| n)
             .collect();
         assert_eq!(left, vec!["foreign".to_string()]);
+        reg.wipe_test_root();
+    }
+
+    #[test]
+    fn on_with_our_dll_in_disabled_items_reads_as_disabled_by_office() {
+        let reg = Reg::test("effective_load");
+        let dll = Path::new(r"C:\t\OffTab\bin\offtab_addin.dll");
+        reg.register(
+            Bitness::X64,
+            dll,
+            Path::new(r"C:\t\OffTab\bin\offtab-setup.exe"),
+            [true, true, true],
+            1,
+        )
+        .unwrap();
+        assert_eq!(
+            reg.effective_load(OfficeApp::Word, Bitness::X64, dll),
+            AddinLoad::On
+        );
+        reg.put_disabled_item_for_test(OfficeApp::Word, "ours", dll);
+        reg.put_disabled_item_for_test(
+            OfficeApp::Excel,
+            "foreign",
+            Path::new(r"C:\Other\foreign.dll"),
+        );
+        assert!(reg.disabled_by_office(OfficeApp::Word, dll));
+        assert_eq!(
+            reg.effective_load(OfficeApp::Word, Bitness::X64, dll),
+            AddinLoad::DisabledByOffice
+        );
+        assert_eq!(
+            reg.effective_load(OfficeApp::Excel, Bitness::X64, dll),
+            AddinLoad::On
+        );
+        reg.unregister();
         reg.wipe_test_root();
     }
 }

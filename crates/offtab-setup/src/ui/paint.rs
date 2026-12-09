@@ -482,7 +482,14 @@ fn message(pm: &mut PixmapMut, cx: &Ctx, model: &Model, r: R) {
         Screen::Installing(stage) => return busy(pm, s::INSTALLING, Some(s::stage_text(*stage))),
         Screen::Working => return busy(pm, s::WORKING, None),
         Screen::Uninstalling => return busy(pm, s::UNINSTALLING, None),
-        Screen::InstallDone => (GLYPH_DONE, cx.accent, None, s::INSTALL_DONE.to_string()),
+        Screen::InstallDone => {
+            let body = if model.finished_update() {
+                s::UPDATE_DONE
+            } else {
+                s::INSTALL_DONE
+            };
+            (GLYPH_DONE, cx.accent, None, body.to_string())
+        }
         Screen::InstallFailed(e) => (
             GLYPH_ERROR,
             pal.critical,

@@ -18,6 +18,8 @@ Copy-Item -Force 'target\release\offtab.exe' (Join-Path $payload 'offtab.exe')
 Copy-Item -Force 'target\x86_64-pc-windows-msvc\release\offtab_addin.dll' (Join-Path $payload 'offtab_addin_x64.dll')
 Copy-Item -Force 'target\i686-pc-windows-msvc\release\offtab_addin.dll' (Join-Path $payload 'offtab_addin_x86.dll')
 
+# build.rs đọc biến này trước thư mục mặc định: ghim về payload vừa dựng, kẻo dùng nhầm payload cũ của shell gọi.
+$env:OFFTAB_PAYLOAD_DIR = $payload
 Invoke-Cargo build --release -p offtab-setup
 
 $dist = Join-Path $root 'dist'

@@ -17,6 +17,7 @@ pub const STAGE_REGISTERING: &str = "Đang đăng ký với Office…";
 pub const STAGE_SHORTCUT: &str = "Đang tạo lối tắt…";
 pub const STAGE_DONE: &str = "Sắp xong…";
 pub const INSTALL_DONE: &str = "Đã cài xong. Mở Word, Excel hoặc PowerPoint để thấy thanh tab.";
+pub const UPDATE_DONE: &str = "Đã cập nhật. Mở lại Word, Excel hoặc PowerPoint để dùng bản mới.";
 pub const INSTALL_FAILED: &str = "Cài đặt không thành công.";
 pub const RETRY: &str = "Thử lại";
 pub const DONE: &str = "Xong";
@@ -45,6 +46,7 @@ pub const CONFIRM_NO: &str = "Huỷ";
 pub const UNINSTALLING: &str = "Đang gỡ OffTab…";
 pub const UNINSTALLED: &str = "Đã gỡ OffTab";
 pub const LEFTOVERS: &str = "Còn {n} mục chưa xoá được.";
+pub const LEFTOVERS_HINT: &str = "Đóng Office để xoá nốt.";
 
 pub fn update_available(version: &str) -> String {
     UPDATE_AVAILABLE.replace("{v}", version)
@@ -59,7 +61,10 @@ pub fn version(v: &str) -> String {
 }
 
 pub fn leftovers(n: usize) -> String {
-    LEFTOVERS.replace("{n}", &n.to_string())
+    format!(
+        "{} {LEFTOVERS_HINT}",
+        LEFTOVERS.replace("{n}", &n.to_string())
+    )
 }
 
 pub fn stage_text(stage: Stage) -> &'static str {

@@ -104,7 +104,8 @@ pub fn read_machine_state(reg: &Reg, bin: &Path) -> MachineState {
                 version,
                 bitness,
                 master: reg.master_enabled(),
-                apps: OfficeApp::ALL.map(|a| reg.addin_load(a, bitness)),
+                apps: OfficeApp::ALL
+                    .map(|a| reg.effective_load(a, bitness, &bin.join(crate::install::ADDIN_DLL))),
                 choices: reg.remembered_choices(),
             }
         });

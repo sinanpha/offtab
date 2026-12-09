@@ -127,9 +127,12 @@ fn worker(jobs: Receiver<Job>, out: Outbox) {
                 Some(UiEvent::JobFinished(install::set_app(&reg, p, app, on, b)))
             }
             (Err(_), Job::Uninstall) => Some(UiEvent::UninstallFinished(0)),
-            (Ok(p), Job::Uninstall) => Some(UiEvent::UninstallFinished(
-                install::uninstall(&reg, p, &self_exe).len(),
-            )),
+            (Ok(p), Job::Uninstall) => {
+                let deferred = install::uninstall(&reg, p, &self_exe);
+                Some(UiEvent::UninstallFinished(install::count_leftovers(
+                    &deferred, &self_exe,
+                )))
+            }
             (Err(_), Job::Sweep) => None,
             (Ok(p), Job::Sweep) => {
                 install::sweep_old_files(&p.bin);

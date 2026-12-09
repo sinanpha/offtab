@@ -10,7 +10,7 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER,
     COINIT_APARTMENTTHREADED,
 };
-use windows::Win32::System::Threading::{CREATE_NO_WINDOW, DETACHED_PROCESS};
+use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
 
 use crate::detect::Bitness;
@@ -19,7 +19,7 @@ use crate::payload::Payload;
 use crate::registry::{AddinLoad, OfficeApp, Reg};
 
 const HOST_EXE: &str = "offtab.exe";
-const ADDIN_DLL: &str = "offtab_addin.dll";
+pub(crate) const ADDIN_DLL: &str = "offtab_addin.dll";
 const SETUP_EXE: &str = "offtab-setup.exe";
 
 pub struct Paths {
@@ -152,6 +152,12 @@ pub fn install(
         [false; 3]
     };
     reg.register(office.bitness, &addin_dst, &setup_dst, load, size_kb)?;
+    // Office có thể đã tắt cứng add-in sau một lỗi (DisabledItems): bật lại thì phải gỡ dấu đó.
+    for app in OfficeApp::ALL {
+        if load[app.index()] {
+            reg.clear_disabled_items(app, &addin_dst);
+        }
+    }
 
     progress(Stage::Shortcut);
     // Lối tắt chỉ là tiện ích: lỗi ở đây không làm hỏng bản cài đã đăng ký xong.
@@ -328,6 +334,15 @@ pub fn uninstall(reg: &Reg, paths: &Paths, running_exe: &Path) -> Vec<PathBuf> {
     deferred
 }
 
+/// Số file thật sự còn sót sau khi gỡ: bỏ exe đang chạy (nó tự bị xoá khi Setup thoát, không phải
+/// sót); còn lại là file bị khoá (thường do Office đang mở) phải chờ xoá sau.
+pub fn count_leftovers(deferred: &[PathBuf], running_exe: &Path) -> usize {
+    deferred
+        .iter()
+        .filter(|f| f.as_path() != running_exe)
+        .count()
+}
+
 /// Dòng lệnh `cmd` xoá các file sau khi tiến trình `pid` (chính ta) thoát: giao diện có thể mở
 /// lâu sau khi gỡ, nên chờ đúng tiến trình chứ không chờ một khoảng cố định.
 fn delete_after_exit_script(pid: u32, files: &[PathBuf], dirs: &[PathBuf]) -> String {
@@ -344,13 +359,17 @@ fn delete_after_exit_script(pid: u32, files: &[PathBuf], dirs: &[PathBuf]) -> St
     script
 }
 
+/// Cờ tạo tiến trình cho cmd xoá-sau-khi-thoát: chỉ CREATE_NO_WINDOW. Kèm DETACHED_PROCESS thì
+/// Windows bỏ qua CREATE_NO_WINDOW và các chương trình console con (powershell, ping) mở cửa sổ mới.
+const DEFERRED_DELETE_FLAGS: u32 = CREATE_NO_WINDOW.0;
+
 fn schedule_delete_after_exit(files: &[PathBuf], dirs: &[PathBuf]) {
     let script = delete_after_exit_script(std::process::id(), files, dirs);
     // Thư mục làm việc ở %TEMP% để cmd không giữ `bin\` (rmdir sẽ hỏng nếu nó là thư mục hiện hành).
     let _ = Command::new("cmd.exe")
         .current_dir(std::env::temp_dir())
         .raw_arg(format!("/c \"{script}\""))
-        .creation_flags(DETACHED_PROCESS.0 | CREATE_NO_WINDOW.0)
+        .creation_flags(DEFERRED_DELETE_FLAGS)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -369,12 +388,19 @@ mod tests {
     use std::os::windows::fs::OpenOptionsExt;
     use std::path::PathBuf;
     use windows::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
+    use windows::Win32::System::Threading::DETACHED_PROCESS;
 
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("offtab-setup-test-{name}"));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn deferred_delete_cmd_gets_a_hidden_console_not_a_detached_one() {
+        assert_eq!(DEFERRED_DELETE_FLAGS & DETACHED_PROCESS.0, 0);
+        assert_ne!(DEFERRED_DELETE_FLAGS & CREATE_NO_WINDOW.0, 0);
     }
 
     #[test]
@@ -574,5 +600,57 @@ mod tests {
         reg.unregister();
         reg.wipe_test_root();
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn install_clears_office_disabled_items_for_apps_that_end_up_on() {
+        let d = tmp("install_clears_disabled");
+        let paths = Paths::under(&d);
+        let reg = Reg::test("install_clears_disabled");
+        let dll = paths.bin.join("offtab_addin.dll");
+        reg.register(
+            Bitness::X64,
+            &dll,
+            &paths.bin.join("offtab-setup.exe"),
+            [true, true, true],
+            1,
+        )
+        .unwrap();
+        reg.remember_choices([true, false, true]).unwrap();
+        for app in OfficeApp::ALL {
+            reg.put_disabled_item_for_test(app, "ours", &dll);
+        }
+        let payload = Payload {
+            host: b"host",
+            addin_x64: b"addin64",
+            addin_x86: b"addin86",
+        };
+        let self_exe = d.join("src-setup.exe");
+        fs::write(&self_exe, b"setup").unwrap();
+        let office = OfficeSummary {
+            version: "16.0".into(),
+            bitness: Bitness::X64,
+            apps: vec![OfficeApp::Word],
+        };
+        install(&reg, &paths, &payload, &self_exe, &office, &mut |_| {}).unwrap();
+        assert!(!reg.disabled_by_office(OfficeApp::Word, &dll));
+        assert!(
+            reg.disabled_by_office(OfficeApp::Excel, &dll),
+            "off app keeps it"
+        );
+        assert!(!reg.disabled_by_office(OfficeApp::PowerPoint, &dll));
+        reg.unregister();
+        reg.wipe_test_root();
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn leftovers_ignore_the_running_exe() {
+        let exe = PathBuf::from(r"C:\x\bin\offtab-setup.exe");
+        let dll = PathBuf::from(r"C:\x\bin\offtab_addin.dll.old-1");
+        assert_eq!(count_leftovers(std::slice::from_ref(&exe), &exe), 0);
+        assert_eq!(count_leftovers(&[exe.clone(), dll.clone()], &exe), 1);
+        assert_eq!(count_leftovers(&[dll], &exe), 1);
+        assert_eq!(count_leftovers(&[], &exe), 0);
     }
 }
