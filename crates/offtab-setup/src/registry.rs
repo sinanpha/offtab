@@ -20,6 +20,7 @@ pub const PROG_ID: &str = "OffTab.Connect";
 pub const CLSID_STR: &str = "{7E4C9A10-3B2F-4D88-9A41-6F8E2C1B4D01}";
 const UNINSTALL_PARENT: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
 const UNINSTALL_KEY_NAME: &str = "OffTab";
+#[allow(dead_code)] // chỉ dùng qua `Reg::test`
 const TEST_ROOT: &str = r"Software\OffTabTest";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -267,6 +268,7 @@ impl Reg {
         }
     }
 
+    #[allow(dead_code)] // giao diện dùng ở task sau
     pub fn installed_version(&self) -> Option<String> {
         let key = self.path(&format!(r"{UNINSTALL_PARENT}\{UNINSTALL_KEY_NAME}"));
         get_reg_sz(&key, "DisplayVersion", KEY_WOW64_64KEY)

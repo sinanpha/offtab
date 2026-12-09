@@ -60,7 +60,10 @@ impl Paths {
 #[derive(Debug)]
 pub enum Placed {
     Written,
-    ReplacedLocked { old: PathBuf },
+    ReplacedLocked {
+        #[allow(dead_code)] // giao diện sẽ báo file cũ bị khoá
+        old: PathBuf,
+    },
 }
 
 /// Ghi `bytes` vào `dst`. Nếu file đang bị khoá (DLL đang nạp), đổi tên nó thành `dst.old-<stamp>` rồi ghi.
