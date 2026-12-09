@@ -1,12 +1,14 @@
+pub mod gfx;
 pub mod icon_art;
-
-// Mô hình, bố cục và chữ thuần (không gọi Win32): cửa sổ thật (task sau) dựng trên chúng.
-#[allow(dead_code)]
 pub mod layout;
-#[allow(dead_code)]
 pub mod model;
-#[allow(dead_code)]
+pub mod paint;
 pub mod strings;
+pub mod text;
+pub mod theme;
+pub mod window;
+
+pub use window::run;
 
 #[cfg(test)]
 pub mod fixtures;

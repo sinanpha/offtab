@@ -60,10 +60,8 @@ impl Paths {
 #[derive(Debug)]
 pub enum Placed {
     Written,
-    ReplacedLocked {
-        #[allow(dead_code)] // giao diện sẽ báo file cũ bị khoá
-        old: PathBuf,
-    },
+    /// File cũ đang bị khoá nên đã đổi tên thành `<tên>.old-<stamp>` rồi ghi file mới.
+    ReplacedLocked,
 }
 
 /// Ghi `bytes` vào `dst`. Nếu file đang bị khoá (DLL đang nạp), đổi tên nó thành `dst.old-<stamp>` rồi ghi.
@@ -88,7 +86,7 @@ pub fn place_file(bytes: &[u8], dst: &Path, stamp: u64) -> Result<Placed, String
         let _ = fs::rename(&old, dst);
         return Err(format!("Không ghi được '{}': {e}", dst.display()));
     }
-    Ok(Placed::ReplacedLocked { old })
+    Ok(Placed::ReplacedLocked)
 }
 
 /// Xoá mọi `*.old-*` trong `bin` xoá được; trả số file đã xoá.
@@ -330,8 +328,12 @@ pub fn uninstall(reg: &Reg, paths: &Paths, running_exe: &Path) -> Vec<PathBuf> {
     deferred
 }
 
-fn schedule_delete_after_exit(files: &[PathBuf], dirs: &[PathBuf]) {
-    let mut script = String::from("ping -n 4 127.0.0.1 >nul");
+/// Dòng lệnh `cmd` xoá các file sau khi tiến trình `pid` (chính ta) thoát: giao diện có thể mở
+/// lâu sau khi gỡ, nên chờ đúng tiến trình chứ không chờ một khoảng cố định.
+fn delete_after_exit_script(pid: u32, files: &[PathBuf], dirs: &[PathBuf]) -> String {
+    let mut script = format!(
+        "powershell -NoProfile -NonInteractive -Command \"Wait-Process -Id {pid} -ErrorAction SilentlyContinue\" & ping -n 2 127.0.0.1 >nul"
+    );
     for f in files {
         script.push_str(&format!(" & del /f /q \"{}\"", f.display()));
     }
@@ -339,7 +341,14 @@ fn schedule_delete_after_exit(files: &[PathBuf], dirs: &[PathBuf]) {
         // rmdir không có /s: chỉ xoá khi thư mục rỗng.
         script.push_str(&format!(" & rmdir \"{}\"", d.display()));
     }
+    script
+}
+
+fn schedule_delete_after_exit(files: &[PathBuf], dirs: &[PathBuf]) {
+    let script = delete_after_exit_script(std::process::id(), files, dirs);
+    // Thư mục làm việc ở %TEMP% để cmd không giữ `bin\` (rmdir sẽ hỏng nếu nó là thư mục hiện hành).
     let _ = Command::new("cmd.exe")
+        .current_dir(std::env::temp_dir())
         .raw_arg(format!("/c \"{script}\""))
         .creation_flags(DETACHED_PROCESS.0 | CREATE_NO_WINDOW.0)
         .stdin(Stdio::null())
@@ -369,6 +378,22 @@ mod tests {
     }
 
     #[test]
+    fn deferred_delete_waits_for_this_process_before_deleting() {
+        let files = [PathBuf::from(r"C:\a b\offtab-setup.exe")];
+        let dirs = [PathBuf::from(r"C:\a b")];
+        let script = delete_after_exit_script(4242, &files, &dirs);
+        let wait = script
+            .find("Wait-Process -Id 4242")
+            .expect("waits on the pid");
+        let del = script
+            .find(r#"del /f /q "C:\a b\offtab-setup.exe""#)
+            .unwrap();
+        let rd = script.find(r#"rmdir "C:\a b""#).unwrap();
+        assert!(wait < del && del < rd, "{script}");
+        assert!(!script.contains("ping -n 4"), "no fixed wait: {script}");
+    }
+
+    #[test]
     fn place_file_writes_then_overwrites() {
         let d = tmp("place_file_writes");
         let f = d.join("a.bin");
@@ -390,10 +415,7 @@ mod tests {
             .unwrap();
         let r = place_file(b"new", &f, 42).unwrap();
         let old = d.join("x.dll.old-42");
-        match r {
-            Placed::ReplacedLocked { old: o } => assert_eq!(o, old),
-            Placed::Written => panic!("expected ReplacedLocked"),
-        }
+        assert!(matches!(r, Placed::ReplacedLocked), "{r:?}");
         assert_eq!(fs::read(&f).unwrap(), b"new");
         assert!(old.exists());
         drop(held);

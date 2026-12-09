@@ -98,9 +98,9 @@ fn build(model: &Model, s: f32) -> Frame {
         | Screen::Uninstalled { .. } => {
             f.cards
                 .push((Card::Message, r(MARGIN, 200.0, CONTENT_W, 120.0, s)));
+            // "Đóng" sau khi gỡ là `Done`, không phải `Close`, để khỏi lẫn với ✕ của thanh tiêu đề.
             let t = match &model.screen {
                 Screen::InstallFailed(_) => Target::Retry,
-                Screen::Uninstalled { .. } => Target::Close,
                 _ => Target::Done,
             };
             button(&mut f, t, footer);
@@ -178,6 +178,12 @@ pub fn switch_rect(card: R, scale: f32) -> R {
         SWITCH_H * scale,
         1.0,
     )
+}
+
+/// Chỗ của nút chính ở chân trang (để vẽ nút Cài đặt bị khoá, vốn không có trong `layout`).
+pub fn footer_rect(scale: f32) -> R {
+    let (x, y, w, h) = footer_button(MARGIN + CONTENT_W);
+    r(x, y, w, h, scale)
 }
 
 /// Vùng bấm theo thứ tự vẽ, gồm cả nút ─ và ✕.

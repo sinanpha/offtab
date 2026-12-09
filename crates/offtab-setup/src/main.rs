@@ -7,8 +7,6 @@
 mod cli;
 mod detect;
 mod install;
-// Trạng thái máy / chọn trang: chỉ giao diện (task sau) dùng.
-#[allow(dead_code)]
 mod machine;
 mod payload;
 mod registry;

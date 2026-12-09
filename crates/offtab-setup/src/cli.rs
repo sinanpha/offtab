@@ -2,9 +2,7 @@
 
 use std::process::ExitCode;
 
-use windows::core::w;
 use windows::Win32::System::Console::{AttachConsole, SetConsoleOutputCP, ATTACH_PARENT_PROCESS};
-use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONINFORMATION, MB_OK};
 
 use crate::detect::{detect_office, OfficeEnvironment};
 use crate::install::{self, Paths, Stage};
@@ -134,17 +132,8 @@ fn attach_console() {
 }
 
 pub fn run(cmd: Cmd) -> ExitCode {
-    if let Cmd::Gui { .. } = cmd {
-        // Task 7 thay bằng `ui::run(start)`.
-        unsafe {
-            MessageBoxW(
-                None,
-                w!("Giao diện chưa có trong bản build này."),
-                w!("OffTab Setup"),
-                MB_OK | MB_ICONINFORMATION,
-            );
-        }
-        return ExitCode::from(1);
+    if let Cmd::Gui { start } = cmd {
+        return crate::ui::run(start);
     }
     attach_console();
     match cmd {

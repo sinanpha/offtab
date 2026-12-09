@@ -137,6 +137,7 @@ dependencies = [
  "offtab-core",
  "tiny-skia",
  "windows",
+ "windows-numerics",
 ]
 
 [[package]]

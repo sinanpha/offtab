@@ -65,12 +65,17 @@ pub enum Command {
     Minimize,
 }
 
+#[derive(Clone)]
 pub struct Model {
     pub screen: Screen,
     pub state: MachineState,
     pub focus: Option<Target>,
     own_version: String,
     payload_ok: bool,
+    /// App đã gạt trong phiên này: Office đang mở chỉ đổi khi mở lại app đó.
+    pending: [bool; 3],
+    /// Vừa bật công tắc tổng trong phiên này.
+    master_hint: bool,
 }
 
 impl Model {
@@ -92,6 +97,8 @@ impl Model {
             focus: None,
             own_version: own_version.to_string(),
             payload_ok,
+            pending: [false; 3],
+            master_hint: false,
         }
     }
 
@@ -102,8 +109,12 @@ impl Model {
         )
     }
 
-    /// Phiên bản mới hơn bản đã cài, chỉ khi trang Điều khiển có dải cập nhật.
+    /// Phiên bản mới hơn bản đã cài, chỉ khi trang Điều khiển có dải cập nhật
+    /// (và exe này mang payload để cập nhật).
     pub fn update_to(&self) -> Option<String> {
+        if !self.payload_ok {
+            return None;
+        }
         match choose_page(&self.state, &self.own_version) {
             Page::Control { update_to } => update_to,
             Page::Install { .. } => None,
@@ -116,6 +127,16 @@ impl Model {
 
     pub fn payload_ok(&self) -> bool {
         self.payload_ok
+    }
+
+    /// Công tắc của `app` đã gạt trong phiên này (cần mở lại app để có hiệu lực).
+    pub fn app_pending(&self, app: OfficeApp) -> bool {
+        self.pending[app.index()]
+    }
+
+    /// Công tắc tổng vừa được bật trong phiên này.
+    pub fn master_hint(&self) -> bool {
+        self.master_hint
     }
 
     pub fn master_on(&self) -> bool {
@@ -157,7 +178,9 @@ impl Model {
                 }
             }
             Screen::InstallFailed(_) => vec![Target::Retry],
-            Screen::InstallDone | Screen::Error(_) => vec![Target::Done],
+            Screen::InstallDone | Screen::Error(_) | Screen::Uninstalled { .. } => {
+                vec![Target::Done]
+            }
             Screen::Control => {
                 let mut v = Vec::new();
                 if self.update_to().is_some() {
@@ -171,7 +194,6 @@ impl Model {
                 v
             }
             Screen::Confirm => vec![Target::ConfirmUninstall, Target::CancelUninstall],
-            Screen::Uninstalled { .. } => vec![Target::Close],
             Screen::Installing(_) | Screen::Working | Screen::Uninstalling => vec![],
         }
     }
@@ -248,7 +270,9 @@ impl Model {
         let installed = self.state.installed.is_some();
         let master = self.master_on();
         match (t, &self.screen) {
-            (Target::Close, _) => vec![Command::Quit],
+            (Target::Close, _) | (Target::Done, Screen::Uninstalled { .. }) => {
+                vec![Command::Quit]
+            }
             (Target::Install, Screen::Install) if self.can_install() => self.start_install(),
             (Target::Update, Screen::Control) if self.update_to().is_some() => self.start_install(),
             (Target::Retry, Screen::InstallFailed(_)) => self.start_install(),
@@ -258,11 +282,13 @@ impl Model {
             }
             (Target::Master, Screen::Control) if installed => {
                 self.screen = Screen::Working;
+                self.master_hint = !master;
                 vec![Command::SetMaster(!master)]
             }
             (Target::App(a), Screen::Control) if master && self.app_rows().contains(&a) => {
                 let flip = !self.app_on(a);
                 self.screen = Screen::Working;
+                self.pending[a.index()] = true;
                 vec![Command::SetApp(a, flip)]
             }
             (Target::Uninstall, Screen::Control) => {
@@ -379,6 +405,44 @@ mod tests {
         assert_eq!(m.screen, Screen::Installing(Stage::Copying));
         let m2 = model(installed("0.2.0", true, all_on()), GuiStart::Auto);
         assert!(!m2.targets().contains(&Target::Update));
+    }
+
+    #[test]
+    fn update_needs_the_payload() {
+        let mut m = Model::new(
+            installed("0.1.0", true, all_on()),
+            OWN,
+            GuiStart::Auto,
+            false,
+        );
+        assert_eq!(m.screen, Screen::Control);
+        assert_eq!(m.update_to(), None);
+        assert!(!m.targets().contains(&Target::Update));
+        assert!(m.handle(UiEvent::Click(Target::Update)).is_empty());
+        assert_eq!(m.screen, Screen::Control);
+    }
+
+    #[test]
+    fn toggles_leave_a_reopen_hint_for_the_session() {
+        let mut m = model(installed("0.2.0", true, all_on()), GuiStart::Auto);
+        assert!(!m.app_pending(OfficeApp::Word));
+        m.handle(UiEvent::Click(Target::App(OfficeApp::Word)));
+        m.handle(UiEvent::JobFinished(Ok(())));
+        m.handle(UiEvent::StateRefreshed(installed("0.2.0", true, all_on())));
+        assert!(m.app_pending(OfficeApp::Word));
+        assert!(!m.app_pending(OfficeApp::Excel));
+        assert!(!m.master_hint());
+
+        let mut m = model(
+            installed("0.2.0", false, [AddinLoad::Off; 3]),
+            GuiStart::Auto,
+        );
+        m.handle(UiEvent::Click(Target::Master));
+        m.handle(UiEvent::JobFinished(Ok(())));
+        assert!(m.master_hint());
+        m.handle(UiEvent::StateRefreshed(installed("0.2.0", true, all_on())));
+        m.handle(UiEvent::Click(Target::Master));
+        assert!(!m.master_hint());
     }
 
     #[test]
@@ -503,6 +567,12 @@ mod tests {
         assert!(m.busy());
         m.handle(UiEvent::UninstallFinished(2));
         assert_eq!(m.screen, Screen::Uninstalled { leftovers: 2 });
+        // Nút "Đóng" ở chân trang là `Done` (khác ✕ của thanh tiêu đề), cũng thoát.
+        assert_eq!(m.targets(), vec![Target::Done]);
+        assert_eq!(
+            m.clone().handle(UiEvent::Click(Target::Done)),
+            vec![Command::Quit]
+        );
         assert_eq!(m.handle(UiEvent::Click(Target::Close)), vec![Command::Quit]);
     }
 

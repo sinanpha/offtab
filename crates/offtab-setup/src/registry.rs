@@ -268,7 +268,6 @@ impl Reg {
         }
     }
 
-    #[allow(dead_code)] // giao diện dùng ở task sau
     pub fn installed_version(&self) -> Option<String> {
         let key = self.path(&format!(r"{UNINSTALL_PARENT}\{UNINSTALL_KEY_NAME}"));
         get_reg_sz(&key, "DisplayVersion", KEY_WOW64_64KEY)
