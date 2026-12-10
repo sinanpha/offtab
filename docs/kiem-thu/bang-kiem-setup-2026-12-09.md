@@ -61,8 +61,13 @@ không có cửa sổ nên lưu bằng lệnh). Đọc kết quả thẳng từ 
 - Sự kiện "trước khi lưu" có cả khi lưu bằng lệnh tự động, không riêng Ctrl+S.
 - Lỗi tìm ra khi thử: bản đầu lưu cài đặt trong `HKCU\Software\OffTab`, add-in trong Office đọc ra
   lỗi 2 (Office Click-to-Run ảo hoá registry) → đổi sang file cờ trong `%LOCALAPPDATA%\OffTab`.
+- Chi phí (Excel chạy ngầm, máy thật): add-in giờ nghe sự kiện của Excel/PowerPoint, nên đo 4000 sự
+  kiện sửa ô + chọn ô mỗi lượt, bật/tắt add-in xen kẽ 8 lượt mỗi bên: CPU trung vị 10,82 s (bật) và
+  10,92 s (tắt), không phân biệt được với dao động. Lưu 600 lần (150 tắt / 150 bật, lặp hai vòng):
+  ~40 ms mỗi lần lưu cả khi bật lẫn tắt, bộ nhớ riêng của Excel đứng yên ~133–135 MB (không rò).
 - Chưa thử: bấm công tắc trong cửa sổ setup (có test model/layout/file cờ), AutoSave của OneDrive,
-  Office 32-bit.
+  Office 32-bit, Word tự lưu Normal.dotm khi thoát (nếu Word bắn "trước khi lưu" cho mẫu này thì
+  mẫu cũng bị bật tuỳ chọn xoá thông tin cá nhân).
 
 ## Chưa thử
 
