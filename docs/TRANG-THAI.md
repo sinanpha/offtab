@@ -52,6 +52,13 @@ Kế hoạch đã chạy xong:
   ghi chú chưa tái hiện được (Ctrl+P trong Word không phản hồi 2 lần đầu).
 - Đo hiệu năng trên Word thật (2026-12-09): host rảnh ~0% CPU, ~27 MB RAM; chuyển tab
   ~16 ms tới khi tài liệu hiện; kéo tài liệu bằng thanh tiêu đề ~5–6% CPU của host.
+- Rê chuột ngoài Office (2026-12-10): trước đây host nghe sự kiện "đổi vị trí/đổi tên" của mọi
+  ứng dụng, mà Windows phát chúng cho từng bước di chuyển con trỏ (~130 lần/giây khi rê chuột,
+  đo thật) → host tốn 2,9% một nhân chỉ để bỏ qua. Giờ hai sự kiện đó chỉ móc theo từng tiến
+  trình Office (có cửa sổ đang quản lý hoặc add-in đang kết nối); hiện/ẩn/đóng và đổi cửa sổ
+  trước vẫn nghe toàn máy để thấy Office mới mở. Đo lại: rê chuột ngoài Office 0,00%; 1000 sự
+  kiện/giây từ cửa sổ không phải Office 0 ms (trước 656 ms mỗi 20 giây). Rê chuột trên chính
+  Word vẫn đến host (sự kiện con trỏ thuộc tiến trình Word), bị lọc ngay.
 
 - Bộ cài: [`docs/kiem-thu/bang-kiem-setup-2026-12-09.md`](kiem-thu/bang-kiem-setup-2026-12-09.md)
   — dòng lệnh đạt 11/11 (cả cập nhật và tắt khi Word đang mở); bấm thật trên cửa sổ đạt 9/9

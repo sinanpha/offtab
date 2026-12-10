@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::Sender;
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -33,6 +33,8 @@ struct HookSink {
     thread_id: u32,
     wake_posted: Cell<bool>,
     tracked: HashSet<isize>,
+    /// Location/name-change hooks, one per Office process (see `set_watched_processes`).
+    per_process: HashMap<u32, HWINEVENTHOOK>,
 }
 
 thread_local! {
@@ -54,6 +56,12 @@ impl Drop for WatchHandle {
         }
         WATCH_SINK.with(|cell| {
             if let Ok(mut slot) = cell.try_borrow_mut() {
+                if let Some(sink) = slot.as_mut() {
+                    for (_, h) in sink.per_process.drain() {
+                        // SAFETY: `h` was returned by `SetWinEventHook` on this thread.
+                        let _ = unsafe { UnhookWinEvent(h) };
+                    }
+                }
                 *slot = None;
             }
         });
@@ -70,12 +78,17 @@ pub fn install(tx: Sender<WatchEvent>) -> windows::core::Result<WatchHandle> {
             thread_id,
             wake_posted: Cell::new(false),
             tracked: HashSet::new(),
+            per_process: HashMap::new(),
         });
     });
 
     // Narrow hook ranges keep callback overhead near zero. Foreground omits
     // WINEVENT_SKIPOWNPROCESS so we also observe our own Frame becoming foreground.
-    let specs: [(u32, u32, u32); 5] = [
+    // Location and name changes are NOT hooked system-wide: Windows raises them for every
+    // cursor and caret move in every app (~130/s while the mouse moves, measured), and each
+    // delivery costs the host ~30-80 µs even when filtered out at once. They are hooked per
+    // Office process instead (`set_watched_processes`).
+    let specs: [(u32, u32, u32); 4] = [
         (
             EVENT_SYSTEM_FOREGROUND,
             EVENT_SYSTEM_FOREGROUND,
@@ -94,11 +107,6 @@ pub fn install(tx: Sender<WatchEvent>) -> windows::core::Result<WatchHandle> {
         (
             EVENT_OBJECT_DESTROY,
             EVENT_OBJECT_HIDE,
-            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-        ),
-        (
-            EVENT_OBJECT_LOCATIONCHANGE,
-            EVENT_OBJECT_NAMECHANGE,
             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
         ),
     ];
@@ -127,6 +135,64 @@ pub fn set_tracked_hwnds(hwnds: impl IntoIterator<Item = isize>) {
             if let Some(sink) = slot.as_mut() {
                 sink.tracked.clear();
                 sink.tracked.extend(hwnds);
+            }
+        }
+    });
+}
+
+/// Which processes to hook and unhook to go from `current` to `wanted`, sorted. Pid 0 is
+/// never hooked: to `SetWinEventHook` it means every process.
+pub(crate) fn hook_plan(current: &HashSet<u32>, wanted: &HashSet<u32>) -> (Vec<u32>, Vec<u32>) {
+    let mut add: Vec<u32> = wanted
+        .iter()
+        .copied()
+        .filter(|&p| p != 0 && !current.contains(&p))
+        .collect();
+    let mut remove: Vec<u32> = current
+        .iter()
+        .copied()
+        .filter(|p| !wanted.contains(p))
+        .collect();
+    add.sort_unstable();
+    remove.sort_unstable();
+    (add, remove)
+}
+
+/// Hooks location and name changes (window moved, title changed) for exactly these
+/// processes: the Office processes that own a tracked window or have an add-in connected.
+/// New Office windows are still found system-wide through show/foreground events.
+pub fn set_watched_processes(pids: impl IntoIterator<Item = u32>) {
+    let wanted: HashSet<u32> = pids.into_iter().collect();
+    WATCH_SINK.with(|cell| {
+        let Ok(mut slot) = cell.try_borrow_mut() else {
+            return;
+        };
+        let Some(sink) = slot.as_mut() else {
+            return;
+        };
+        let current: HashSet<u32> = sink.per_process.keys().copied().collect();
+        let (add, remove) = hook_plan(&current, &wanted);
+        for pid in remove {
+            if let Some(h) = sink.per_process.remove(&pid) {
+                // SAFETY: `h` was returned by `SetWinEventHook` on this thread.
+                let _ = unsafe { UnhookWinEvent(h) };
+            }
+        }
+        for pid in add {
+            // SAFETY: out-of-context hook for one process, run on this thread's message loop.
+            let h = unsafe {
+                SetWinEventHook(
+                    EVENT_OBJECT_LOCATIONCHANGE,
+                    EVENT_OBJECT_NAMECHANGE,
+                    None,
+                    Some(win_event_proc),
+                    pid,
+                    0,
+                    WINEVENT_OUTOFCONTEXT,
+                )
+            };
+            if !h.is_invalid() {
+                sink.per_process.insert(pid, h);
             }
         }
     });
@@ -233,6 +299,23 @@ unsafe extern "system" fn win_event_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn per_process_hooks_follow_the_wanted_processes() {
+        let current: HashSet<u32> = [10, 20].into();
+        let wanted: HashSet<u32> = [20, 30, 40].into();
+        let (add, remove) = hook_plan(&current, &wanted);
+        assert_eq!(add, vec![30, 40]);
+        assert_eq!(remove, vec![10]);
+        assert_eq!(hook_plan(&wanted, &wanted), (vec![], vec![]));
+    }
+
+    #[test]
+    fn pid_zero_is_never_hooked_because_it_means_every_process() {
+        let wanted: HashSet<u32> = [0, 7].into();
+        let (add, _) = hook_plan(&HashSet::new(), &wanted);
+        assert_eq!(add, vec![7]);
+    }
     use std::ffi::c_void;
     use windows::Win32::UI::WindowsAndMessaging::{EVENT_OBJECT_CREATE, OBJID_CARET};
 

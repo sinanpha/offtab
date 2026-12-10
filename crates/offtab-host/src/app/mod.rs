@@ -339,7 +339,7 @@ impl App {
             && win::window::is_iconic(HWND(guard.hwnd as *mut c_void))
     }
 
-    fn update_watched_hwnds(&self) {
+    pub(super) fn update_watched_hwnds(&self) {
         let mut hwnds: Vec<isize> = self
             .model
             .group_ids()
@@ -347,7 +347,14 @@ impl App {
             .flat_map(|gid| self.group_hwnds(gid))
             .collect();
         hwnds.extend(self.ppt_slideshow_windows.iter().copied());
+        let mut pids: BTreeSet<u32> = self.connected_clients.keys().copied().collect();
+        pids.extend(
+            hwnds
+                .iter()
+                .map(|&raw| win::window::process_id(HWND(raw as *mut c_void))),
+        );
         crate::watch::set_tracked_hwnds(hwnds);
+        crate::watch::set_watched_processes(pids);
     }
 
     /// Remembers where the app's group is, for its next start. Only the app's oldest group

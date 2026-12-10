@@ -48,6 +48,14 @@ pub fn is_window(hwnd: HWND) -> bool {
     unsafe { IsWindow(Some(hwnd)).as_bool() }
 }
 
+/// The process that owns `hwnd`; 0 for a dead or invalid window.
+pub fn process_id(hwnd: HWND) -> u32 {
+    let mut pid = 0u32;
+    // SAFETY: read-only query; leaves `pid` at 0 for an invalid handle.
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    pid
+}
+
 pub fn window_class(hwnd: HWND) -> Option<String> {
     let mut buf = [0u16; 256];
     // SAFETY: buffer is valid for its length; returns chars copied (0 on failure).

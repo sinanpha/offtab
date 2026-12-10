@@ -9,6 +9,7 @@ impl App {
             IpcEvent::Client(ClientMsg::Hello { pid, .. }) => {
                 *self.connected_clients.entry(pid).or_default() += 1;
                 self.ever_had_ipc_client = true;
+                self.update_watched_hwnds();
             }
             IpcEvent::Client(ClientMsg::WindowOpened {
                 app,
@@ -152,10 +153,12 @@ impl App {
                     }
                 }
                 self.prune_closed_tabs();
+                self.update_watched_hwnds();
             }
             IpcEvent::ProcessExited { pid, .. } => {
                 self.connected_clients.remove(&pid);
                 self.prune_closed_tabs();
+                self.update_watched_hwnds();
             }
         }
     }
