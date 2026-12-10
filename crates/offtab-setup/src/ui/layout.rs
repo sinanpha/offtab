@@ -37,6 +37,7 @@ pub enum Card {
     Banner,
     Master,
     App(crate::registry::OfficeApp),
+    Strip,
     Message,
     Progress,
     Dialog,
@@ -130,6 +131,12 @@ fn build(model: &Model, s: f32) -> Frame {
                     f.hits.push((Target::App(app), switch_hit(right, y, s)));
                 }
                 y += CARD_H + GAP_IN_GROUP;
+            }
+            y += GAP_BETWEEN_GROUPS - GAP_IN_GROUP;
+            f.cards
+                .push((Card::Strip, r(MARGIN, y, CONTENT_W, CARD_H, s)));
+            if master {
+                f.hits.push((Target::Strip, switch_hit(right, y, s)));
             }
             button(&mut f, Target::Uninstall, footer);
         }

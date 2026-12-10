@@ -246,6 +246,26 @@ pub fn set_master(reg: &Reg, paths: &Paths, on: bool, bitness: Bitness) -> Resul
     Ok(())
 }
 
+/// "Xoá thông tin cá nhân khi lưu" đang bật (có file cờ trong `root` = `%LOCALAPPDATA%\OffTab`).
+pub fn strip_enabled(root: &Path) -> bool {
+    offtab_core::settings::strip_flag(root).is_file()
+}
+
+/// Bật/tắt "xoá thông tin cá nhân khi lưu" bằng file cờ. Add-in kiểm file này mỗi lần Office
+/// lưu nên không cần mở lại Office.
+pub fn set_strip(paths: &Paths, on: bool) -> Result<(), String> {
+    let flag = offtab_core::settings::strip_flag(&paths.root);
+    let r = if on {
+        fs::create_dir_all(&paths.root).and_then(|_| fs::write(&flag, b""))
+    } else {
+        match fs::remove_file(&flag) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        }
+    };
+    r.map_err(|e| format!("Không lưu được cài đặt ({}): {e}", flag.display()))
+}
+
 pub fn set_app(
     reg: &Reg,
     paths: &Paths,
@@ -293,6 +313,7 @@ pub fn uninstall_plan(paths: &Paths, running_exe: &Path) -> UninstallPlan {
         "trace.on",
         "trace.log",
         "addin-trace.log",
+        offtab_core::settings::STRIP_FLAG_FILE,
     ] {
         let p = paths.root.join(name);
         if p.is_file() {
@@ -466,6 +487,24 @@ mod tests {
         assert!(d.join("b.dll.old-2").exists());
         assert!(d.join("keep.dll").exists());
         drop(held);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn strip_switch_writes_a_flag_file_that_uninstall_removes() {
+        let d = tmp("strip_flag");
+        let paths = Paths::under(&d);
+        fs::create_dir_all(&paths.root).unwrap();
+        assert!(!strip_enabled(&paths.root));
+        set_strip(&paths, true).unwrap();
+        assert!(strip_enabled(&paths.root));
+        let flag = offtab_core::settings::strip_flag(&paths.root);
+        assert!(flag.is_file());
+        let plan = uninstall_plan(&paths, &paths.bin.join("offtab-setup.exe"));
+        assert!(plan.delete_now.contains(&flag));
+        set_strip(&paths, false).unwrap();
+        assert!(!strip_enabled(&paths.root));
+        set_strip(&paths, false).unwrap();
         let _ = fs::remove_dir_all(&d);
     }
 

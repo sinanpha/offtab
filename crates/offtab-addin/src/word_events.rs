@@ -1,5 +1,10 @@
-//! Word `ApplicationEvents4` sink: keeps blank tabs from vanishing.
+//! Application event sink for Word (`ApplicationEvents4`), Excel (`AppEvents`) and PowerPoint
+//! (`EApplication`).
 //!
+//! Every app: before a save, strips identifying document properties when the user turned
+//! that on in OffTab Setup (see `strip`).
+//!
+//! Word only: keeps blank tabs from vanishing.
 //! Word silently closes the untouched blank document it created at startup (the Start
 //! screen's "Blank document") as soon as any file is opened, even when other documents are
 //! open, and it fires no `DocumentBeforeClose` for that. With tabs this looks like a tab
@@ -17,6 +22,8 @@ use windows::Win32::System::Com::{
     IConnectionPoint, IConnectionPointContainer, IDispatch, DISPPARAMS,
 };
 
+use offtab_core::app::AppKind;
+
 use crate::com::{dll_lock, dll_unlock};
 use crate::office::{
     get_bool_prop, get_dispatch_prop, get_i32_prop, get_string_prop, put_bool_prop,
@@ -25,12 +32,50 @@ use crate::office::{
 
 /// `Word.ApplicationEvents4`.
 const IID_APPLICATION_EVENTS4: GUID = GUID::from_u128(0x00020A01_0000_0000_C000_000000000046);
+/// `Excel.AppEvents`.
+const IID_EXCEL_APP_EVENTS: GUID = GUID::from_u128(0x00024413_0000_0000_C000_000000000046);
+/// `PowerPoint.EApplication`.
+const IID_PPT_EAPPLICATION: GUID = GUID::from_u128(0x914934C2_5A91_11CF_8700_00AA0060263B);
 const IID_IUNKNOWN: GUID = GUID::from_u128(0x00000000_0000_0000_C000_000000000046);
 const IID_IDISPATCH: GUID = GUID::from_u128(0x00020400_0000_0000_C000_000000000046);
 
 const DISPID_DOCUMENT_OPEN: i32 = 4;
 const DISPID_DOCUMENT_BEFORE_CLOSE: i32 = 6;
 const DISPID_NEW_DOCUMENT: i32 = 9;
+/// `DocumentBeforeSave(Doc, SaveAsUI, Cancel)`.
+const DISPID_DOCUMENT_BEFORE_SAVE: i32 = 8;
+/// Excel `WorkbookBeforeSave(Wb, SaveAsUI, Cancel)`.
+const DISPID_WORKBOOK_BEFORE_SAVE: i32 = 0x623;
+/// PowerPoint `PresentationBeforeSave(Pres, Cancel)`.
+const DISPID_PRESENTATION_BEFORE_SAVE: i32 = 2018;
+
+/// What the sink does for one event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Action {
+    ProtectBlank,
+    ReleaseBlank,
+    StripProperties,
+}
+
+/// The action for `dispid` from `app`'s event interface; `None` for every other event.
+pub(crate) fn event_action(app: AppKind, dispid: i32) -> Option<Action> {
+    match (app, dispid) {
+        (AppKind::Word, DISPID_NEW_DOCUMENT | DISPID_DOCUMENT_OPEN) => Some(Action::ProtectBlank),
+        (AppKind::Word, DISPID_DOCUMENT_BEFORE_CLOSE) => Some(Action::ReleaseBlank),
+        (AppKind::Word, DISPID_DOCUMENT_BEFORE_SAVE)
+        | (AppKind::Excel, DISPID_WORKBOOK_BEFORE_SAVE)
+        | (AppKind::PowerPoint, DISPID_PRESENTATION_BEFORE_SAVE) => Some(Action::StripProperties),
+        _ => None,
+    }
+}
+
+fn events_iid(app: AppKind) -> GUID {
+    match app {
+        AppKind::Word => IID_APPLICATION_EVENTS4,
+        AppKind::Excel => IID_EXCEL_APP_EVENTS,
+        AppKind::PowerPoint => IID_PPT_EAPPLICATION,
+    }
+}
 
 /// Opt-in diagnostics: appends to `%LOCALAPPDATA%\OffTab\addin-trace.log` while
 /// `%LOCALAPPDATA%\OffTab\trace.on` exists (same switch as the host's trace).
@@ -186,14 +231,16 @@ static SINK_VTBL: SinkVtbl = SinkVtbl {
 struct EventSink {
     vtbl: *const SinkVtbl,
     refs: AtomicU32,
+    app: AppKind,
 }
 
 impl EventSink {
-    fn new_raw() -> *mut Self {
+    fn new_raw(app: AppKind) -> *mut Self {
         dll_lock();
         Box::into_raw(Box::new(Self {
             vtbl: &SINK_VTBL,
             refs: AtomicU32::new(1),
+            app,
         }))
     }
 }
@@ -207,7 +254,8 @@ unsafe extern "system" fn sink_query_interface(
         return E_POINTER;
     }
     *ppv = std::ptr::null_mut();
-    if *riid == IID_IUNKNOWN || *riid == IID_IDISPATCH || *riid == IID_APPLICATION_EVENTS4 {
+    let app = (*(this as *const EventSink)).app;
+    if *riid == IID_IUNKNOWN || *riid == IID_IDISPATCH || *riid == events_iid(app) {
         *ppv = this;
         sink_add_ref(this);
         S_OK
@@ -263,7 +311,7 @@ unsafe extern "system" fn sink_get_ids_of_names(
 }
 
 unsafe extern "system" fn sink_invoke(
-    _this: *mut c_void,
+    this: *mut c_void,
     dispid: i32,
     _riid: *const GUID,
     _lcid: u32,
@@ -276,30 +324,40 @@ unsafe extern "system" fn sink_invoke(
     if params.is_null() {
         return S_OK;
     }
-    // Never let a panic cross into Word.
+    let app = (*(this as *const EventSink)).app;
+    // Never let a panic cross into Office.
     let _ = std::panic::catch_unwind(|| {
         let p = &*params;
         if p.rgvarg.is_null() {
             return;
         }
         // Selection/window events fire constantly: ignore them before touching anything.
-        if !matches!(
-            dispid,
-            DISPID_NEW_DOCUMENT | DISPID_DOCUMENT_OPEN | DISPID_DOCUMENT_BEFORE_CLOSE
-        ) {
+        let Some(action) = event_action(app, dispid) else {
             return;
+        };
+        if action == Action::StripProperties {
+            let on = crate::strip::enabled();
+            trace(format_args!("before-save app={app:?} strip_enabled={on}"));
+            if !on {
+                return;
+            }
         }
         let args = std::slice::from_raw_parts(p.rgvarg, p.cArgs as usize);
-        // Every handled event has exactly one object argument, `Doc`; the other one
-        // (`Cancel`, a `VT_BOOL | VT_BYREF`) is never a dispatch, so take it by type.
+        // Every handled event has exactly one object argument (the document); the others
+        // (`SaveAsUI`, `Cancel`) are `VT_BOOL` values or references, so take it by type.
         let Some(doc) = args.iter().find_map(|v| variant_to_dispatch(v)) else {
             trace(format_args!("event dispid={dispid}: no Doc argument"));
             return;
         };
-        match dispid {
-            DISPID_NEW_DOCUMENT | DISPID_DOCUMENT_OPEN => protect_blank_documents(&doc),
-            DISPID_DOCUMENT_BEFORE_CLOSE => release_if_blank(&doc),
-            _ => {}
+        match action {
+            Action::ProtectBlank => protect_blank_documents(&doc),
+            Action::ReleaseBlank => release_if_blank(&doc),
+            Action::StripProperties => {
+                let (flag, cleared) = crate::strip::strip_document(&doc);
+                trace(format_args!(
+                    "before-save app={app:?} remove_personal_info={flag} cleared={cleared}"
+                ));
+            }
         }
     });
     S_OK
@@ -315,11 +373,11 @@ pub(crate) struct Connection {
     cookie: u32,
 }
 
-/// Subscribes to `application`'s `ApplicationEvents4`.
+/// Subscribes to `application`'s application events (`app` picks the interface).
 ///
 /// # Safety
-/// `application` must be Word's live `Application` object, on its UI thread.
-pub(crate) unsafe fn connect(application: &IDispatch) -> Option<Connection> {
+/// `application` must be that app's live `Application` object, on its UI thread.
+pub(crate) unsafe fn connect(application: &IDispatch, app: AppKind) -> Option<Connection> {
     let container: IConnectionPointContainer = match application.cast() {
         Ok(c) => c,
         Err(e) => {
@@ -327,15 +385,15 @@ pub(crate) unsafe fn connect(application: &IDispatch) -> Option<Connection> {
             return None;
         }
     };
-    let cp: IConnectionPoint = match container.FindConnectionPoint(&IID_APPLICATION_EVENTS4) {
+    let cp: IConnectionPoint = match container.FindConnectionPoint(&events_iid(app)) {
         Ok(cp) => cp,
         Err(e) => {
             trace(format_args!("connect: FindConnectionPoint failed ({e})"));
             return None;
         }
     };
-    // Takes over the sink's initial reference; Word keeps its own after `Advise`.
-    let sink = IUnknown::from_raw(EventSink::new_raw() as *mut c_void);
+    // Takes over the sink's initial reference; Office keeps its own after `Advise`.
+    let sink = IUnknown::from_raw(EventSink::new_raw(app) as *mut c_void);
     let cookie = match cp.Advise(&sink) {
         Ok(c) => c,
         Err(e) => {
@@ -343,7 +401,7 @@ pub(crate) unsafe fn connect(application: &IDispatch) -> Option<Connection> {
             return None;
         }
     };
-    trace(format_args!("connect: advised cookie={cookie}"));
+    trace(format_args!("connect: {app:?} advised cookie={cookie}"));
     Some(Connection {
         cp_raw: cp.into_raw() as usize,
         cookie,
@@ -351,10 +409,10 @@ pub(crate) unsafe fn connect(application: &IDispatch) -> Option<Connection> {
 }
 
 impl Connection {
-    /// Unsubscribes and drops the connection point (Word then releases the sink).
+    /// Unsubscribes and drops the connection point (Office then releases the sink).
     ///
     /// # Safety
-    /// Call on Word's UI thread.
+    /// Call on the Office app's UI thread.
     pub(crate) unsafe fn disconnect(self) {
         let cp = IConnectionPoint::from_raw(self.cp_raw as *mut c_void);
         let _ = cp.Unadvise(self.cookie);
@@ -399,6 +457,25 @@ mod tests {
                 ..BLANK_NEW
             }
         ));
+    }
+
+    #[test]
+    fn before_save_strips_properties_in_every_app() {
+        use offtab_core::app::AppKind::*;
+        assert_eq!(event_action(Word, 8), Some(Action::StripProperties));
+        assert_eq!(event_action(Excel, 0x623), Some(Action::StripProperties));
+        assert_eq!(
+            event_action(PowerPoint, 2018),
+            Some(Action::StripProperties)
+        );
+        // Word's blank-tab rules stay Word-only.
+        assert_eq!(event_action(Word, 4), Some(Action::ProtectBlank));
+        assert_eq!(event_action(Word, 9), Some(Action::ProtectBlank));
+        assert_eq!(event_action(Word, 6), Some(Action::ReleaseBlank));
+        assert_eq!(event_action(Excel, 4), None);
+        assert_eq!(event_action(PowerPoint, 8), None);
+        // Selection/window events are ignored.
+        assert_eq!(event_action(Word, 12), None);
     }
 
     #[test]

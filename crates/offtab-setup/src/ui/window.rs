@@ -63,6 +63,7 @@ enum Job {
     Install(Result<OfficeSummary, String>),
     SetMaster(bool, Bitness),
     SetApp(OfficeApp, bool, Bitness),
+    SetStrip(bool),
     Uninstall,
     Refresh,
     Sweep,
@@ -117,7 +118,8 @@ fn worker(jobs: Receiver<Job>, out: Outbox) {
                 };
                 Some(UiEvent::InstallFinished(r))
             }
-            (Err(e), Job::SetMaster(..) | Job::SetApp(..)) => {
+            (Ok(p), Job::SetStrip(on)) => Some(UiEvent::JobFinished(install::set_strip(p, on))),
+            (Err(e), Job::SetMaster(..) | Job::SetApp(..) | Job::SetStrip(_)) => {
                 Some(UiEvent::JobFinished(Err(e.clone())))
             }
             (Ok(p), Job::SetMaster(on, b)) => {
@@ -242,6 +244,7 @@ impl App {
             Command::Install => Job::Install(self.model.state.office.clone()),
             Command::SetMaster(on) => Job::SetMaster(on, bitness()),
             Command::SetApp(a, on) => Job::SetApp(a, on, bitness()),
+            Command::SetStrip(on) => Job::SetStrip(on),
             Command::Uninstall => Job::Uninstall,
             Command::Refresh => Job::Refresh,
             Command::Quit | Command::Minimize => return,

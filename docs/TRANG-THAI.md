@@ -33,6 +33,13 @@ Kế hoạch đã chạy xong:
   không cần Admin, cập nhật không bắt đóng Office; lối tắt Start menu và mục Installed apps.
   Dòng lệnh: `--install --yes`, `--uninstall --yes`, `--enable`/`--disable [--app …]`, `--check`
   (exe không có console: gọi bằng `Start-Process … -Wait` để lấy mã thoát).
+- **Xoá thông tin cá nhân khi lưu** (tuỳ chọn, mặc định tắt; công tắc trong bảng điều khiển của
+  `OffTab-Setup.exe`): trước mỗi lần Word/Excel/PowerPoint lưu, add-in bật tuỳ chọn có sẵn của
+  Office "xoá thông tin cá nhân khỏi thuộc tính khi lưu" (Author, Last saved by…) và xoá chữ
+  Title, Subject, Tags, Comments, Category, Manager, Company. Không đụng thuộc tính tuỳ chỉnh (nhãn
+  bảo mật). Cài đặt là file cờ `%LOCALAPPDATA%\OffTab\strip-properties.on`, vì Office bản
+  Click-to-Run không cho add-in thấy `HKCU\Software\OffTab`. Ngày tạo/lưu và "Program name" do
+  Office ghi ở mỗi lần lưu nên vẫn còn.
 - Lưới an toàn: `--restore-all` (dừng host đang chạy trước rồi khôi phục cửa sổ), add-in tự
   gỡ cloak khi host chết, `state.json` ghi orphan.
 

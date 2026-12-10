@@ -180,8 +180,22 @@ pub(crate) unsafe fn get_item_dispatch(
     collection: &IDispatch,
     index_1_based: i32,
 ) -> Option<IDispatch> {
-    let dispid = get_dispid(collection, "Item")?;
-    let mut arg = variant_from_i32(index_1_based);
+    item_dispatch(collection, variant_from_i32(index_1_based))
+}
+
+/// `collection.Item(name)` (e.g. `BuiltInDocumentProperties.Item("Author")`).
+pub(crate) unsafe fn get_item_dispatch_by_name(
+    collection: &IDispatch,
+    name: &str,
+) -> Option<IDispatch> {
+    item_dispatch(collection, variant_from_str(name))
+}
+
+unsafe fn item_dispatch(collection: &IDispatch, mut arg: VARIANT) -> Option<IDispatch> {
+    let Some(dispid) = get_dispid(collection, "Item") else {
+        let _ = VariantClear(&mut arg);
+        return None;
+    };
     let params = DISPPARAMS {
         rgvarg: &mut arg,
         rgdispidNamedArgs: std::ptr::null_mut(),
@@ -200,12 +214,23 @@ pub(crate) unsafe fn get_item_dispatch(
         None,
         None,
     );
+    let _ = VariantClear(&mut arg);
     if hr.is_err() {
         return None;
     }
     let out = variant_to_dispatch(&result);
     let _ = VariantClear(&mut result);
     out
+}
+
+fn variant_from_str(value: &str) -> VARIANT {
+    let mut v = VARIANT::default();
+    unsafe {
+        let inner: &mut VARIANT_0_0 = &mut v.Anonymous.Anonymous;
+        inner.vt = VT_BSTR;
+        inner.Anonymous.bstrVal = std::mem::ManuallyDrop::new(BSTR::from(value));
+    }
+    v
 }
 
 fn variant_from_i32(value: i32) -> VARIANT {
@@ -309,6 +334,35 @@ pub(crate) unsafe fn put_bool_prop(disp: &IDispatch, name: &str, value: bool) ->
         None,
     )
     .is_ok()
+}
+
+/// Writes a string property. Returns `false` on any COM failure.
+pub(crate) unsafe fn put_string_prop(disp: &IDispatch, name: &str, value: &str) -> bool {
+    let Some(dispid) = get_dispid(disp, name) else {
+        return false;
+    };
+    let mut arg = variant_from_str(value);
+    let mut named = DISPID_PROPERTYPUT;
+    let params = DISPPARAMS {
+        rgvarg: &mut arg,
+        rgdispidNamedArgs: &mut named,
+        cArgs: 1,
+        cNamedArgs: 1,
+    };
+    let ok = disp
+        .Invoke(
+            dispid,
+            &GUID::zeroed(),
+            LOCALE_USER_DEFAULT,
+            DISPATCH_PROPERTYPUT,
+            &params,
+            None,
+            None,
+            None,
+        )
+        .is_ok();
+    let _ = VariantClear(&mut arg);
+    ok
 }
 
 pub(crate) unsafe fn get_string_prop(disp: &IDispatch, name: &str) -> Option<String> {

@@ -39,6 +39,7 @@ pub fn installed(version: &str, master: bool, apps: [AddinLoad; 3]) -> MachineSt
             master,
             apps,
             choices: [true, true, false],
+            strip: false,
         }),
         host_running: true,
     }

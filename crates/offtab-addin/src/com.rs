@@ -249,7 +249,7 @@ struct ConnectState {
     app: Option<AppKind>,
     application_raw: usize,
     client: Option<AddinClient>,
-    word_events: Option<crate::word_events::Connection>,
+    app_events: Option<crate::word_events::Connection>,
 }
 
 #[repr(C)]
@@ -269,7 +269,7 @@ impl OffTabConnect {
                 app: None,
                 application_raw: 0,
                 client: None,
-                word_events: None,
+                app_events: None,
             }),
         }))
     }
@@ -281,7 +281,7 @@ impl OffTabConnect {
         };
         // Before anything else: no keyboard hook may outlive the add-in (or the DLL).
         crate::keys::uninstall();
-        if let Some(conn) = guard.word_events.take() {
+        if let Some(conn) = guard.app_events.take() {
             // SAFETY: shutdown paths run on Office's UI thread (OnBeginShutdown /
             // OnDisconnection / final Release).
             unsafe { conn.disconnect() };
@@ -413,10 +413,11 @@ unsafe extern "system" fn connect_on_connection(
     guard.app = Some(app);
     guard.client = Some(client);
 
-    // Word only: keep blank tabs from being silently replaced (see `word_events`).
-    if app == AppKind::Word && !application.is_null() && guard.word_events.is_none() {
+    // Application events: strip properties before save (every app) and keep Word's blank
+    // tabs from being silently replaced (see `word_events`).
+    if !application.is_null() && guard.app_events.is_none() {
         let borrowed = std::mem::ManuallyDrop::new(IDispatch::from_raw(application));
-        guard.word_events = crate::word_events::connect(&borrowed);
+        guard.app_events = crate::word_events::connect(&borrowed, app);
     }
 
     // Chỉ giữ tham chiếu IDispatch tạm thời khi connect_mode == ext_cm_Startup (1),

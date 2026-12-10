@@ -27,6 +27,7 @@ pub enum Target {
     Update,
     Master,
     App(OfficeApp),
+    Strip,
     Uninstall,
     ConfirmUninstall,
     CancelUninstall,
@@ -59,6 +60,7 @@ pub enum Command {
     Install,
     SetMaster(bool),
     SetApp(OfficeApp, bool),
+    SetStrip(bool),
     Uninstall,
     Refresh,
     Quit,
@@ -154,6 +156,11 @@ impl Model {
         self.state.installed.as_ref().is_some_and(|i| i.master)
     }
 
+    /// Công tắc "xoá thông tin cá nhân khi lưu".
+    pub fn strip_on(&self) -> bool {
+        self.state.installed.as_ref().is_some_and(|i| i.strip)
+    }
+
     /// Các app có dòng trên trang Điều khiển (bỏ app không có add-in).
     pub fn app_rows(&self) -> Vec<OfficeApp> {
         let Some(inst) = &self.state.installed else {
@@ -200,6 +207,7 @@ impl Model {
                 v.push(Target::Master);
                 if self.master_on() {
                     v.extend(self.app_rows().into_iter().map(Target::App));
+                    v.push(Target::Strip);
                 }
                 v.push(Target::Uninstall);
                 v
@@ -309,6 +317,11 @@ impl Model {
                 self.screen = Screen::Working;
                 self.pending[a.index()] = true;
                 vec![Command::SetApp(a, flip)]
+            }
+            // Add-in làm việc này nên chỉ có tác dụng khi OffTab đang bật.
+            (Target::Strip, Screen::Control) if master => {
+                self.screen = Screen::Working;
+                vec![Command::SetStrip(!self.strip_on())]
             }
             (Target::Uninstall, Screen::Control) => {
                 self.screen = Screen::Confirm;
@@ -532,6 +545,24 @@ mod tests {
     }
 
     #[test]
+    fn strip_switch_flips_the_setting_only_when_master_is_on() {
+        let mut m = model(installed("0.2.0", true, all_on()), GuiStart::Auto);
+        assert!(m.targets().contains(&Target::Strip));
+        assert!(!m.strip_on());
+        assert_eq!(
+            m.handle(UiEvent::Click(Target::Strip)),
+            vec![Command::SetStrip(true)]
+        );
+        assert_eq!(m.screen, Screen::Working);
+        let mut off = model(
+            installed("0.2.0", false, [AddinLoad::Off; 3]),
+            GuiStart::Auto,
+        );
+        assert!(!off.targets().contains(&Target::Strip));
+        assert!(off.handle(UiEvent::Click(Target::Strip)).is_empty());
+    }
+
+    #[test]
     fn app_switch_is_ignored_while_master_is_off() {
         let mut m = model(
             installed("0.2.0", false, [AddinLoad::Off; 3]),
@@ -653,6 +684,7 @@ mod tests {
             Target::App(OfficeApp::Word),
             Target::App(OfficeApp::Excel),
             Target::App(OfficeApp::PowerPoint),
+            Target::Strip,
             Target::Uninstall,
         ];
         assert_eq!(m.targets(), order);
@@ -665,6 +697,8 @@ mod tests {
         assert_eq!(m.focus, Some(Target::Update));
         m.handle(UiEvent::Key(KeyIntent::Prev));
         assert_eq!(m.focus, Some(Target::Uninstall));
+        m.handle(UiEvent::Key(KeyIntent::Prev));
+        assert_eq!(m.focus, Some(Target::Strip));
         m.handle(UiEvent::Key(KeyIntent::Prev));
         m.handle(UiEvent::Key(KeyIntent::Prev));
         m.handle(UiEvent::Key(KeyIntent::Prev));

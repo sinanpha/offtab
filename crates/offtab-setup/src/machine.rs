@@ -26,6 +26,8 @@ pub struct Installed {
     pub master: bool,
     pub apps: [AddinLoad; 3],
     pub choices: AppChoices,
+    /// Xoá thông tin cá nhân khỏi tài liệu khi lưu.
+    pub strip: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,6 +109,7 @@ pub fn read_machine_state(reg: &Reg, bin: &Path) -> MachineState {
                 apps: OfficeApp::ALL
                     .map(|a| reg.effective_load(a, bitness, &bin.join(crate::install::ADDIN_DLL))),
                 choices: reg.remembered_choices(),
+                strip: bin.parent().is_some_and(crate::install::strip_enabled),
             }
         });
     MachineState {
@@ -158,6 +161,7 @@ mod tests {
             master: true,
             apps: [AddinLoad::On; 3],
             choices: [true; 3],
+            strip: false,
         })
     }
 

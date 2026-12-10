@@ -10,6 +10,7 @@ mod keys;
 mod office;
 mod pipe_client;
 mod sink;
+mod strip;
 mod word_events;
 
 use std::ffi::c_void;

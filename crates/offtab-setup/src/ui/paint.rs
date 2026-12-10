@@ -31,6 +31,8 @@ const GLYPH_INFO: char = '\u{E946}';
 const GLYPH_DONE: char = '\u{E930}';
 const GLYPH_ERROR: char = '\u{E783}';
 const GLYPH_PC: char = '\u{E7F8}';
+/// "Shield" của Segoe Fluent Icons / MDL2.
+const GLYPH_SHIELD: char = '\u{EA18}';
 
 struct Ctx<'a> {
     pal: &'a Palette,
@@ -115,7 +117,9 @@ fn page(pm: &mut PixmapMut, cx: &Ctx, model: &Model, rects: &[(Target, R)]) {
     }
     for (t, r) in rects {
         let kind = match t {
-            Target::Minimize | Target::Close | Target::Master | Target::App(_) => continue,
+            Target::Minimize | Target::Close | Target::Master | Target::App(_) | Target::Strip => {
+                continue
+            }
             Target::Uninstall | Target::CancelUninstall => ButtonKind::Secondary,
             _ => ButtonKind::Primary,
         };
@@ -128,7 +132,9 @@ fn page(pm: &mut PixmapMut, cx: &Ctx, model: &Model, rects: &[(Target, R)]) {
             Target::Uninstall => s::UNINSTALL,
             Target::ConfirmUninstall => s::CONFIRM_YES,
             Target::CancelUninstall => s::CONFIRM_NO,
-            Target::Close | Target::Minimize | Target::Master | Target::App(_) => continue,
+            Target::Close | Target::Minimize | Target::Master | Target::App(_) | Target::Strip => {
+                continue
+            }
         };
         // Nhấn chỉ hiện khi chuột còn trên nút (kéo ra ngoài thì nhả không bấm).
         let hovered = cx.hover == Some(*t);
@@ -432,6 +438,36 @@ fn draw_card(pm: &mut PixmapMut, cx: &Ctx, model: &Model, card: Card, r: R) {
                 Target::App(app),
             );
         }
+        Card::Strip => {
+            card_box(pm, cx, r);
+            gfx::draw_glyph_centered(
+                pm,
+                cx.fs(20.0),
+                GLYPH_SHIELD,
+                r.x + pad + cx.px(16.0),
+                mid,
+                pal.text,
+            );
+            let sw = switch_rect(r, cx.s);
+            let max_w = sw.x - cx.px(64.0) - text_x;
+            header_desc(
+                pm,
+                cx,
+                text_x,
+                mid,
+                max_w,
+                s::STRIP_TITLE,
+                Some((s::STRIP_DESC, pal.text2)),
+            );
+            switch(
+                pm,
+                cx,
+                sw,
+                model.strip_on(),
+                model.master_on(),
+                Target::Strip,
+            );
+        }
         Card::Message => message(pm, cx, model, r),
         Card::Progress => {
             let track_h = cx.px(1.0).max(1.0);
@@ -725,6 +761,7 @@ fn focus_ring(pm: &mut PixmapMut, cx: &Ctx, model: &Model, rects: &[(Target, R)]
     let card = match f {
         Target::Master => Some(Card::Master),
         Target::App(a) => Some(Card::App(a)),
+        Target::Strip => Some(Card::Strip),
         _ => None,
     };
     let (r, rad) = match card {

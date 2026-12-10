@@ -45,6 +45,25 @@ Bản thử: `dist\OffTab-Setup.exe`, 2,30 MB, SHA-256
 | G8 | Lệnh của Settings → Installed apps (`offtab-setup.exe --uninstall`) → Huỷ | **Đạt** — mở thẳng hộp xác nhận; Huỷ về trang Điều khiển, không gỡ gì |
 | G9 | Alt+F4; lệnh đóng của taskbar (`SC_CLOSE`) | **Đạt** — cả hai đóng cửa sổ (dù không có `WS_SYSMENU`) |
 
+## Xoá thông tin cá nhân khi lưu (2026-12-10)
+
+Thử trên Office thật bằng phiên Word/Excel/PowerPoint chạy ngầm riêng (không đụng Word đang mở của
+người dùng), chỉ với file trong `sandbox\strip-test\`. Gán 8 thuộc tính, lưu lần đầu khi tính năng
+tắt, rồi sửa và lưu bằng lệnh Lưu của giao diện (`ExecuteMso("FileSave")`, như Ctrl+S; PowerPoint
+không có cửa sổ nên lưu bằng lệnh). Đọc kết quả thẳng từ `docProps/core.xml`, `app.xml` trong file.
+
+| App | Tắt (đối chứng) | Bật |
+|---|---|---|
+| Word | 9 thuộc tính còn nguyên | Title, Subject, Author, Tags, Comments, Category, Last saved by, Company, Manager đều trống |
+| Excel | còn nguyên | đều trống |
+| PowerPoint | còn nguyên | đều trống |
+
+- Sự kiện "trước khi lưu" có cả khi lưu bằng lệnh tự động, không riêng Ctrl+S.
+- Lỗi tìm ra khi thử: bản đầu lưu cài đặt trong `HKCU\Software\OffTab`, add-in trong Office đọc ra
+  lỗi 2 (Office Click-to-Run ảo hoá registry) → đổi sang file cờ trong `%LOCALAPPDATA%\OffTab`.
+- Chưa thử: bấm công tắc trong cửa sổ setup (có test model/layout/file cờ), AutoSave của OneDrive,
+  Office 32-bit.
+
 ## Chưa thử
 
 - Thu nhỏ/mở lại bằng nút trên thanh tác vụ: máy này dùng dock thay taskbar nên không bấm được nút
